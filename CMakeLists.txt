@@ -68,7 +68,9 @@ else ()
         add_compile_definitions(SDL2_FEATURE_CONTROLLER_LED=1)
     endif()
 endif()
-
+if(NOT DEFINED WICKED_PIC)
+    set(WICKED_PIC ON)  # или OFF, если делаете shared-библиотеку
+endif()
 add_subdirectory(LUA)
 add_subdirectory(Utility)
 
@@ -242,6 +244,7 @@ set_property(TARGET LUA PROPERTY UNITY_BUILD NO)
 # OFFLINE SHADER COMPILER
 add_executable(offlineshadercompiler
         offlineshadercompiler.cpp
+        wiGlobalDebug.h
 )
 
 if(WICKED_USE_IPO)
