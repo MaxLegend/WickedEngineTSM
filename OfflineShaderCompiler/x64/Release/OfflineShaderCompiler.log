@@ -1,0 +1,8 @@
+﻿  offlineshadercompiler.cpp
+  Generating code
+  Previous IPDB not found, fall back to full compilation.
+  All 55510 functions were compiled because no usable IPDB/IOBJ from previous compilation was found.
+  Finished generating code
+  OfflineShaderCompiler.vcxproj -> A:\DevGames\WickedEngine\BUILD\x64\Release\OfflineShaderCompiler\OfflineShaderCompiler.exe
+  "pwsh.exe" не является внутренней или внешней
+  командой, исполняемой программой или пакетным файлом.
