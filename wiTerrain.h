@@ -726,6 +726,7 @@ public:
 
 	struct Modifier;
 	struct Generator;
+
 // Thread-safe cache for terrain chunks in fixed heightmap mode
 struct TerrainChunkCache
 {
@@ -856,6 +857,8 @@ struct TerrainChunkCache
 		wi::graphics::GPUBuffer chunk_buffer;
 		int chunk_buffer_range = 3; // how many chunks to upload to GPU in X and Z directions
 
+		bool IsGenerating() const;
+
 		constexpr bool IsCenterToCamEnabled() const { return _flags & CENTER_TO_CAM; }
 		constexpr bool IsRemovalEnabled() const { return _flags & REMOVAL; }
 		constexpr bool IsGrassEnabled() const { return _flags & GRASS; }
@@ -890,7 +893,7 @@ struct TerrainChunkCache
 		// When enabled, all chunks are pre-generated once and cached in memory
 	//	bool cached_chunks_mode = false; // MODIFY
 
-		// Cache system (owned by pointer to avoid copy issues with ECS)
+		// Cache system (owned by pointer to avoid copy  issues with ECS)
 	//	std::shared_ptr<TerrainChunkCache> chunk_cache_ptr; // MODIFY
 
 		Terrain();

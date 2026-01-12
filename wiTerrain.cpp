@@ -431,7 +431,9 @@ namespace wi::terrain
 		Generation_Cancel();
 		wi::jobsystem::Wait(virtual_texture_ctx);
 	}
-
+	bool Terrain::IsGenerating() const {
+		return generator != nullptr && wi::jobsystem::IsBusy(generator->workload);
+	}
 void Terrain::Generation_Restart()
 {
 	wi::backlog::post("[Terrain::Generation_Restart] ===== Starting terrain generation restart =====");

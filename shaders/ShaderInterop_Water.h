@@ -1,0 +1,77 @@
+#pragma once
+#include "ShaderInterop.h"
+
+// Water cell data structure (GPU buffer)
+struct WaterCell
+{
+    float waterHeight;     // Height of water column above terrain
+    float terrainHeight;   // Terrain elevation at this point
+    float velocityX;       // Flow velocity X component
+    float velocityZ;       // Flow velocity Z component
+};
+
+// Push constants for water simulation compute shader
+struct WaterSimulationPushConstants
+{
+    uint gridWidth;        // Grid width in cells
+    uint gridHeight;       // Grid height in cells
+    float cellSize;        // World space size per cell
+    float deltaTime;       // Time step for simulation
+
+    float gravity;         // Gravity constant (9.81)
+    float damping;         // Flow damping factor (0-1)
+    float minWaterDepth;   // Minimum depth to simulate
+    uint frameCount;       // Frame counter for time-based effects
+
+    float flowSpeed;       // Flow speed multiplier
+    float evaporationRate; // Water evaporation per second
+    float padding0;
+    float padding1;
+};
+// Push constants for water modification compute shader
+struct WaterModificationPushConstants
+{
+    uint gridWidth;
+    uint gridHeight;
+    float cellSize;
+    float padding0;
+
+    float3 worldPosition;      // Center of modification
+    float amount;              // Amount to add/remove
+
+    float radius;              // Radius of effect
+    float3 gridOrigin;         // Grid origin in world space
+};
+// Constant buffer for water rendering parameters
+CBUFFER(WaterRenderParams, CBSLOT_RENDERER_WATER)
+{
+    float4 shallowWaterColor;   // Color for shallow water
+    float4 deepWaterColor;      // Color for deep water
+
+    float waterHeightScale;     // Scale for height visualization
+    float colorDepthTransition; // Depth where color transitions
+    float waveAmplitude;        // Wave height for animation
+    float waveFrequency;        // Wave speed
+
+    uint waterHeightTexture;    // Bindless texture index for height map
+    uint waterFlowTexture;      // Bindless texture index for flow map
+    uint padding0;
+    uint padding1;
+};
+
+#ifndef __cplusplus
+// HLSL-only helper functions
+
+// Get water cell index from 2D coordinates
+uint GetWaterCellIndex(uint x, uint z, uint gridWidth)
+{
+    return x + z * gridWidth;
+}
+
+// Check if coordinates are valid
+bool IsValidWaterCoord(uint x, uint z, uint gridWidth, uint gridHeight)
+{
+    return x < gridWidth && z < gridHeight;
+}
+
+#endif // !__cplusplus

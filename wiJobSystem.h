@@ -60,4 +60,5 @@ namespace wi::jobsystem
 
 	// Returns the number of remaining jobs
 	uint32_t GetRemainingJobCount(const context& ctx);
+
 }
