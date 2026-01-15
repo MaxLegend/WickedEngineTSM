@@ -25,8 +25,8 @@ struct WaterSimulationPushConstants
 
     float flowSpeed;       // Flow speed multiplier
     float evaporationRate; // Water evaporation per second
-    float padding0;
-    float padding1;
+    float pressureMul;
+    float inertiaMul;
 };
 // Push constants for water modification compute shader
 struct WaterModificationPushConstants

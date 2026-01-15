@@ -436,14 +436,10 @@ namespace wi::terrain
 	}
 void Terrain::Generation_Restart()
 {
-	wi::backlog::post("[Terrain::Generation_Restart] ===== Starting terrain generation restart =====");
 
 	SetGenerationStarted(true);
 	Generation_Cancel();
 	generator->scene.Clear();
-
-		wi::backlog::post("[Terrain::Generation_Restart] Generator scene cleared");
-
 
 	// Save material parameters
 	materials.resize(materialEntities.size());
@@ -458,24 +454,17 @@ void Terrain::Generation_Restart()
 		saved_materials++;
 	}
 
-	wi::backlog::post("[Terrain::Generation_Restart] Saved " + std::to_string(saved_materials) +
-		" materials out of " + std::to_string(materialEntities.size()) + " total slots");
-
 	// Save grass parameters
 	if (scene->hairs.Contains(grassEntity))
 	{
 		grass_properties = *scene->hairs.GetComponent(grassEntity);
 		grass_properties.SetDirty(false);
 
-			wi::backlog::post("[Terrain::Generation_Restart] Saved grass properties");
-
 	}
 	if (scene->materials.Contains(grassEntity))
 	{
 		grass_material = *scene->materials.GetComponent(grassEntity);
 		grass_material.SetDirty(false);
-
-			wi::backlog::post("[Terrain::Generation_Restart] Saved grass material");
 
 	}
 
@@ -492,13 +481,10 @@ void Terrain::Generation_Restart()
 	}
 	chunks.clear();
 
-	wi::backlog::post("[Terrain::Generation_Restart] Cleared " + std::to_string(freed_vt_count) + " virtual textures");
 
 	if (chunkGroupEntity != INVALID_ENTITY)
 	{
 		scene->Entity_Remove(chunkGroupEntity);
-
-			wi::backlog::post("[Terrain::Generation_Restart] Removed chunk group entity");
 
 	}
 
@@ -506,24 +492,21 @@ void Terrain::Generation_Restart()
 	perlin_noise.init(seed);
 	noiseGenerator.Seed(seed);
 
-	//wi::backlog::post("[Terrain::Generation_Restart] Initialized all noise generators with seed: " + std::to_string(seed));
-		wi::backlog::post("[Terrain::Generation_Restart] NoiseGenerator initialized:");
-		wi::backlog::post("[Terrain::Generation_Restart]   enabled=" + std::to_string(noiseGenerator.enabled));
-		wi::backlog::post("[Terrain::Generation_Restart]   moisture: freq=" +
-			std::to_string(noiseGenerator.channels[NOISE_MOISTURE].frequency) +
-			" oct=" + std::to_string(noiseGenerator.channels[NOISE_MOISTURE].octaves));
-		wi::backlog::post("[Terrain::Generation_Restart]   splat_noise_influence=" +
-			std::to_string(biomeSystem.splat_noise_influence));
-		wi::backlog::post("[Terrain::Generation_Restart]   splat_blend_sharpness=" +
-			std::to_string(biomeSystem.splat_blend_sharpness));
+	// //wi::backlog::post("[Terrain::Generation_Restart] Initialized all noise generators with seed: " + std::to_string(seed));
+	// 	wi::backlog::post("[Terrain::Generation_Restart] NoiseGenerator initialized:");
+	// 	wi::backlog::post("[Terrain::Generation_Restart]   enabled=" + std::to_string(noiseGenerator.enabled));
+	// 	wi::backlog::post("[Terrain::Generation_Restart]   moisture: freq=" +
+	// 		std::to_string(noiseGenerator.channels[NOISE_MOISTURE].frequency) +
+	// 		" oct=" + std::to_string(noiseGenerator.channels[NOISE_MOISTURE].octaves));
+	// 	wi::backlog::post("[Terrain::Generation_Restart]   splat_noise_influence=" +
+	// 		std::to_string(biomeSystem.splat_noise_influence));
+	// 	wi::backlog::post("[Terrain::Generation_Restart]   splat_blend_sharpness=" +
+	// 		std::to_string(biomeSystem.splat_blend_sharpness));
 
 	for (auto& modifier : modifiers)
 	{
 		modifier->Seed(seed);
 	}
-
-
-		wi::backlog::post("[Terrain::Generation_Restart] Seeded " + std::to_string(modifiers.size()) + " modifiers");
 
 
 	// Add weather if needed
@@ -539,7 +522,6 @@ void Terrain::Generation_Restart()
 	if (created_terrain_weather)
 	{
 		*scene->weathers.GetComponent(terrainEntity) = weather;
-		wi::backlog::post("[Terrain::Generation_Restart] Created terrain weather component");
 	}
 	if (!weather.IsOceanEnabled())
 	{
@@ -632,8 +614,6 @@ void Terrain::Generation_Restart()
 		*scene->hairs.GetComponent(grassEntity) = grass_properties;
 		*scene->materials.GetComponent(grassEntity) = grass_material;
 
-			wi::backlog::post("[Terrain::Generation_Restart] Restored grass entity");
-
 	}
 
 	if (chunkGroupEntity == INVALID_ENTITY)
@@ -646,18 +626,16 @@ void Terrain::Generation_Restart()
 		scene->names.Create(chunkGroupEntity) = "chunks";
 	}
 
-	wi::backlog::post("[Terrain::Generation_Restart] ===== Generation restart complete =====");
+	wi::backlog::post("[wiTerrain::Generation_Restart] Generation restart complete ", wi::backlog::LogLevel::Success);
 }
 void Terrain::Generation_Update(const CameraComponent& camera)
 {
 		if (!needs_generation_update && !wi::jobsystem::IsBusy(generator->workload))
 		{
-			// ATTENTION найти причину загружать чанк только ОДИН РАЗ - при ините?
 			return;
 		}
 
 	if (wi::jobsystem::IsBusy(generator->workload)) return;
-	//	if (!needs_generation_update) return;
 
 	bool restart_generation = false;
 	if (!IsGenerationStarted())

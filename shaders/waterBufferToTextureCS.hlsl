@@ -13,7 +13,9 @@ PUSHCONSTANT(params, WaterSimulationPushConstants);
 StructuredBuffer<WaterCell> waterBuffer : register(t0);
 
 // Outputs: Render textures
+// R32_FLOAT - surface height (terrain + water) in world space
 RWTexture2D<float> outputHeightTexture : register(u0);
+// R16G16_FLOAT - water depth in .x, velocity magnitude in .y
 RWTexture2D<float2> outputFlowTexture : register(u1);
 
 // Thread group size: 8x8 threads
@@ -23,14 +25,33 @@ void main(uint3 DTid : SV_DispatchThreadID)
     // Check bounds
     if (DTid.x >= params.gridWidth || DTid.y >= params.gridHeight)
         return;
-    
+
     // Calculate buffer index
     uint bufferIndex = DTid.x + DTid.y * params.gridWidth;
-    
+
     // Read from structured buffer
     WaterCell cell = waterBuffer[bufferIndex];
-    
-    // Write to textures
-    outputHeightTexture[DTid.xy] = cell.waterHeight;
-    outputFlowTexture[DTid.xy] = float2(cell.velocityX, cell.velocityZ);
+
+    // Calculate water depth - STRICT zero check
+    float waterDepth = cell.waterHeight;
+
+    // CRITICAL: Only render where there's actual water (not just waves)
+    // Zero threshold - if waterHeight <= 0, this cell has NO water
+    if (waterDepth <= 0.0)
+    {
+        waterDepth = 0.0; // Ensure exactly zero
+    }
+
+    // Calculate absolute surface height in world space
+    float surfaceHeight = cell.terrainHeight + waterDepth;
+
+    // Always output actual surface height for correct linear interpolation
+    outputHeightTexture[DTid.xy] = surfaceHeight;
+
+    // Flow texture stores:
+    // .x = water depth (exactly 0.0 if no water)
+    // .y = velocity magnitude for effects
+    float velocityMagnitude = length(float2(cell.velocityX, cell.velocityZ));
+
+    outputFlowTexture[DTid.xy] = float2(waterDepth, velocityMagnitude);
 }

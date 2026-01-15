@@ -8,39 +8,77 @@
 // Shared structures between C++ and HLSL for water surface rendering
 // ============================================================================
 
-// Push constants for water surface rendering
-struct WaterSurfacePushConstants
+// Constant buffer for water surface rendering parameters
+// Using constant buffer instead of push constants because push constants
+// are limited to 48 bytes (12 * 4) in WickedEngine
+CBUFFER(WaterSurfaceParams, CBSLOT_RENDERER_WATER_SURFACE)
 {
     float4 waterColor;              // Base water color (RGBA)
     float4 deepWaterColor;          // Deep water color (RGBA)
-    
+
     float3 gridOrigin;              // World space origin of water grid
     float cellSize;                 // Size of each grid cell in world units
-    
+
     uint gridWidth;                 // Number of cells in X direction
     uint gridHeight;                // Number of cells in Z direction
     float time;                     // Current time for animation
     float waveSpeed;                // Speed of wave animation
-    
+
     float waveAmplitude;            // Height of animated waves
     float waveFrequency;            // Frequency of waves
     float fresnelPower;             // Fresnel effect power
     float reflectionStrength;       // Strength of reflections [0-1]
-    
+
     float refractionStrength;       // Strength of refractions [0-1]
     float foamThreshold;            // Threshold for foam generation
     float foamIntensity;            // Intensity of foam effect
     float specularPower;            // Specular highlight power
-    
+
     float3 extinctionColor;         // Light extinction in water
     float maxVisibleDepth;          // Maximum depth for visibility
-    
+
     int waterHeightTextureIndex;    // Bindless texture index for water height
     int waterFlowTextureIndex;      // Bindless texture index for water flow
     int terrainDepthTextureIndex;   // Bindless texture index for terrain depth
-    float padding0;
+    float surfacePadding0;
+    uint biomeType;
 };
+// Push constants for water surface rendering
+// struct WaterSurfacePushConstants
+// {
+//     float4 waterColor;              // Base water color (RGBA)
+//     float4 deepWaterColor;          // Deep water color (RGBA)
+//
+//     float3 gridOrigin;              // World space origin of water grid
+//     float cellSize;                 // Size of each grid cell in world units
+//
+//     uint gridWidth;                 // Number of cells in X direction
+//     uint gridHeight;                // Number of cells in Z direction
+//     float time;                     // Current time for animation
+//     float waveSpeed;                // Speed of wave animation
+//
+//     float waveAmplitude;            // Height of animated waves
+//     float waveFrequency;            // Frequency of waves
+//     float fresnelPower;             // Fresnel effect power
+//     float reflectionStrength;       // Strength of reflections [0-1]
+//
+//     float refractionStrength;       // Strength of refractions [0-1]
+//     float foamThreshold;            // Threshold for foam generation
+//     float foamIntensity;            // Intensity of foam effect
+//     float specularPower;            // Specular highlight power
+//
+//     float3 extinctionColor;         // Light extinction in water
+//     float maxVisibleDepth;          // Maximum depth for visibility
+//
+//     int waterHeightTextureIndex;    // Bindless texture index for water height
+//     int waterFlowTextureIndex;      // Bindless texture index for water flow
+//     int terrainDepthTextureIndex;   // Bindless texture index for terrain depth
+//     float padding0;
+// };
+#ifdef __cplusplus
 
+using WaterSurfacePushConstants = WaterSurfaceParams;
+#endif
 // Vertex output structure for water surface
 struct WaterVertexOutput
 {

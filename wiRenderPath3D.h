@@ -337,6 +337,10 @@ namespace wi
 		void setFSR2Enabled(bool value);
 		void setFSR2Preset(FSR2_Preset preset); // this will modify resolution scaling and sampler lod bias
 
+		// MODIFY - callback for rendering water
+		std::function<void(wi::graphics::CommandList)> customWaterRenderCallback;
+		std::function<void(wi::graphics::CommandList)> customWaterUpdateCallback;
+
 		struct CustomPostprocess
 		{
 			std::string name = "CustomPostprocess";

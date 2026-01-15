@@ -1150,6 +1150,7 @@ namespace wi::scene
 			NOT_VISIBLE_IN_MAIN_CAMERA = 1 << 8,
 			NOT_VISIBLE_IN_REFLECTIONS = 1 << 9,
 			WETMAP_ENABLED = 1 << 10,
+			DISABLE_FRUSTUM_CULLING = 1 << 11, // MODIFY
 		};
 		uint32_t _flags = RENDERABLE | CAST_SHADOW;
 
@@ -1205,6 +1206,8 @@ namespace wi::scene
 		// With this you can disable object rendering for reflections
 		constexpr void SetNotVisibleInReflections(bool value) { if (value) { _flags |= NOT_VISIBLE_IN_REFLECTIONS; } else { _flags &= ~NOT_VISIBLE_IN_REFLECTIONS; } }
 		constexpr void SetWetmapEnabled(bool value) { if (value) { _flags |= WETMAP_ENABLED; } else { _flags &= ~WETMAP_ENABLED; } }
+		// MODIFY
+		constexpr void SetDisableFrustumCulling(bool value) { if (value) { _flags |= DISABLE_FRUSTUM_CULLING; } else { _flags &= ~DISABLE_FRUSTUM_CULLING; } }
 
 		constexpr bool IsRenderable() const { return (_flags & RENDERABLE) && (GetTransparency() < 0.99f); }
 		constexpr bool IsCastingShadow() const { return _flags & CAST_SHADOW; }
@@ -1216,6 +1219,12 @@ namespace wi::scene
 		constexpr bool IsNotVisibleInMainCamera() const { return _flags & NOT_VISIBLE_IN_MAIN_CAMERA; }
 		constexpr bool IsNotVisibleInReflections() const { return _flags & NOT_VISIBLE_IN_REFLECTIONS; }
 		constexpr bool IsWetmapEnabled() const { return _flags & WETMAP_ENABLED; }
+
+		// Disable frustum culling for this object - it will ALWAYS be rendered regardless of camera frustum
+		// Useful for skyboxes, global water planes, and other always-visible objects
+
+		// MODIFY
+		constexpr bool IsDisableFrustumCulling() const { return _flags & DISABLE_FRUSTUM_CULLING; }
 
 		constexpr float GetTransparency() const { return 1 - color.w; }
 		constexpr uint32_t GetFilterMask() const { return filterMask | filterMaskDynamic; }

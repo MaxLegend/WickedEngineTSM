@@ -3683,18 +3683,20 @@ void UpdateVisibility(Visibility& vis)
 			}
 
 			const AABB& aabb = vis.scene->aabb_objects[args.jobIndex];
+			const ObjectComponent& object = vis.scene->objects[args.jobIndex];
 
-			if ((aabb.layerMask & vis.layerMask) && vis.frustum.CheckBoxFast(aabb))
+			if ((aabb.layerMask & vis.layerMask) && (object.IsDisableFrustumCulling() || vis.frustum.CheckBoxFast(aabb)))
 			{
 				// Local stream compaction:
 				stream_compaction.list[stream_compaction.count++] = args.groupIndex;
 
-				const ObjectComponent& object = vis.scene->objects[args.jobIndex];
+
 				Scene::OcclusionResult& occlusion_result = vis.scene->occlusion_results_objects[args.jobIndex];
 				bool occluded = false;
 				if (vis.flags & Visibility::ALLOW_OCCLUSION_CULLING)
 				{
-					occluded = occlusion_result.IsOccluded();
+					occluded = !object.IsDisableFrustumCulling() && occlusion_result.IsOccluded();
+
 				}
 
 				if ((vis.flags & Visibility::ALLOW_REQUEST_REFLECTION) && object.IsRequestPlanarReflection() && !occluded)
@@ -3729,7 +3731,7 @@ void UpdateVisibility(Visibility& vis)
 
 				if (vis.flags & Visibility::ALLOW_OCCLUSION_CULLING)
 				{
-					if (object.IsRenderable() && occlusion_result.occlusionQueries[vis.scene->queryheap_idx] < 0)
+					if (!object.IsDisableFrustumCulling() && object.IsRenderable() && occlusion_result.occlusionQueries[vis.scene->queryheap_idx] < 0)
 					{
 						if (aabb.intersects(vis.camera->Eye))
 						{
@@ -5784,6 +5786,10 @@ void OcclusionCulling_Render(const CameraComponent& camera, const Visibility& vi
 		{
 			const Scene::OcclusionResult& occlusion_result = vis.scene->occlusion_results_objects[instanceIndex];
 
+			const ObjectComponent& object = vis.scene->objects[instanceIndex];
+			if (object.IsDisableFrustumCulling())
+				continue;
+
 			int queryIndex = occlusion_result.occlusionQueries[query_write];
 			if (queryIndex >= 0)
 			{
@@ -7215,10 +7221,11 @@ void DrawScene(
 		renderQueue.init();
 		for (uint32_t instanceIndex : vis.visibleObjects)
 		{
-			if (occlusion && vis.scene->occlusion_results_objects[instanceIndex].IsOccluded())
+			const ObjectComponent& object = vis.scene->objects[instanceIndex];
+			if (occlusion && !object.IsDisableFrustumCulling() && vis.scene->occlusion_results_objects[instanceIndex].IsOccluded())
 				continue;
 
-			const ObjectComponent& object = vis.scene->objects[instanceIndex];
+		//	const ObjectComponent& object = vis.scene->objects[instanceIndex];
 			if (!object.IsRenderable())
 				continue;
 			if (foreground != object.IsForeground())
