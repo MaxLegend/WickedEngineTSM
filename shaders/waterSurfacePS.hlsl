@@ -16,7 +16,7 @@ Texture2D<float2> texture_waterFlow : register(t1);
 [earlydepthstencil]
 float4 main(WaterPSInput input) : SV_TARGET
 {
-    // Early out for no water (very strict threshold)
+    // Early out for collapsed vertices (no water)
     if (input.waterDepth < 0.01)
     {
         discard;
@@ -31,43 +31,34 @@ float4 main(WaterPSInput input) : SV_TARGET
     float2 screenUV = input.pos.xy * GetCamera().internal_resolution_rcp;
     uint2 pixel = uint2(input.pos.xy);
 
-// ICE EFFECT for polar biome
-    bool isPolarBiome = (water.biomeType == 3);
-    float iceStrength = isPolarBiome ? 0.8 : 0.0; // 80% frozen in polar biome
-
     // Sample flow data if available
-   float2 flowDir = float2(0, 0);
+    float2 flowDir = float2(0, 0);
     [branch]
-    if (water.waterFlowTextureIndex >= 0 && !isPolarBiome) // No flow in ice
+    if (water.waterFlowTextureIndex >= 0)
     {
-        float2 flowData = bindless_textures_float2[descriptor_index(water.waterFlowTextureIndex)].SampleLevel(sampler_linear_clamp, input.uv, 0);
-        float flowMagnitude = flowData.y;
-        flowDir = float2(flowMagnitude * 0.5, 0);
+        flowDir = bindless_textures_float2[descriptor_index(water.waterFlowTextureIndex)]
+            .SampleLevel(sampler_linear_clamp, input.uv, 0);
     }
 
-// ========================================================================
+    // ========================================================================
     // NORMAL CALCULATION
     // ========================================================================
 
     // Start with vertex normal
     float3 N = normalize(input.normal);
 
-    // Add detail normals from noise (ripples) - reduced for ice
-    float rippleIntensity = lerp(1.0, 0.1, iceStrength); // Almost no ripples in ice
+    // Add detail normals from noise (ripples)
+    float2 rippleUV1 = input.worldPos.xz * 0.3 + water.time * 0.05;
+    float2 rippleUV2 = input.worldPos.xz * 0.15 - water.time * 0.03;
 
-    float2 rippleUV1 = input.worldPos.xz * 0.3 + water.time * 0.05 * rippleIntensity;
-    float2 rippleUV2 = input.worldPos.xz * 0.15 - water.time * 0.03 * rippleIntensity;
-
-    float ripple1 = fbm(rippleUV1, 3) * 0.5 * rippleIntensity;
-    float ripple2 = fbm(rippleUV2, 3) * 0.3 * rippleIntensity;
+    float ripple1 = fbm(rippleUV1, 3) * 0.5;
+    float ripple2 = fbm(rippleUV2, 3) * 0.3;
 
     // Calculate ripple normals via central differences
     float epsilon = 0.1;
     float rippleH = ripple1 + ripple2;
-    float rippleHx = fbm(rippleUV1 + float2(epsilon, 0), 3) * 0.5 * rippleIntensity +
-                     fbm(rippleUV2 + float2(epsilon, 0), 3) * 0.3 * rippleIntensity;
-    float rippleHz = fbm(rippleUV1 + float2(0, epsilon), 3) * 0.5 * rippleIntensity +
-                     fbm(rippleUV2 + float2(0, epsilon), 3) * 0.3 * rippleIntensity;
+    float rippleHx = fbm(rippleUV1 + float2(epsilon, 0), 3) * 0.5 + fbm(rippleUV2 + float2(epsilon, 0), 3) * 0.3;
+    float rippleHz = fbm(rippleUV1 + float2(0, epsilon), 3) * 0.5 + fbm(rippleUV2 + float2(0, epsilon), 3) * 0.3;
 
     float3 rippleNormal = normalize(float3(
         (rippleH - rippleHx) * 2.0,
@@ -75,12 +66,12 @@ float4 main(WaterPSInput input) : SV_TARGET
         (rippleH - rippleHz) * 2.0
     ));
 
-    // Blend ripple normal with base normal - less blending for ice
-    float rippleStrength = 0.3 * saturate(input.waterDepth) * (1.0 - iceStrength * 0.9);
+    // Blend ripple normal with base normal
+    float rippleStrength = 0.3 * saturate(input.waterDepth); // More ripples in deeper water
     N = normalize(lerp(N, rippleNormal, rippleStrength));
 
-    // Add flow-based normal distortion - disabled for ice
-    float flowStrength = length(flowDir) * (1.0 - iceStrength);
+    // Add flow-based normal distortion
+    float flowStrength = length(flowDir);
     if (flowStrength > 0.01)
     {
         float3 flowNormal = normalize(float3(flowDir.x * 0.5, 1.0, flowDir.y * 0.5));
@@ -186,11 +177,7 @@ float4 main(WaterPSInput input) : SV_TARGET
     float sss = saturate(1.0 - input.waterDepth / 2.0);
     float3 sssColor = waterColor.rgb * sunColor * NdotL * sss * 0.5;
     finalColor += sssColor;
- if (isPolarBiome)
-    {
-        float3 iceTint = float3(0.9, 0.95, 1.0); // Slight blue-white
-        finalColor = lerp(finalColor, iceTint, iceStrength * 0.3);
-    }
+
     // ========================================================================
     // FOAM
     // ========================================================================
@@ -246,17 +233,11 @@ float4 main(WaterPSInput input) : SV_TARGET
     }
 
     // ========================================================================
-    // ALPHA WITH SMOOTH EDGE FADING
+    // ALPHA AND DISTANCE FADE
     // ========================================================================
 
     // Base alpha from water color
     float alpha = waterColor.a;
-
-    // CRITICAL: Apply smooth falloff based on water depth
-    // This creates smooth "droplet" appearance at edges
-    float depthAlpha = saturate(input.waterDepth / 0.3); // 0-0.3m fade range
-    depthAlpha = smoothstep(0.0, 1.0, depthAlpha); // Smooth S-curve
-    alpha *= depthAlpha;
 
     // Increase alpha with depth
     alpha = lerp(alpha, 1.0, saturate(input.waterDepth / water.maxVisibleDepth));
@@ -265,13 +246,13 @@ float4 main(WaterPSInput input) : SV_TARGET
     float distanceFade = saturate(1.0 - (dist - GetCamera().z_far * 0.7) / (GetCamera().z_far * 0.3));
     alpha *= distanceFade;
 
-    // Grid edge fade (UV-based)
+    // Edge fade
     float edgeFadeX = smoothstep(0.0, 0.05, input.uv.x) * smoothstep(1.0, 0.95, input.uv.x);
     float edgeFadeZ = smoothstep(0.0, 0.05, input.uv.y) * smoothstep(1.0, 0.95, input.uv.y);
     alpha *= edgeFadeX * edgeFadeZ;
 
     // Minimum alpha for visibility
-    alpha = max(alpha, 0.1);
+    alpha = max(alpha, 0.3);
 
     // ========================================================================
     // FOG

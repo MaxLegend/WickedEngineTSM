@@ -12,12 +12,16 @@ StructuredBuffer<WaterCell> waterPrevious : register(t0);      // Previous frame
 StructuredBuffer<float> terrainHeights : register(t1);          // Terrain height map (read-only)
 RWStructuredBuffer<WaterCell> waterCurrent : register(u0);     // Current frame state (write)
 
-// Neighbor offsets (4-connected grid: Right, Left, Down, Up)
-static const int2 neighborOffsets[4] = {
+// Neighbor offsets (8-connected grid: Right, Left, Down, Up + Diagonals)
+static const int2 neighborOffsets[8] = {
     int2(1, 0),   // Right (+X)
     int2(-1, 0),  // Left (-X)
     int2(0, 1),   // Down (+Z)
-    int2(0, -1)   // Up (-Z)
+    int2(0, -1),  // Up (-Z)
+    int2(1, 1),   // Down-Right
+    int2(1, -1),  // Up-Right
+    int2(-1, 1),  // Down-Left
+    int2(-1, -1)  // Up-Left
 };
 
 // Get cell index with bounds checking, returns -1 if out of bounds
@@ -46,7 +50,6 @@ float CalculateFlowToNeighbor(WaterCell sourceCell, WaterCell neighborCell, floa
     // Dot product gives us the speed in the direction of the neighbor
     float inertia = dot(currentVelocity, dirVector);
 
-
     // Add inertia to the "pressure".
     // If water moves towards neighbor, it acts like extra height/pressure.
     // 0.5f is the inertia coefficient (tweakable).
@@ -56,8 +59,9 @@ float CalculateFlowToNeighbor(WaterCell sourceCell, WaterCell neighborCell, floa
     if (effectivePressure <= 0.0f)
         return 0.0f;
 
-    // --- HYDROSTATIC PRESSURE ---
-    float pressureFactor = 1.0f + (sourceCell.waterHeight * push.pressureMul);
+    // --- HYDROSTATIC PRESSURE (with cap to avoid spiky artifacts) ---
+    float clampedWaterHeight = min(sourceCell.waterHeight, 5.0f); // Prevent excessive pressure in deep pools
+    float pressureFactor = 1.0f + (clampedWaterHeight * push.pressureMul);
 
     // Calculate flow rate using the boosted effective pressure
     float flowRate = effectivePressure * push.flowSpeed * pressureFactor * dt;
@@ -66,8 +70,8 @@ float CalculateFlowToNeighbor(WaterCell sourceCell, WaterCell neighborCell, floa
     flowRate *= (1.0f - push.damping);
 
     // Limit flow (Prevent exploding simulation)
-    // 25% max per neighbor is a safe stability limit for 4-connected grid
-    flowRate = min(flowRate, sourceCell.waterHeight * 0.25f);
+    // With 8 neighbors, max safe outflow per neighbor is ~12.5%
+    flowRate = min(flowRate, sourceCell.waterHeight * 0.125f);
 
     return flowRate;
 }
@@ -91,7 +95,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
     // ========================================================================
 
     float totalOutflow = 0.0f;
-    float outflow[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float outflow[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
     float2 flowDirection = float2(0, 0);
 
     if (myCell.waterHeight > push.minWaterDepth)
@@ -99,7 +103,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
         // Find lowest neighbor (Steepest Descent Logic)
         float minNeighborLevel = myLevel;
         [unroll]
-        for (int dir = 0; dir < 4; ++dir)
+        for (int dir = 0; dir < 8; ++dir)
         {
             int2 neighborPos = int2(x, z) + neighborOffsets[dir];
             int neighborIdx = GetCellIndex(neighborPos.x, neighborPos.y);
@@ -112,7 +116,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
         }
 
         [unroll]
-        for (int dir = 0; dir < 4; ++dir)
+        for (int dir = 0; dir < 8; ++dir)
         {
             int2 neighborPos = int2(x, z) + neighborOffsets[dir];
             int neighborIdx = GetCellIndex(neighborPos.x, neighborPos.y);
@@ -123,11 +127,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
                 float neighborLevel = neighbor.terrainHeight + neighbor.waterHeight;
 
                 // Flow condition: Must be lowest neighbor OR have strong inertia pushing it there.
-                // We keep the "Steepest Descent" strictness for stability,
-                // but you can relax the epsilon if you want "splashier" water.
                 if (neighborLevel <= minNeighborLevel + 0.0001f)
                 {
-                    // Pass the neighbor offset as direction for inertia calculation
                     outflow[dir] = CalculateFlowToNeighbor(myCell, neighbor, push.deltaTime, neighborOffsets[dir]);
                 }
                 else
@@ -144,7 +145,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
         {
             float scale = myCell.waterHeight / totalOutflow;
             [unroll]
-            for (int dir = 0; dir < 4; ++dir) outflow[dir] *= scale;
+            for (int dir = 0; dir < 8; ++dir) outflow[dir] *= scale;
             totalOutflow = myCell.waterHeight;
             flowDirection *= scale;
         }
@@ -156,7 +157,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 
     float totalInflow = 0.0f;
     [unroll]
-    for (int dir = 0; dir < 4; ++dir)
+    for (int dir = 0; dir < 8; ++dir)
     {
         int2 neighborPos = int2(x, z) + neighborOffsets[dir];
         int neighborIdx = GetCellIndex(neighborPos.x, neighborPos.y);
@@ -170,7 +171,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
                 // Neighbor Steepest Descent Check
                 float neighborMinLevel = neighbor.terrainHeight + neighbor.waterHeight;
                 [unroll]
-                for (int checkDir = 0; checkDir < 4; ++checkDir)
+                for (int checkDir = 0; checkDir < 8; ++checkDir)
                 {
                     int2 nnPos = neighborPos + neighborOffsets[checkDir];
                     int nnIdx = GetCellIndex(nnPos.x, nnPos.y);
@@ -185,12 +186,11 @@ void main(uint3 DTid : SV_DispatchThreadID)
                 if (myLevel > neighborMinLevel + 0.0001f) continue;
 
                 // Pass REVERSE direction (neighbor to me) for inertia calculation
-                // My offset is 'neighborOffsets[dir]', so neighbor's offset to me is '-neighborOffsets[dir]'
                 float inflowFromNeighbor = CalculateFlowToNeighbor(neighbor, myCell, push.deltaTime, -neighborOffsets[dir]);
 
                 float neighborTotalOutflow = 0.0f;
                 [unroll]
-                for (int ndir = 0; ndir < 4; ++ndir)
+                for (int ndir = 0; ndir < 8; ++ndir)
                 {
                     int2 nnPos = neighborPos + neighborOffsets[ndir];
                     int nnIdx = GetCellIndex(nnPos.x, nnPos.y);
@@ -200,7 +200,6 @@ void main(uint3 DTid : SV_DispatchThreadID)
                         float nnLevel = nn.terrainHeight + nn.waterHeight;
                         if (nnLevel <= neighborMinLevel + 0.0001f)
                         {
-                            // Correct direction for neighbor's outflow calculation
                             neighborTotalOutflow += CalculateFlowToNeighbor(neighbor, nn, push.deltaTime, neighborOffsets[ndir]);
                         }
                     }
@@ -236,16 +235,10 @@ void main(uint3 DTid : SV_DispatchThreadID)
     float2 newVelocity = netFlow * 10.0f; // Scale factor to convert flow volume to velocity units
 
     // --- IMPROVEMENT 2: DEPTH-BASED FRICTION ---
-    // Deep water (high height) -> Less friction -> Faster smoothing/movement
-    // Shallow water -> High friction -> Quick stop
-
-    // Calculate a friction factor based on depth.
-    // Example: Depth 0.1 = friction 0.15 (strong), Depth 5.0 = friction 0.02 (weak)
     float depthFriction = 0.15f / (newWaterHeight + 1.0f);
     depthFriction = clamp(depthFriction, 0.01f, 0.5f);
 
     float2 smoothedVelocity;
-    // We blend current velocity into new velocity using our depth-based friction
     smoothedVelocity.x = lerp(myCell.velocityX, newVelocity.x, depthFriction);
     smoothedVelocity.y = lerp(myCell.velocityZ, newVelocity.y, depthFriction);
 

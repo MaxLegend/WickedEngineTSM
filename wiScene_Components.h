@@ -763,6 +763,7 @@ namespace wi::scene
 
 		wi::vector<wi::primitive::AABB> bvh_leaf_aabbs;
 		wi::BVH bvh;
+		wi::BVH vertexBVH;
 
 		struct SubsetClusterRange
 		{
@@ -1110,7 +1111,22 @@ namespace wi::scene
 			}
 			static constexpr wi::graphics::Format FORMAT = wi::graphics::Format::R8G8B8A8_SNORM;
 		};
+		void BuildVertexBVH()
+		{
+			if (vertex_positions.empty())
+			{
+				vertexBVH = {};
+				return;
+			}
 
+			wi::vector<wi::primitive::AABB> aabbs;
+			aabbs.reserve(vertex_positions.size());
+			for (const auto& pos : vertex_positions)
+			{
+				aabbs.emplace_back(pos, pos); // точечный AABB
+			}
+			vertexBVH.Build(aabbs.data(), (uint32_t)aabbs.size());
+		}
 	};
 
 	struct alignas(16) ImpostorComponent

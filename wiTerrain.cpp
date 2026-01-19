@@ -1326,7 +1326,13 @@ void Terrain::Generation_Update(const CameraComponent& camera)
 				chunk_data.heightmap_data[index] = uint16_t(inverse_lerp(bottomLevel, topLevel, height) * 65535);
 			});
 			wi::jobsystem::Wait(ctx);
-
+			{
+				wi::vector<wi::primitive::AABB> aabbs;
+				aabbs.reserve(mesh.vertex_positions.size());
+				for (const auto& pos : mesh.vertex_positions)
+					aabbs.emplace_back(pos, pos);
+				mesh.vertexBVH.Build(aabbs.data(), (uint32_t)aabbs.size());
+			}
 			if (mesh_postprocess_callback)
 			{
 				if (g_isDebugEnabled) wi::backlog::post("[Terrain::Generation_Update] Applying mesh postprocess callback for chunk (" + std::to_string(chunk.x) + ", " + std::to_string(chunk.z) + ")");
@@ -1584,7 +1590,7 @@ void Terrain::Generation_Update(const CameraComponent& camera)
 			desc.width = (uint32_t)chunk_width;
 			desc.height = (uint32_t)chunk_width;
 			desc.format = Format::R16_UNORM;
-			desc.bind_flags = BindFlag::SHADER_RESOURCE;
+			desc.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS;
 
 			SubresourceData data;
 			data.data_ptr = chunk_data.heightmap_data.data();
