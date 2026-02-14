@@ -32,13 +32,36 @@ int GetCellIndex(int x, int z)
     return x + z * push.gridWidth;
 }
 
+// =============================================================================
+// CRITICAL FIX: Helper to get terrain height from SEPARATE BUFFER
+// This allows terrain modifications to take effect immediately
+// =============================================================================
+float GetTerrainHeight(int idx)
+{
+    return terrainHeights[idx];
+}
+
+float GetTerrainHeightAt(int x, int z)
+{
+    int idx = GetCellIndex(x, z);
+    if (idx < 0) return 0.0f;
+    return terrainHeights[idx];
+}
+
 // Calculate how much water flows from source cell to a neighbor at given offset
 // Returns positive value = water flows OUT from source
-// MODIFIED: Softer height threshold for better depression filling
-float CalculateFlowToNeighbor(WaterCell sourceCell, WaterCell neighborCell, float dt, int2 direction)
+// MODIFIED: Now uses terrain height from separate buffer
+float CalculateFlowToNeighbor(
+    WaterCell sourceCell,
+    float sourceTerrain,      // ADDED: terrain height from buffer
+    WaterCell neighborCell,
+    float neighborTerrain,    // ADDED: terrain height from buffer
+    float dt,
+    int2 direction)
 {
-    float sourceLevel = sourceCell.terrainHeight + sourceCell.waterHeight;
-    float neighborLevel = neighborCell.terrainHeight + neighborCell.waterHeight;
+    // FIXED: Use terrain heights from separate buffer, not from WaterCell
+    float sourceLevel = sourceTerrain + sourceCell.waterHeight;
+    float neighborLevel = neighborTerrain + neighborCell.waterHeight;
     float heightDiff = sourceLevel - neighborLevel;
 
     // --- IMPROVEMENT 1: INERTIA (Momentum) ---
@@ -52,7 +75,6 @@ float CalculateFlowToNeighbor(WaterCell sourceCell, WaterCell neighborCell, floa
 
     // Add inertia to the "pressure".
     // If water moves towards neighbor, it acts like extra height/pressure.
-    // 0.5f is the inertia coefficient (tweakable).
     float effectivePressure = heightDiff + (inertia * push.inertiaMul);
 
     // Only flow if there is effective pressure (either from height or momentum)
@@ -88,7 +110,10 @@ void main(uint3 DTid : SV_DispatchThreadID)
     const uint idx = x + z * push.gridWidth;
 
     WaterCell myCell = waterPrevious[idx];
-    float myLevel = myCell.terrainHeight + myCell.waterHeight;
+
+    // FIXED: Read terrain height from SEPARATE BUFFER (not from WaterCell)
+    float myTerrain = GetTerrainHeight(idx);
+    float myLevel = myTerrain + myCell.waterHeight;
 
     // ========================================================================
     // STEP 1: CALCULATE TOTAL OUTFLOW
@@ -110,7 +135,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
             if (neighborIdx >= 0)
             {
                 WaterCell n = waterPrevious[neighborIdx];
-                float nLevel = n.terrainHeight + n.waterHeight;
+                float nTerrain = GetTerrainHeight(neighborIdx);  // FIXED
+                float nLevel = nTerrain + n.waterHeight;
                 if (nLevel < minNeighborLevel) minNeighborLevel = nLevel;
             }
         }
@@ -124,12 +150,17 @@ void main(uint3 DTid : SV_DispatchThreadID)
             if (neighborIdx >= 0)
             {
                 WaterCell neighbor = waterPrevious[neighborIdx];
-                float neighborLevel = neighbor.terrainHeight + neighbor.waterHeight;
+                float neighborTerrain = GetTerrainHeight(neighborIdx);  // FIXED
+                float neighborLevel = neighborTerrain + neighbor.waterHeight;
 
                 // Flow condition: Must be lowest neighbor OR have strong inertia pushing it there.
                 if (neighborLevel <= minNeighborLevel + 0.0001f)
                 {
-                    outflow[dir] = CalculateFlowToNeighbor(myCell, neighbor, push.deltaTime, neighborOffsets[dir]);
+                    // FIXED: Pass terrain heights as separate parameters
+                    outflow[dir] = CalculateFlowToNeighbor(
+                        myCell, myTerrain,
+                        neighbor, neighborTerrain,
+                        push.deltaTime, neighborOffsets[dir]);
                 }
                 else
                 {
@@ -165,11 +196,12 @@ void main(uint3 DTid : SV_DispatchThreadID)
         if (neighborIdx >= 0)
         {
             WaterCell neighbor = waterPrevious[neighborIdx];
+            float neighborTerrain = GetTerrainHeight(neighborIdx);  // FIXED
 
             if (neighbor.waterHeight > push.minWaterDepth)
             {
                 // Neighbor Steepest Descent Check
-                float neighborMinLevel = neighbor.terrainHeight + neighbor.waterHeight;
+                float neighborMinLevel = neighborTerrain + neighbor.waterHeight;
                 [unroll]
                 for (int checkDir = 0; checkDir < 8; ++checkDir)
                 {
@@ -178,7 +210,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
                     if (nnIdx >= 0)
                     {
                         WaterCell nn = waterPrevious[nnIdx];
-                        float nnLevel = nn.terrainHeight + nn.waterHeight;
+                        float nnTerrain = GetTerrainHeight(nnIdx);  // FIXED
+                        float nnLevel = nnTerrain + nn.waterHeight;
                         if (nnLevel < neighborMinLevel) neighborMinLevel = nnLevel;
                     }
                 }
@@ -186,7 +219,11 @@ void main(uint3 DTid : SV_DispatchThreadID)
                 if (myLevel > neighborMinLevel + 0.0001f) continue;
 
                 // Pass REVERSE direction (neighbor to me) for inertia calculation
-                float inflowFromNeighbor = CalculateFlowToNeighbor(neighbor, myCell, push.deltaTime, -neighborOffsets[dir]);
+                // FIXED: Pass terrain heights as separate parameters
+                float inflowFromNeighbor = CalculateFlowToNeighbor(
+                    neighbor, neighborTerrain,
+                    myCell, myTerrain,
+                    push.deltaTime, -neighborOffsets[dir]);
 
                 float neighborTotalOutflow = 0.0f;
                 [unroll]
@@ -197,10 +234,14 @@ void main(uint3 DTid : SV_DispatchThreadID)
                     if (nnIdx >= 0)
                     {
                         WaterCell nn = waterPrevious[nnIdx];
-                        float nnLevel = nn.terrainHeight + nn.waterHeight;
+                        float nnTerrain = GetTerrainHeight(nnIdx);  // FIXED
+                        float nnLevel = nnTerrain + nn.waterHeight;
                         if (nnLevel <= neighborMinLevel + 0.0001f)
                         {
-                            neighborTotalOutflow += CalculateFlowToNeighbor(neighbor, nn, push.deltaTime, neighborOffsets[ndir]);
+                            neighborTotalOutflow += CalculateFlowToNeighbor(
+                                neighbor, neighborTerrain,
+                                nn, nnTerrain,
+                                push.deltaTime, neighborOffsets[ndir]);
                         }
                     }
                 }
@@ -248,7 +289,9 @@ void main(uint3 DTid : SV_DispatchThreadID)
 
     WaterCell outputCell;
     outputCell.waterHeight = max(0.0f, newWaterHeight);
-    outputCell.terrainHeight = myCell.terrainHeight;
+    // FIXED: Write current terrain height from buffer (for consistency/debugging)
+    // This keeps WaterCell.terrainHeight in sync but simulation uses buffer
+    outputCell.terrainHeight = myTerrain;
     outputCell.velocityX = smoothedVelocity.x;
     outputCell.velocityZ = smoothedVelocity.y;
 

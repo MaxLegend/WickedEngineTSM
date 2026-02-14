@@ -340,6 +340,10 @@ namespace wi
 		// MODIFY - callback for rendering water
 		std::function<void(wi::graphics::CommandList)> customWaterRenderCallback;
 		std::function<void(wi::graphics::CommandList)> customWaterUpdateCallback;
+		// MODIFY - callback for rendering snow
+		std::function<void(wi::graphics::CommandList)>	snowRenderCallback;
+		std::function<void(wi::graphics::CommandList)> snowUpdateCallback;
+
 
 		struct CustomPostprocess
 		{

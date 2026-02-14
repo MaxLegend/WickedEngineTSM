@@ -2143,6 +2143,31 @@ namespace wi
 
 			device->RenderPassEnd(cmd);
 		}
+		if (snowRenderCallback) {
+			device->EventBegin("Update Water Constants", cmd);
+			if (snowUpdateCallback)
+			{
+				snowUpdateCallback(cmd);
+			}
+			device->EventEnd(cmd);
+
+			device->RenderPassBegin(rp, rp_count, cmd);
+
+			// Bind viewport
+			Viewport vp;
+			vp.width = (float)depthBuffer_Main.GetDesc().width;
+			vp.height = (float)depthBuffer_Main.GetDesc().height;
+			vp.min_depth = 0;
+			vp.max_depth = 1;
+			device->BindViewports(1, &vp, cmd);
+
+			// Bind camera
+			wi::renderer::BindCameraCB(*camera, camera_previous, camera_reflection, cmd);
+
+			snowRenderCallback(cmd);
+
+			device->RenderPassEnd(cmd);
+		}
 		if (customWaterRenderCallback)
 		{
 			device->EventBegin("Update Water Constants", cmd);

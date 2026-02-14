@@ -26,7 +26,8 @@ if (WICKED_DYNAMIC_LIBRARY)
     message(STATUS "Building WickedEngine as a shared library")
 else()
     set(WICKED_LIBRARY_TYPE STATIC
-            shaders/ShaderInterop_Water.h)
+            shaders/ShaderInterop_Water.h
+            shaders/ShaderInterop_TerrainEditor.h)
     message(STATUS "Building WickedEngine as a static library")
 endif()
 

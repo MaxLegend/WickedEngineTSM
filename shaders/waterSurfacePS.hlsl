@@ -1,266 +1,301 @@
-// ============================================================================
-// WATER SURFACE PIXEL SHADER
-// Full-featured water rendering with reflections, refractions, foam, and lighting
-// ============================================================================
-
 #define TRANSPARENT
 #define WATER
 #include "globals.hlsli"
 #include "waterSurfaceHF.hlsli"
 #include "lightingHF.hlsli"
-#include "fogHF.hlsli"
 
-// Additional textures for effects
 Texture2D<float2> texture_waterFlow : register(t1);
+Texture2D<float> texture_waterHeight : register(t0);
 
 [earlydepthstencil]
 float4 main(WaterPSInput input) : SV_TARGET
 {
-    // Early out for collapsed vertices (no water)
-    if (input.waterDepth < 0.01)
+    // DEBUG modes
+    #if DEBUG_MODE == 1
+    return float4(waterColor.rgb, 1.0);
+    #endif
+
+    #if DEBUG_MODE == 2
+    return float4(deepWaterColor.rgb, 1.0);
+    #endif
+
+    #if DEBUG_MODE == 3
+    return float4(extinctionColor, 1.0);
+    #endif
+
+    #if DEBUG_MODE == 4
+    return float4(normalize(input.normal) * 0.5 + 0.5, 1.0);
+    #endif
+
+    #if DEBUG_MODE == 7
+    return float4(input.uv, 0.0, 1.0);
+    #endif
+
+    #if DEBUG_MODE == 6
+    float depthVis = saturate(input.waterDepth / maxVisibleDepth);
+    return float4(depthVis, depthVis, 1.0 - depthVis, 1.0);
+    #endif
+
+    if (input.waterDepth < 0.001)
+    {
+        discard;
+    }
+    
+    // Edge detection using depth gradient
+    float edgeSoftness = saturate(1.0 - input.depthGradient);
+    
+    // Additional ddx/ddy based edge detection
+    float depthDX = abs(ddx(input.waterDepth));
+    float depthDY = abs(ddy(input.waterDepth));
+    float screenSpaceEdge = saturate(1.0 - (depthDX + depthDY) * 50.0);
+    
+    // Combine edge detection methods
+    float edgeBlend = min(edgeSoftness, screenSpaceEdge);
+    
+    // Dithered alpha test for very thin edges
+    float ditherThreshold = ditherPattern(input.pos.xy);
+    if(input.waterDepth < 0.1 && input.waterDepth < ditherThreshold * 0.15)
     {
         discard;
     }
 
-    // ========================================================================
-    // SETUP
-    // ========================================================================
-
     float3 V = input.GetViewDir();
     float dist = input.GetDistance();
-    float2 screenUV = input.pos.xy * GetCamera().internal_resolution_rcp;
-    uint2 pixel = uint2(input.pos.xy);
 
-    // Sample flow data if available
+    float2 screenUV = input.pos.xy * GetCamera().internal_resolution_rcp;
+    
+    // Sample flow direction
     float2 flowDir = float2(0, 0);
     [branch]
-    if (water.waterFlowTextureIndex >= 0)
+    if (waterFlowTextureIndex >= 0)
     {
-        flowDir = bindless_textures_float2[descriptor_index(water.waterFlowTextureIndex)]
+        flowDir = bindless_textures_float2[descriptor_index(waterFlowTextureIndex)]
             .SampleLevel(sampler_linear_clamp, input.uv, 0);
     }
-
-    // ========================================================================
-    // NORMAL CALCULATION
-    // ========================================================================
-
-    // Start with vertex normal
-    float3 N = normalize(input.normal);
-
-    // Add detail normals from noise (ripples)
-    float2 rippleUV1 = input.worldPos.xz * 0.3 + water.time * 0.05;
-    float2 rippleUV2 = input.worldPos.xz * 0.15 - water.time * 0.03;
-
-    float ripple1 = fbm(rippleUV1, 3) * 0.5;
-    float ripple2 = fbm(rippleUV2, 3) * 0.3;
-
-    // Calculate ripple normals via central differences
-    float epsilon = 0.1;
-    float rippleH = ripple1 + ripple2;
-    float rippleHx = fbm(rippleUV1 + float2(epsilon, 0), 3) * 0.5 + fbm(rippleUV2 + float2(epsilon, 0), 3) * 0.3;
-    float rippleHz = fbm(rippleUV1 + float2(0, epsilon), 3) * 0.5 + fbm(rippleUV2 + float2(0, epsilon), 3) * 0.3;
-
-    float3 rippleNormal = normalize(float3(
-        (rippleH - rippleHx) * 2.0,
-        1.0,
-        (rippleH - rippleHz) * 2.0
-    ));
-
-    // Blend ripple normal with base normal
-    float rippleStrength = 0.3 * saturate(input.waterDepth); // More ripples in deeper water
-    N = normalize(lerp(N, rippleNormal, rippleStrength));
-
-    // Add flow-based normal distortion
+    
     float flowStrength = length(flowDir);
-    if (flowStrength > 0.01)
-    {
-        float3 flowNormal = normalize(float3(flowDir.x * 0.5, 1.0, flowDir.y * 0.5));
-        N = normalize(lerp(N, flowNormal, saturate(flowStrength * 0.3)));
-    }
+    float2 flowDirNorm = flowStrength > 0.001 ? normalize(flowDir) : float2(0, 0);
 
-    // ========================================================================
-    // FRESNEL
-    // ========================================================================
+    // Calculate flow offset for animated textures (flow visualization)
+    float flowSpeed = flowStrength * 0.5;
+    float flowPhase = frac(time * flowSpeed * 0.1);
+    float2 flowOffset1 = flowDirNorm * flowPhase * 0.3;
+    float2 flowOffset2 = flowDirNorm * frac(flowPhase + 0.5) * 0.3;
 
-    float fresnel = waterFresnel(V, N, water.fresnelPower);
-
-    // ========================================================================
-    // BASE WATER COLOR
-    // ========================================================================
-
-    float4 waterColor = calculateWaterColor(
-        input.waterDepth,
-        water.waterColor,
-        water.deepWaterColor,
-        water.maxVisibleDepth
-    );
-
-    // ========================================================================
-    // REFRACTION
-    // ========================================================================
-
-    float3 refractionColor = waterColor.rgb;
-
-    [branch]
-    if (water.refractionStrength > 0.001 && GetCamera().texture_refraction_index >= 0)
-    {
-        // Perturb UV based on normal
-        float2 refractionUV = screenUV + N.xz * water.refractionStrength * 0.1;
-        refractionUV = saturate(refractionUV);
-
-        // Sample refraction texture
-        float3 refracted = bindless_textures[descriptor_index(GetCamera().texture_refraction_index)]
-            .SampleLevel(sampler_linear_clamp, refractionUV, 0).rgb;
-
-        // Apply water color tint and extinction
-        float3 extinction = calculateExtinction(input.waterDepth, water.extinctionColor);
-        refractionColor = refracted * extinction + waterColor.rgb * (1.0 - extinction);
-    }
-
-    // ========================================================================
-    // REFLECTION
-    // ========================================================================
-
-    float3 reflectionColor = float3(0.5, 0.6, 0.8); // Sky fallback color
-
-    [branch]
-    if (water.reflectionStrength > 0.001 && GetCamera().texture_reflection_index >= 0)
-    {
-        // Calculate reflection UV
-        float4 reflectionPos = mul(GetCamera().reflection_view_projection, float4(input.worldPos, 1));
-        float2 reflectionUV = clipspace_to_uv(reflectionPos.xy / reflectionPos.w);
-        reflectionUV += N.xz * 0.05; // Perturb by normal
-
-        reflectionColor = bindless_textures[descriptor_index(GetCamera().texture_reflection_index)]
-            .SampleLevel(sampler_linear_mirror, reflectionUV, 0).rgb;
-    }
-    else
-    {
-        // Environment reflection fallback - simple sky gradient
-        float3 R = reflect(-V, N);
-        float skyFactor = saturate(R.y * 0.5 + 0.5);
-        float3 skyColor = lerp(
-            float3(0.6, 0.7, 0.8),  // Horizon
-            float3(0.3, 0.5, 0.9),  // Zenith
-            skyFactor
-        );
-        reflectionColor = skyColor;
-    }
-
-    // ========================================================================
-    // COMBINE REFLECTION AND REFRACTION
-    // ========================================================================
-
-    float3 finalColor = lerp(refractionColor, reflectionColor, fresnel * water.reflectionStrength);
-
-    // ========================================================================
-    // LIGHTING
-    // ========================================================================
-
-    // Get sun direction and color
     ShaderWeather weather = GetWeather();
     float3 sunDir = normalize(unpack_half3(weather.sun_direction));
     float3 sunColor = unpack_half3(weather.sun_color);
+    float4 baseWaterColor = calculateWaterColor(
+        input.waterDepth,
+        waterColor,
+        deepWaterColor,
+        maxVisibleDepth
+    );
+    float3 N = normalize(input.normal);
 
-    // Diffuse lighting (subtle, water is mostly reflective)
-    float NdotL = saturate(dot(N, sunDir));
-    float3 diffuse = waterColor.rgb * NdotL * 0.3;
+    // Base ripples with flow offset
+    float2 rippleUV1 = input.worldPos.xz * 0.4 + time * 0.02 + flowOffset1;
+    float2 rippleUV2 = input.worldPos.xz * 0.2 - time * 0.01 + flowOffset2;
 
-    // Specular highlight (sun reflection)
-    float specular = calculateSpecular(V, N, sunDir, water.specularPower);
-    specular *= water.reflectionStrength;
+    float ripple1 = gradientNoise(rippleUV1);
+    float ripple2 = gradientNoise(rippleUV2);
+    
+    float epsilon = 0.05;
+    float h = ripple1 * 0.5 + ripple2 * 0.3;
+    float hx = (gradientNoise(rippleUV1 + float2(epsilon, 0)) * 0.5 +
+                gradientNoise(rippleUV2 + float2(epsilon, 0)) * 0.3) - h;
+    float hz = (gradientNoise(rippleUV1 + float2(0, epsilon)) * 0.5 +
+                gradientNoise(rippleUV2 + float2(0, epsilon)) * 0.3) - h;
+    float3 rippleNormal = normalize(float3(-hx * 4.0, 1.0, -hz * 4.0));
 
-    finalColor += diffuse;
-    finalColor += sunColor * specular * 2.0;
+    // Micro-normals based on flow direction
+    float3 microNormal = float3(0, 1, 0);
+    if (flowStrength > 0.02)
+    {
+        // Create flow-aligned noise pattern
+        float2 flowAlignedUV = input.worldPos.xz * 0.8;
+        float flowNoise1 = gradientNoise(flowAlignedUV + flowDirNorm * time * 0.15);
+        float flowNoise2 = gradientNoise(flowAlignedUV * 1.5 - flowDirNorm * time * 0.1);
+        
+        // Generate micro-normals perpendicular to flow
+        float microHx = gradientNoise(flowAlignedUV + float2(epsilon, 0) + flowDirNorm * time * 0.15) - flowNoise1;
+        float microHz = gradientNoise(flowAlignedUV + float2(0, epsilon) + flowDirNorm * time * 0.15) - flowNoise1;
+        
+        microNormal = normalize(float3(-microHx * 2.0, 1.0, -microHz * 2.0));
+        
+        // Blend micro-normals based on flow strength
+        float microBlend = saturate(flowStrength * 5.0) * 0.3;
+        rippleNormal = normalize(lerp(rippleNormal, microNormal, microBlend));
+    }
 
-    // Subsurface scattering approximation (light through shallow water)
-    float sss = saturate(1.0 - input.waterDepth / 2.0);
-    float3 sssColor = waterColor.rgb * sunColor * NdotL * sss * 0.5;
-    finalColor += sssColor;
+    float rippleStrength = 0.5 * edgeBlend;
+    float3 finalNormal = normalize(lerp(N, rippleNormal, rippleStrength));
+    
+    // Add flow directional bias to normals
+    if (flowStrength > 0.01)
+    {
+        float3 flowNormal = normalize(float3(flowDir.x * 0.8, 1.0, flowDir.y * 0.8));
+        finalNormal = normalize(lerp(finalNormal, flowNormal, saturate(flowStrength * 0.5)));
+    }
 
-    // ========================================================================
-    // FOAM
-    // ========================================================================
+    // Sample neighbor heights to detect steep slopes
+    float slopeGradient = 0.0;
+    [branch]
+    if (waterHeightTextureIndex >= 0)
+    {
+        float texelSize = 1.0 / 256.0; // Adjust based on actual texture size
+        float h0 = bindless_textures_float[descriptor_index(waterHeightTextureIndex)]
+            .SampleLevel(sampler_linear_clamp, input.uv, 0);
+        float hx = bindless_textures_float[descriptor_index(waterHeightTextureIndex)]
+            .SampleLevel(sampler_linear_clamp, input.uv + float2(texelSize, 0), 0);
+        float hz = bindless_textures_float[descriptor_index(waterHeightTextureIndex)]
+            .SampleLevel(sampler_linear_clamp, input.uv + float2(0, texelSize), 0);
+        
+        // Calculate gradient magnitude
+        float2 gradient = float2(hx - h0, hz - h0);
+        slopeGradient = length(gradient) * 10.0; // Scale for visibility
+    }
+
+    // Reduce visual artifacts on steep slopes by dampening effects
+    float slopeDamping = saturate(1.0 - slopeGradient);
+    rippleStrength *= slopeDamping;
+
+    #if DEBUG_MODE == 5
+    float fresnelDbg = waterFresnel(V, finalNormal, fresnelPower);
+    return float4(fresnelDbg, fresnelDbg, fresnelDbg, 1.0);
+    #endif
+
+    float fresnel = waterFresnel(V, finalNormal, fresnelPower);
+
+    float3 refractionColor = baseWaterColor.rgb;
+    [branch]
+    if (refractionStrength > 0.001 && GetCamera().texture_refraction_index >= 0)
+    {
+        // Add flow-based blur to refraction
+        float refractionBlur = saturate(flowStrength * 2.0);
+        float2 refractionUV = screenUV + finalNormal.xz * refractionStrength * 0.1;
+        refractionUV = saturate(refractionUV);
+
+        float3 refracted = bindless_textures[descriptor_index(GetCamera().texture_refraction_index)]
+            .SampleLevel(sampler_linear_clamp, refractionUV, refractionBlur * 2.0).rgb;
+        float3 extinction = calculateExtinction(input.waterDepth, extinctionColor);
+        refractionColor = refracted * extinction + baseWaterColor.rgb * (1.0 - extinction);
+    }
+
+    // REFLECTION LOGIC with flow-based blur
+    float3 R = reflect(-V, finalNormal);
+    float3 reflectionColor = float3(0, 0, 0);
+
+    // Mip level based on flow strength for natural blur
+    float reflectionRoughness = 2.0 + saturate(flowStrength * 3.0) * 2.0;
 
     [branch]
-    if (water.foamIntensity > 0.001)
+    if (GetScene().globalprobe >= 0)
+    {
+        TextureCube<half4> cubemap = bindless_cubemaps_half4[descriptor_index(GetScene().globalprobe)];
+        reflectionColor = cubemap.SampleLevel(sampler_linear_clamp, R, reflectionRoughness).rgb;
+    }
+    else
+    {
+        reflectionColor = GetDynamicSkyColor(R, false, false, true);
+    }
+
+    reflectionColor *= (baseWaterColor.rgb * 0.5 + 0.5);
+
+    // Combine using Fresnel
+    float3 finalColor = lerp(refractionColor, reflectionColor, fresnel * reflectionStrength);
+
+    // Direct Sun Diffuse
+    float NdotL = saturate(dot(finalNormal, sunDir));
+    float3 diffuse = baseWaterColor.rgb * NdotL * 0.3;
+    finalColor += diffuse;
+
+    // Direct Sun Specular
+    float specular = calculateSpecular(V, finalNormal, sunDir, specularPower);
+    specular *= reflectionStrength;
+    finalColor += sunColor * specular * 2.0;
+
+    // Subsurface Scattering
+    float sss = saturate(1.0 - input.waterDepth / 2.0);
+    float3 sssColor = baseWaterColor.rgb * sunColor * NdotL * sss * 0.5;
+    finalColor += sssColor;
+
+    // Flow visualization with edge smoothing
+    if (flowStrength > 0.05)
+    {
+        float2 flowStreakUV = input.worldPos.xz * 0.3;
+        float flowStreak = gradientNoise(flowStreakUV + flowDirNorm * time * 0.2);
+        flowStreak = pow(saturate(flowStreak), 4.0);
+        
+        float3 flowColor = float3(0.7, 0.85, 1.0) * flowStreak * saturate(flowStrength * 2.0);
+        finalColor += flowColor * 0.15 * edgeBlend;
+    }
+
+    // Foam Logic with edge smoothing
+    [branch]
+    if (foamIntensity > 0.001)
     {
         float foam = calculateFoam(
             input.waterDepth,
             flowDir,
-            water.foamThreshold,
-            water.foamIntensity,
+            foamThreshold,
+            foamIntensity,
             input.worldPos.xz,
-            water.time
+            time
         );
 
-        // Foam is white/bright
         float3 foamColor = float3(0.9, 0.95, 1.0);
-        finalColor = lerp(finalColor, foamColor, foam);
+        finalColor = lerp(finalColor, foamColor, foam * edgeBlend);
     }
 
-    // ========================================================================
-    // EDGE FOAM (where water meets terrain)
-    // ========================================================================
-
-    float edgeFoam = 1.0 - saturate(input.waterDepth / water.foamThreshold);
+    // Edge Foam with edge smoothing
+    float edgeFoam = 1.0 - saturate(input.waterDepth / foamThreshold);
     edgeFoam = pow(edgeFoam, 2.0);
-
-    // Animated edge foam
-    float edgeNoise = fbm(input.worldPos.xz * 2.0 + water.time * 0.5, 3);
+    float edgeNoise = gradientNoise(input.worldPos.xz * 2.0 + time * 0.5);
     edgeFoam *= smoothstep(0.3, 0.6, edgeNoise);
-
     float3 edgeFoamColor = float3(1.0, 1.0, 1.0);
-    finalColor = lerp(finalColor, edgeFoamColor, edgeFoam * 0.7);
+    finalColor = lerp(finalColor, edgeFoamColor, edgeFoam * 0.7 * slopeDamping * edgeBlend);
 
-    // ========================================================================
-    // CAUSTICS (light patterns on shallow water bottom)
-    // ========================================================================
-
+    // Caustics
     [branch]
     if (input.waterDepth < 3.0)
     {
         float causticDepth = saturate(1.0 - input.waterDepth / 3.0);
-
-        // Animated caustic pattern
         float2 causticUV = input.worldPos.xz * 0.5;
-        float caustic1 = fbm(causticUV + water.time * 0.1, 4);
-        float caustic2 = fbm(causticUV * 1.3 - water.time * 0.15, 4);
+        float caustic1 = gradientNoise(causticUV + time * 0.1);
+        float caustic2 = gradientNoise(causticUV * 1.3 - time * 0.15);
         float caustics = abs(caustic1 - caustic2);
         caustics = pow(caustics, 2.0) * 3.0;
 
-        finalColor += sunColor * caustics * causticDepth * NdotL * 0.3;
+        finalColor += sunColor * caustics * causticDepth * NdotL * 0.3 * slopeDamping * edgeBlend;
     }
 
-    // ========================================================================
-    // ALPHA AND DISTANCE FADE
-    // ========================================================================
-
-    // Base alpha from water color
-    float alpha = waterColor.a;
-
-    // Increase alpha with depth
-    alpha = lerp(alpha, 1.0, saturate(input.waterDepth / water.maxVisibleDepth));
-
-    // Fade out at distance
+    // Alpha / Fade Logic with edge smoothing
+    float alpha = baseWaterColor.a;
+    
+    // Soft fade based on depth
+    float depthAlpha = saturate(input.waterDepth / 0.3);
+    depthAlpha = smoothstep(0.0, 1.0, depthAlpha);
+    
+    // Apply edge blending
+    alpha *= depthAlpha * edgeBlend;
+    
+    // Distance fade
+    alpha = lerp(alpha, 1.0, saturate(input.waterDepth / maxVisibleDepth));
     float distanceFade = saturate(1.0 - (dist - GetCamera().z_far * 0.7) / (GetCamera().z_far * 0.3));
     alpha *= distanceFade;
-
-    // Edge fade
+    
+    // UV edge fade
     float edgeFadeX = smoothstep(0.0, 0.05, input.uv.x) * smoothstep(1.0, 0.95, input.uv.x);
     float edgeFadeZ = smoothstep(0.0, 0.05, input.uv.y) * smoothstep(1.0, 0.95, input.uv.y);
     alpha *= edgeFadeX * edgeFadeZ;
 
-    // Minimum alpha for visibility
-    alpha = max(alpha, 0.3);
-
-    // ========================================================================
-    // FOG
-    // ========================================================================
+    // Ensure minimum visibility for deep water
+    alpha = max(alpha, saturate(input.waterDepth / 1.0) * 0.3);
 
     float4 result = float4(finalColor, alpha);
 
-    // Apply fog from fogHF.hlsli
+    // Fog blending
     float3 cameraPos = GetCamera().position;
     half4 fogPart = GetFog(dist, cameraPos, V);
     result.rgb = lerp(result.rgb, fogPart.rgb, fogPart.a);

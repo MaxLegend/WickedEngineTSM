@@ -12,6 +12,9 @@ PUSHCONSTANT(params, WaterSimulationPushConstants);
 // Input: Water state buffer (structured)
 StructuredBuffer<WaterCell> waterBuffer : register(t0);
 
+// ADDED: Terrain heights buffer for accurate surface calculation
+StructuredBuffer<float> terrainHeights : register(t1);
+
 // Outputs: Render textures
 // R32_FLOAT - surface height (terrain + water) in world space
 RWTexture2D<float> outputHeightTexture : register(u0);
@@ -32,6 +35,9 @@ void main(uint3 DTid : SV_DispatchThreadID)
     // Read from structured buffer
     WaterCell cell = waterBuffer[bufferIndex];
 
+    // FIXED: Read terrain height from separate buffer (consistent with simulation)
+    float terrainHeight = terrainHeights[bufferIndex];
+
     // Calculate water depth - STRICT zero check
     float waterDepth = cell.waterHeight;
 
@@ -41,9 +47,9 @@ void main(uint3 DTid : SV_DispatchThreadID)
     {
         waterDepth = 0.0; // Ensure exactly zero
     }
-
-    // Calculate absolute surface height in world space
-    float surfaceHeight = cell.terrainHeight + waterDepth;
+	static const float VISUAL_TERRAIN_OFFSET = 0.25;
+    // FIXED: Calculate absolute surface height using terrain from buffer
+    float surfaceHeight = (terrainHeight- VISUAL_TERRAIN_OFFSET) + waterDepth;
 
     // Always output actual surface height for correct linear interpolation
     outputHeightTexture[DTid.xy] = surfaceHeight;
