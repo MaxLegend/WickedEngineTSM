@@ -252,7 +252,7 @@ half HgPhase(half g, half cosTheta)
 #ifdef USE_CornetteShanks
 	return CornetteShanksMiePhaseFunction(g, cosTheta);
 #else
-	// Reference implementation (i.e. not schlick approximation). 
+	// Reference implementation (i.e. not schlick approximation).
 	// See http://www.pbr-book.org/3ed-2018/Volume_Scattering/Phase_Functions.html
 	float numer = 1.0f - g * g;
 	float denom = 1.0f + g * g + 2.0f * g * cosTheta;
@@ -284,16 +284,16 @@ float2 RaySphereIntersect(float3 rayOrigin, float3 rayDirection, float3 sphereCe
 	float a = dot(rayDirection, rayDirection);
 	float b = 2.0 * dot(rayDirection, s0_r0);
 	float c = dot(s0_r0, s0_r0) - (sphereRadius * sphereRadius);
-    
+
 	float delta = b * b - 4.0 * a * c;
-    
+
 	float2 sol = -1;
-    
+
 	if (delta >= 0.0)
 	{
 		return (-b + float2(-1, 1) * sqrt(delta)) / (2.0 * a);
 	}
-    
+
 	return sol;
 }
 
@@ -304,7 +304,7 @@ float RaySphereIntersectNearest(float3 rayOrigin, float3 rayDirection, float3 sp
 	float2 sol = RaySphereIntersect(rayOrigin, rayDirection, sphereCenter, sphereRadius);
 	float sol0 = sol.x;
 	float sol1 = sol.y;
-    
+
 	if (sol0 < 0.0 && sol1 < 0.0)
 	{
 		return -1.0;
@@ -356,7 +356,7 @@ float3 GetTransmittance(AtmosphereParameters atmosphere, float pHeight, float su
 {
 	float2 uv;
 	LutTransmittanceParamsToUv(atmosphere, pHeight, sunZenithCosAngle, uv);
-    
+
 	float3 TransmittanceToSun = transmittanceLutTexture.SampleLevel(sampler_linear_clamp, uv, 0).rgb;
 	return TransmittanceToSun;
 }
@@ -371,14 +371,14 @@ half3 GetAtmosphereTransmittance(float3 worldPosition, float3 worldDirection, At
 	{
 		return 0;
 	}
-	
+
 	float pHeight = length(worldPosition);
 	const float3 UpVector = worldPosition / pHeight;
 	float SunZenithCosAngle = dot(worldDirection, UpVector);
-    
+
 	float2 uv;
 	LutTransmittanceParamsToUv(atmosphere, pHeight, SunZenithCosAngle, uv);
-    
+
 	half3 TransmittanceToSun = transmittanceLutTexture.SampleLevel(sampler_linear_clamp, uv, 0).rgb;
 	return TransmittanceToSun;
 }
@@ -387,7 +387,7 @@ half3 GetAtmosphericLightTransmittance(AtmosphereParameters atmosphere, float3 w
 {
 	const float3 planetCenterWorld = atmosphere.planetCenter * SKY_UNIT_TO_M;
 	const float3 planetCenterToWorldPos = (worldPosition - planetCenterWorld) * M_TO_SKY_UNIT;
-        
+
 	half3 atmosphereTransmittance = GetAtmosphereTransmittance(planetCenterToWorldPos, worldDirection, atmosphere, transmittanceLutTexture);
 	return atmosphereTransmittance;
 }
@@ -400,11 +400,11 @@ float3 GetSkyWorldCameraOrigin(AtmosphereParameters atmosphere, float3 cameraPos
 	const float3 planetCenterWorld = atmosphere.planetCenter * SKY_UNIT_TO_M;
 	const float bottomRadiusWorld = atmosphere.bottomRadius * SKY_UNIT_TO_M;
 	const float bottomRadiusWorldOffset = bottomRadiusWorld + offset;
-	
+
 	const float3 planetCenterToCameraWorld = cameraPosition - planetCenterWorld;
 	const float distanceToPlanetCenterWorld = length(planetCenterToCameraWorld);
 	const float3 planetCenterToCameraWorldNormalized = planetCenterToCameraWorld / distanceToPlanetCenterWorld;
-	
+
 	// If the camera is below the planet surface, we snap it back onto the surface.
 	// This is to make sure the sky is always visible even if the camera is inside the virtual planet.
 	return distanceToPlanetCenterWorld < bottomRadiusWorldOffset ?
@@ -415,7 +415,7 @@ float3 GetCameraPlanetPos(AtmosphereParameters atmosphere, float3 cameraPosition
 {
 	const float3 planetCenterWorld = atmosphere.planetCenter * SKY_UNIT_TO_M;
 	const float3 skyWorldCameraOrigin = GetSkyWorldCameraOrigin(atmosphere, cameraPosition);
-	
+
 	return (skyWorldCameraOrigin - planetCenterWorld) * M_TO_SKY_UNIT;
 }
 
@@ -485,6 +485,42 @@ half3 GetSunLuminance(float3 worldPosition, float3 worldDirection, float3 sunDir
 
 	return retval;
 }
+// Moon disk luminance — enlarged and sharper
+half3 GetMoonLuminance(float3 worldPosition, float3 worldDirection, float3 moonDirection,
+    half3 moonIlluminance, AtmosphereParameters atmosphere,
+    Texture2D<half4> transmittanceLutTexture)
+{
+    float3 retval = 0;
+    float t = RaySphereIntersectNearest(worldPosition, worldDirection, 0, atmosphere.bottomRadius);
+
+    if (t < 0) // no ground intersection
+    {
+        float VdotL = dot(worldDirection, normalize(moonDirection));
+        float angleFromMoon = acos(saturate(VdotL));
+
+        float moonElevation = moonDirection.y;
+        // Slight size increase near horizon for atmospheric effect
+        float horizonBlend = 1.0 - saturate(moonElevation * 3.0 + 0.3);
+        float moonRadiusRad = radians(lerp(1.5f, 2.5f, horizonBlend));
+
+        // Sharp disk edge with thin softening
+        float disk = 1.0 - smoothstep(moonRadiusRad * 0.85, moonRadiusRad, angleFromMoon);
+
+        // Tiny, tight halo only — no wide glow
+        float halo = exp(-angleFromMoon * 40.0) * 0.12;
+
+        float totalGlow = disk + halo;
+
+        retval = moonIlluminance * totalGlow * 2.5;
+
+        const float3 atmosphereTransmittance = GetAtmosphereTransmittance(
+            worldPosition, worldDirection, atmosphere, transmittanceLutTexture);
+        retval *= atmosphereTransmittance;
+    }
+
+    return retval;
+}
+
 float AerialPerspectiveDepthToSlice(float depth)
 {
 	return depth * (1.0 / AP_KM_PER_SLICE);
@@ -495,7 +531,7 @@ float AerialPerspectiveSliceToDepth(float slice)
 }
 
 float4 GetAerialPerspectiveTransmittance(float2 uv, float3 worldPosition, float3 cameraPosition, Texture3D<half4> cameraVolumeLutTexture)
-{	
+{
 	float tDepth = length((worldPosition * M_TO_SKY_UNIT) - (cameraPosition * M_TO_SKY_UNIT));
 	if (tDepth > 100000.0) // Далекие объекты
 	{
@@ -514,7 +550,7 @@ float4 GetAerialPerspectiveTransmittance(float2 uv, float3 worldPosition, float3
 
 	float4 luminance = weight * cameraVolumeLutTexture.SampleLevel(sampler_linear_clamp, float3(uv, w), 0);
 	//luminance *= frac(clamp(w * AP_SLICE_COUNT, 0, AP_SLICE_COUNT)); // Debug slices
-	
+
 	return luminance;
 }
 
@@ -553,8 +589,8 @@ SingleScatteringResult IntegrateScatteredLuminance(
 	{
 		return result;
 	}
-	
-	// Compute next intersection with atmosphere or ground 
+
+	// Compute next intersection with atmosphere or ground
 	float3 earthO = 0;
 	float tBottom = RaySphereIntersectNearest(worldPosition, worldDirection, earthO, atmosphere.bottomRadius);
 	float tTop = RaySphereIntersectNearest(worldPosition, worldDirection, earthO, atmosphere.topRadius);
@@ -565,7 +601,7 @@ SingleScatteringResult IntegrateScatteredLuminance(
 	{
 		if (tTop < 0.0)
 		{
-			tMax = 0.0; // No intersection with earth nor atmosphere: stop right away  
+			tMax = 0.0; // No intersection with earth nor atmosphere: stop right away
 			proceed = false;
 		}
 		else
@@ -593,7 +629,7 @@ SingleScatteringResult IntegrateScatteredLuminance(
 		}
 		tMax = min(tMax, tMaxMax);
 
-		// Sample count 
+		// Sample count
 		float sampleCount = sampleCountIni;
 		float sampleCountFloor = sampleCountIni;
 		float tMaxFloor = tMax;
@@ -609,18 +645,18 @@ SingleScatteringResult IntegrateScatteredLuminance(
 		ShaderEntity light = (ShaderEntity)0;
 		uint furthestCascade = 0;
 		bool validLight = false;
-		
+
 		if (opaqueShadow)
 		{
 			validLight = furthest_cascade_volumetrics(light, furthestCascade);
 		}
-		
+
 		// Phase functions
 		const float uniformPhase = UniformPhase();
 		const float3 wi = sunDirection;
 		const float3 wo = worldDirection;
 		float cosTheta = dot(wi, wo);
-		float miePhaseValue = HgPhase(atmosphere.miePhaseG, -cosTheta); // negate cosTheta because due to WorldDir being a "in" direction. 
+		float miePhaseValue = HgPhase(atmosphere.miePhaseG, -cosTheta); // negate cosTheta because due to WorldDir being a "in" direction.
 		float rayleighPhaseValue = RayleighPhase(cosTheta);
 
 		float3 globalL = sunIlluminance;
@@ -664,12 +700,12 @@ SingleScatteringResult IntegrateScatteredLuminance(
 				{
 					t = t0 + (t1 - t0) * sampleSegmentT;
 				}
-				
+
 				dt = t1 - t0;
 			}
 			else
 			{
-				//t = tMax * (s + SampleSegmentT) / SampleCount;            
+				//t = tMax * (s + SampleSegmentT) / SampleCount;
 				// Exact difference, important for accuracy of multiple scattering
 				float newT = tMax * (s + sampleSegmentT) / sampleCount;
 				dt = newT - t;
@@ -697,12 +733,12 @@ SingleScatteringResult IntegrateScatteredLuminance(
 				phaseTimesScattering = medium.scattering * uniformPhase;
 			}
 
-			// Earth shadow 
+			// Earth shadow
 			float tEarth = RaySphereIntersectNearest(P, sunDirection, earthO + PLANET_RADIUS_OFFSET * UpVector, atmosphere.bottomRadius);
 			float earthShadow = tEarth >= 0.0f ? 0.0f : 1.0f;
 
 			float3 shadowP = P * SKY_UNIT_TO_M + atmosphere.planetCenter * SKY_UNIT_TO_M;
-			
+
 			// Volumetric cloud shadow
 			if (volumetricCloudShadow && GetFrame().options & OPTION_BIT_VOLUMETRICCLOUDS_CAST_SHADOW)
 			{
@@ -714,14 +750,14 @@ SingleScatteringResult IntegrateScatteredLuminance(
 			{
 				float3 shadow_pos = mul(load_entitymatrix(light.GetMatrixIndex() + furthestCascade), float4(shadowP, 1)).xyz; // ortho matrix, no divide by .w
 				float3 shadow_uv = clipspace_to_uv(shadow_pos.xyz);
-				
+
 				if (is_saturated(shadow_uv))
 				{
 					earthShadow *= shadow_2D(light, shadow_pos.z, shadow_uv.xy, furthestCascade).r;
 				}
 			}
-			
-			// Dual scattering for multi scattering 
+
+			// Dual scattering for multi scattering
 
 			float3 multiScatteredLuminance = 0.0f;
 			if (multiScatteringApprox)
@@ -746,7 +782,7 @@ SingleScatteringResult IntegrateScatteredLuminance(
 			result.multiScatAs1 += throughput * MSint;
 #endif
 
-			// Evaluate input to multi scattering 
+			// Evaluate input to multi scattering
 			{
 				float3 newMS;
 
@@ -763,8 +799,8 @@ SingleScatteringResult IntegrateScatteredLuminance(
 			L += throughput * S * dt;
 			throughput *= SampleTransmittance;
 #else
-			// See slide 28 at http://www.frostbite.com/2015/08/physically-based-unified-volumetric-rendering-in-frostbite/ 
-			float3 Sint = (S - S * sampleTransmittance) / medium.extinction; // integrate along the current step segment 
+			// See slide 28 at http://www.frostbite.com/2015/08/physically-based-unified-volumetric-rendering-in-frostbite/
+			float3 Sint = (S - S * sampleTransmittance) / medium.extinction; // integrate along the current step segment
 			L += throughput * Sint; // accumulate and also take into account the transmittance from previous steps
 			throughput *= sampleTransmittance;
 #endif

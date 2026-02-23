@@ -1436,6 +1436,249 @@ namespace wi::scene
 			CreateStreamoutRenderData();
 		}
 	}
+
+	void MeshComponent::UpdateGeometryData(wi::graphics::CommandList cmd)
+{
+    if (!generalBuffer.IsValid())
+    {
+        wi::backlog::post("[MeshComponent::UpdateGeometryData] generalBuffer invalid, falling back to CreateRenderData",
+            wi::backlog::LogLevel::Warning);
+        CreateRenderData();
+        return;
+    }
+
+    if (vertex_positions.empty())
+    {
+        wi::backlog::post("[MeshComponent::UpdateGeometryData] No vertex positions to update",
+            wi::backlog::LogLevel::Warning);
+        return;
+    }
+
+    GraphicsDevice* device = wi::graphics::GetDevice();
+
+    // --- 1. Recompute AABB ---
+    aabb = wi::primitive::AABB();
+    for (const auto& pos : vertex_positions)
+        aabb = wi::primitive::AABB::Merge(aabb, wi::primitive::AABB(pos, pos));
+
+
+        // wi::backlog::post("[MeshComponent::UpdateGeometryData] AABB recomputed min=(" +
+        //     std::to_string(aabb._min.x) + "," + std::to_string(aabb._min.y) + "," + std::to_string(aabb._min.z) +
+        //     ") max=(" + std::to_string(aabb._max.x) + "," + std::to_string(aabb._max.y) + "," + std::to_string(aabb._max.z) + ")");
+
+    // --- 2. Upload positions (handle all three formats) ---
+    if (vb_pos_wind.IsValid())
+    {
+        wi::vector<uint8_t> posBuf(vb_pos_wind.size);
+        switch (position_format)
+        {
+        case Vertex_POS16::FORMAT:
+            for (size_t i = 0; i < vertex_positions.size(); ++i)
+            {
+                const uint8_t wind = vertex_windweights.empty() ? 0xFF : vertex_windweights[i];
+                Vertex_POS16 v;
+                v.FromFULL(aabb, vertex_positions[i], wind);
+                std::memcpy(posBuf.data() + i * sizeof(Vertex_POS16), &v, sizeof(v));
+            }
+            break;
+        case Vertex_POS32::FORMAT:
+            for (size_t i = 0; i < vertex_positions.size(); ++i)
+            {
+                Vertex_POS32 v;
+                v.FromFULL(vertex_positions[i]);
+                std::memcpy(posBuf.data() + i * sizeof(Vertex_POS32), &v, sizeof(v));
+            }
+            break;
+        default: // Vertex_POS32W::FORMAT
+            for (size_t i = 0; i < vertex_positions.size(); ++i)
+            {
+                const uint8_t wind = vertex_windweights.empty() ? 0xFF : vertex_windweights[i];
+                Vertex_POS32W v;
+                v.FromFULL(vertex_positions[i], wind);
+                std::memcpy(posBuf.data() + i * sizeof(Vertex_POS32W), &v, sizeof(v));
+            }
+            break;
+        }
+        device->UpdateBuffer(&generalBuffer, posBuf.data(), cmd, (uint64_t)posBuf.size(), vb_pos_wind.offset);
+
+
+            // wi::backlog::post("[MeshComponent::UpdateGeometryData] Positions uploaded: " +
+            //     std::to_string(vertex_positions.size()) + " verts, format=" + std::to_string((int)position_format));
+    }
+
+    // --- 3. Upload normals ---
+    if (vb_nor.IsValid() && !vertex_normals.empty())
+    {
+        wi::vector<Vertex_NOR> norBuf(vertex_normals.size());
+        for (size_t i = 0; i < vertex_normals.size(); ++i)
+            norBuf[i].FromFULL(vertex_normals[i]);
+        device->UpdateBuffer(&generalBuffer, norBuf.data(), cmd,
+            (uint64_t)(norBuf.size() * sizeof(Vertex_NOR)), vb_nor.offset);
+
+
+            // wi::backlog::post("[MeshComponent::UpdateGeometryData] Normals uploaded: " +
+            //     std::to_string(norBuf.size()) + " verts");
+    }
+
+    // --- 4. Upload tangents ---
+    if (vb_tan.IsValid() && !vertex_tangents.empty())
+    {
+        wi::vector<Vertex_TAN> tanBuf(vertex_tangents.size());
+        for (size_t i = 0; i < vertex_tangents.size(); ++i)
+            tanBuf[i].FromFULL(vertex_tangents[i]);
+        device->UpdateBuffer(&generalBuffer, tanBuf.data(), cmd,
+            (uint64_t)(tanBuf.size() * sizeof(Vertex_TAN)), vb_tan.offset);
+
+
+            // wi::backlog::post("[MeshComponent::UpdateGeometryData] Tangents uploaded: " +
+            //     std::to_string(tanBuf.size()) + " verts");
+    }
+
+    // --- 5. Rebuild CPU BVH if enabled ---
+    if (_flags & BVH_ENABLED)
+        BuildBVH();
+
+    // --- 6. Mark BLAS for refit (cheaper than full rebuild) ---
+    BLAS_state = BLAS_STATE_NEEDS_REFIT;
+
+    // wi::backlog::post("[MeshComponent::UpdateGeometryData] Geometry updated in-place (pos/nor/tan patched)",
+    //     wi::backlog::LogLevel::Success);
+}
+
+	// MODIFY многопоточный обновлятор
+	void MeshComponent::UpdateGeometryDataRange(wi::graphics::CommandList cmd, uint32_t firstVertex, uint32_t vertexCount)
+{
+    if (!generalBuffer.IsValid())
+    {
+        wi::backlog::post("[MeshComponent::UpdateGeometryDataRange] generalBuffer invalid, falling back to CreateRenderData",
+            wi::backlog::LogLevel::Warning);
+        CreateRenderData();
+        return;
+    }
+
+    const uint32_t totalVerts = (uint32_t)vertex_positions.size();
+    if (firstVertex >= totalVerts || vertexCount == 0)
+    {
+        wi::backlog::post("[MeshComponent::UpdateGeometryDataRange] Invalid range: first=" +
+            std::to_string(firstVertex) + " count=" + std::to_string(vertexCount) +
+            " totalVerts=" + std::to_string(totalVerts), wi::backlog::LogLevel::Warning);
+        return;
+    }
+
+    vertexCount = std::min(vertexCount, totalVerts - firstVertex);
+
+    GraphicsDevice* device = wi::graphics::GetDevice();
+    const size_t position_stride = GetFormatStride(position_format);
+
+        // wi::backlog::post("[MeshComponent::UpdateGeometryDataRange] Uploading verts [" +
+        //     std::to_string(firstVertex) + ".." + std::to_string(firstVertex + vertexCount) +
+        //     "] of " + std::to_string(totalVerts));
+
+    // Pre-allocate all pack buffers upfront
+    wi::vector<uint8_t> posBuf;
+    wi::vector<Vertex_NOR> norBuf;
+    wi::vector<Vertex_TAN> tanBuf;
+
+    if (vb_pos_wind.IsValid())
+        posBuf.resize(vertexCount * position_stride);
+    if (vb_nor.IsValid() && !vertex_normals.empty())
+        norBuf.resize(vertexCount);
+    if (vb_tan.IsValid() && !vertex_tangents.empty())
+        tanBuf.resize(vertexCount);
+
+    // --- Parallel packing via jobsystem ---
+    wi::jobsystem::context packCtx;
+
+    // Job: pack positions
+    if (!posBuf.empty())
+    {
+        wi::jobsystem::Execute(packCtx, [&](wi::jobsystem::JobArgs)
+        {
+            switch (position_format)
+            {
+            case Vertex_POS16::FORMAT:
+                for (uint32_t i = 0; i < vertexCount; ++i)
+                {
+                    const uint8_t wind = vertex_windweights.empty() ? 0xFF : vertex_windweights[firstVertex + i];
+                    Vertex_POS16 v;
+                    v.FromFULL(aabb, vertex_positions[firstVertex + i], wind);
+                    std::memcpy(posBuf.data() + i * sizeof(Vertex_POS16), &v, sizeof(v));
+                }
+                break;
+            case Vertex_POS32::FORMAT:
+                for (uint32_t i = 0; i < vertexCount; ++i)
+                {
+                    Vertex_POS32 v;
+                    v.FromFULL(vertex_positions[firstVertex + i]);
+                    std::memcpy(posBuf.data() + i * sizeof(Vertex_POS32), &v, sizeof(v));
+                }
+                break;
+            default: // Vertex_POS32W::FORMAT
+                for (uint32_t i = 0; i < vertexCount; ++i)
+                {
+                    const uint8_t wind = vertex_windweights.empty() ? 0xFF : vertex_windweights[firstVertex + i];
+                    Vertex_POS32W v;
+                    v.FromFULL(vertex_positions[firstVertex + i], wind);
+                    std::memcpy(posBuf.data() + i * sizeof(Vertex_POS32W), &v, sizeof(v));
+                }
+                break;
+            }
+        });
+    }
+
+    // Job: pack normals
+    if (!norBuf.empty())
+    {
+        wi::jobsystem::Execute(packCtx, [&](wi::jobsystem::JobArgs)
+        {
+            for (uint32_t i = 0; i < vertexCount; ++i)
+                norBuf[i].FromFULL(vertex_normals[firstVertex + i]);
+        });
+    }
+
+    // Job: pack tangents
+    if (!tanBuf.empty())
+    {
+        wi::jobsystem::Execute(packCtx, [&](wi::jobsystem::JobArgs)
+        {
+            for (uint32_t i = 0; i < vertexCount; ++i)
+                tanBuf[i].FromFULL(vertex_tangents[firstVertex + i]);
+        });
+    }
+
+    // Wait for all pack jobs
+    wi::jobsystem::Wait(packCtx);
+
+    // --- Sequential GPU upload (UpdateBuffer is not thread-safe) ---
+    if (!posBuf.empty())
+    {
+        device->UpdateBuffer(&generalBuffer, posBuf.data(), cmd,
+            (uint64_t)posBuf.size(),
+            vb_pos_wind.offset + (uint64_t)firstVertex * position_stride);
+    }
+    if (!norBuf.empty())
+    {
+        device->UpdateBuffer(&generalBuffer, norBuf.data(), cmd,
+            (uint64_t)(vertexCount * sizeof(Vertex_NOR)),
+            vb_nor.offset + (uint64_t)firstVertex * sizeof(Vertex_NOR));
+    }
+    if (!tanBuf.empty())
+    {
+        device->UpdateBuffer(&generalBuffer, tanBuf.data(), cmd,
+            (uint64_t)(vertexCount * sizeof(Vertex_TAN)),
+            vb_tan.offset + (uint64_t)firstVertex * sizeof(Vertex_TAN));
+    }
+
+    BLAS_state = BLAS_STATE_NEEDS_REFIT;
+
+    // wi::backlog::post("[MeshComponent::UpdateGeometryDataRange] Range update done: " +
+    //     std::to_string(vertexCount) + " verts @ offset " + std::to_string(firstVertex),
+    //     wi::backlog::LogLevel::Success);
+}
+
+
+
+
 	void MeshComponent::CreateStreamoutRenderData()
 	{
 		GraphicsDevice* device = wi::graphics::GetDevice();

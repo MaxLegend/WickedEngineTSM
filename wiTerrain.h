@@ -385,7 +385,7 @@ public:
         }
 
     }
-		
+
 	private:
 
 		float DeformLatitude(const XMFLOAT3& world_pos) const
@@ -824,7 +824,7 @@ struct TerrainChunkCache
 		wi::scene::Scene* scene = nullptr;
 		BiomeSystem biomeSystem; // MODIFY
 		NoiseGenerator noiseGenerator; // MODIFY
-		float snow_factor = 0.0f; 
+		float snow_factor = 0.0f;
 		void SetSnowFactor(float factor) { snow_factor = wi::math::Clamp(factor, 0.0f, 1.0f); }
 
 		wi::vector<wi::ecs::Entity> materialEntities;

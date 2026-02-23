@@ -106,7 +106,10 @@ namespace wi::renderer
 	size_t GetShaderDumpCount();
 	size_t GetShaderErrorCount();
 	size_t GetShaderMissingCount();
-
+	// MODIFY
+	using CustomTerrainGPUCallback = std::function<void(graphics::CommandList)>;
+	void SetCustomTerrainGPUCallback(CustomTerrainGPUCallback callback);
+	// MODIFY
 	bool LoadShader(
 		wi::graphics::ShaderStage stage,
 		wi::graphics::Shader& shader,
@@ -302,6 +305,7 @@ namespace wi::renderer
 	void DrawSky(const wi::scene::Scene& scene, wi::graphics::CommandList cmd);
 	// Draw shadow maps for each visible light that has associated shadow maps
 	void DrawSun(wi::graphics::CommandList cmd);
+	void DrawMoon(wi::graphics::CommandList cmd);
 	// Draw shadow maps for each visible light that has associated shadow maps
 	void DrawShadowmaps(
 		const Visibility& vis,

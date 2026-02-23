@@ -365,13 +365,21 @@ struct alignas(16) ShaderWeather
 	uint2 horizon; // packed half3
 	uint2 zenith; // packed half3
 
+	// float4 stars_rotation; // quaternion
+	//
+	// float3 padding_stars;
+	//
+	// float sky_rotation_sin;
+	// float sky_rotation_cos;
+	// float sky_exposure;
 	float4 stars_rotation; // quaternion
 
-	float3 padding_stars;
-
+	uint2 moon_direction;  // packed half3 — moon direction
+	uint2 moon_color;      // packed half3 — moon color with intensity
 	float sky_rotation_sin;
 	float sky_rotation_cos;
 	float sky_exposure;
+
 	float rain_amount;
 
 	float rain_length;

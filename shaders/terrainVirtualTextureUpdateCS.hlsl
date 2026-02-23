@@ -6,6 +6,7 @@
 #define BLENDMAP_VARIANT_LAYERS 4      // варианты
 #define BLENDMAP_BIOME_LAYERS 4        // биомы
 
+
 PUSHCONSTANT(push, TerrainVirtualTexturePush);
 
 #if !defined(UPDATE_NORMALMAP) && !defined(UPDATE_SURFACEMAP) && !defined(UPDATE_EMISSIVEMAP)
@@ -28,17 +29,17 @@ void main(uint3 DTid : SV_DispatchThreadID)
 
 	Texture2DArray blendmap = bindless_textures2DArray[descriptor_index(push.blendmap_texture)];
 	ByteAddressBuffer blendmap_buffer = bindless_buffers[descriptor_index(push.blendmap_buffer)];
-	
+
 #if defined(UPDATE_BASECOLORMAP) || defined(UPDATE_EMISSIVEMAP)
 	RWTexture2D<uint2> output = bindless_rwtextures_uint2[descriptor_index(push.output_texture)];
 #else
 	RWTexture2D<uint4> output = bindless_rwtextures_uint4[descriptor_index(push.output_texture)];
 #endif
-		
+
 #ifdef UPDATE_BASECOLORMAP
 	float3 block_rgb[16];
 #endif // UPDATE_BASECOLORMAP
-		
+
 #ifdef UPDATE_EMISSIVEMAP
 	float3 block_rgb[16];
 #endif // UPDATE_EMISSIVEMAP
@@ -59,7 +60,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 		const int2 pixel = push.offset + DTid.xy * 4 + block_offset;
 		const float2 uv = (pixel.xy + 0.5f) * push.resolution_rcp;
 		const float2 uv2 = float2(uv.x, 1 - uv.y);
-		
+
 		half4 total_color = 0;
 
 		// ===== ЧИТАЕМ ВСЕ 8 ВЕСОВ ПОВЕРХНОСТИ =====
@@ -121,6 +122,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 		// Нормализуем веса биомов
 		float biome_total = weight_equatorial + weight_tropical + weight_temperate + weight_polar + 0.0001f;
 		weight_equatorial /= biome_total;
+
 		weight_tropical /= biome_total;
 		weight_temperate /= biome_total;
 		weight_polar /= biome_total;
@@ -153,6 +155,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 			float biome_weight = biome_weights[biome_idx];
 			if (biome_weight < 0.001f)
 				continue;
+
 
 			for (uint surface_idx = 0; surface_idx < 8; ++surface_idx)
 			{

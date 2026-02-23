@@ -949,6 +949,8 @@ namespace wi::scene
 
 		shaderscene.weather.sun_color = wi::math::pack_half3(weather.sunColor);
 		shaderscene.weather.sun_direction = wi::math::pack_half3(weather.sunDirection);
+		shaderscene.weather.moon_color = wi::math::pack_half3(weather.moonColor);
+		shaderscene.weather.moon_direction = wi::math::pack_half3(weather.moonDirection);
 		shaderscene.weather.most_important_light_index = weather.most_important_light_index;
 		shaderscene.weather.ambient = wi::math::pack_half3(weather.ambient);
 		shaderscene.weather.sky_rotation_sin = std::sin(weather.sky_rotation);
@@ -4961,7 +4963,16 @@ namespace wi::scene
 				XMStoreFloat3(&light.direction, XMVector3Normalize(XMVector3TransformNormal(XMVectorSet(0, 1, 0, 0), W)));
 				aabb.createFromHalfWidth(XMFLOAT3(0, 0, 0), XMFLOAT3(FLT_MAX, FLT_MAX, FLT_MAX));
 				locker.lock();
-				if (args.jobIndex < weather.most_important_light_index)
+					if (light.IsMoon())
+					{
+						// Moon light drives weather.moonDirection/moonColor
+						weather.moonDirection = light.direction;
+						weather.moonColor.x = light.color.x * light.intensity;
+						weather.moonColor.y = light.color.y * light.intensity;
+						weather.moonColor.z = light.color.z * light.intensity;
+
+					}
+					else if (args.jobIndex < weather.most_important_light_index)
 				{
 					weather.most_important_light_index = args.jobIndex;
 					weather.sunColor = light.color;

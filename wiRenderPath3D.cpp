@@ -1419,6 +1419,9 @@ namespace wi
 					wi::renderer::DRAWSCENE_SKIP_PLANAR_REFLECTION_OBJECTS
 				);
 				wi::renderer::DrawSky(*scene, cmd);
+
+
+
 				wi::renderer::DrawScene(
 					visibility_reflection,
 					RENDERPASS_MAIN,
@@ -1615,6 +1618,7 @@ namespace wi
 					cmd,
 					wi::renderer::DRAWSCENE_IMPOSTOR
 				);
+
 			}
 			else
 			{
@@ -1643,10 +1647,14 @@ namespace wi
 					cmd,
 					drawscene_flags
 				);
+
+
 				wi::renderer::DrawSky(*scene, cmd);
+
 				wi::profiler::EndRange(range); // Opaque Scene
 			}
-
+			// MODIFY DRAW MOON
+			wi::renderer::DrawMoon(cmd);
 			// Blend Aerial Perspective on top:
 			if (scene->weather.IsRealisticSky() && scene->weather.IsRealisticSkyAerialPerspective())
 			{
@@ -1728,6 +1736,10 @@ namespace wi
 			wi::renderer::BindCommonResources(cmd);
 
 			RenderLightShafts(cmd);
+
+
+
+
 
 			RenderVolumetrics(cmd);
 
@@ -1896,9 +1908,11 @@ namespace wi
 			);
 		}
 	}
+
 	void RenderPath3D::RenderLightShafts(CommandList cmd) const
 	{
 		XMVECTOR sunDirection = XMLoadFloat3(&scene->weather.sunDirection);
+
 		if (getLightShaftsEnabled() && XMVectorGetX(XMVector3Dot(sunDirection, camera->GetAt())) > 0)
 		{
 			GraphicsDevice* device = wi::graphics::GetDevice();
@@ -1964,6 +1978,9 @@ namespace wi
 				}
 
 				device->RenderPassEnd(cmd);
+
+
+
 			}
 
 			// Radial blur on the sun:
@@ -1988,6 +2005,7 @@ namespace wi
 			}
 			device->EventEnd(cmd);
 		}
+
 	}
 	void RenderPath3D::RenderVolumetrics(CommandList cmd) const
 	{
@@ -2735,6 +2753,9 @@ namespace wi
 						wi::renderer::DRAWSCENE_IMPOSTOR |
 						wi::renderer::DRAWSCENE_HAIRPARTICLE
 					);
+
+
+
 					device->RenderPassEnd(cmd);
 				}
 				if (camera.render_to_texture.depthstencil_resolved.IsValid())
@@ -2775,6 +2796,7 @@ namespace wi
 						wi::renderer::DRAWSCENE_TRANSPARENT
 					);
 					wi::renderer::DrawSky(*scene, cmd);
+
 					wi::renderer::DrawLightVisualizers(visibility, cmd);
 					device->RenderPassEnd(cmd);
 
@@ -2790,6 +2812,7 @@ namespace wi
 			});
 		}
 	}
+
 
 	void RenderPath3D::setAO(AO value)
 	{

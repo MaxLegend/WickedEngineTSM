@@ -851,7 +851,8 @@ namespace wi::scene
 
 		// Rebuilds CPU-side BVH acceleration structure
 		void BuildBVH();
-
+		void UpdateGeometryData(wi::graphics::CommandList cmd); // MODIFY
+		void UpdateGeometryDataRange(wi::graphics::CommandList cmd, uint32_t firstVertex, uint32_t vertexCount);// MODIFY
 		size_t GetMemoryUsageCPU() const;
 		size_t GetMemoryUsageGPU() const;
 		size_t GetMemoryUsageBVH() const;
@@ -1351,6 +1352,7 @@ namespace wi::scene
 			VISUALIZER = 1 << 2,
 			LIGHTMAPONLY_STATIC = 1 << 3,
 			VOLUMETRICCLOUDS = 1 << 4,
+			IS_MOON = 1 << 5
 		};
 		uint32_t _flags = EMPTY;
 
@@ -1390,6 +1392,9 @@ namespace wi::scene
 		int maskTexDescriptor = -1;
 
 		wi::vector<wi::Resource> lensFlareRimTextures;
+
+		constexpr void SetMoon(bool value) { if (value) { _flags |= IS_MOON; } else { _flags &= ~IS_MOON; } }
+		constexpr bool IsMoon() const { return _flags & IS_MOON; }
 
 		constexpr void SetCastShadow(bool value) { if (value) { _flags |= CAST_SHADOW; } else { _flags &= ~CAST_SHADOW; } }
 		constexpr void SetVolumetricsEnabled(bool value) { if (value) { _flags |= VOLUMETRICS; } else { _flags &= ~VOLUMETRICS; } }
@@ -1871,6 +1876,8 @@ namespace wi::scene
 
 		XMFLOAT3 sunColor = XMFLOAT3(0, 0, 0);
 		XMFLOAT3 sunDirection = XMFLOAT3(0, 1, 0);
+		XMFLOAT3 moonColor = XMFLOAT3(0.7f, 0.8f, 1.0f); // cool blueish moonlight
+		XMFLOAT3 moonDirection = XMFLOAT3(0, 1, 0);        // opposite of sun by default
 
 		float skyExposure = 1;
 		XMFLOAT3 horizon = XMFLOAT3(0.0f, 0.0f, 0.0f);

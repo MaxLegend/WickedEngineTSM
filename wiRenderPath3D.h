@@ -92,6 +92,8 @@ namespace wi
 
 		void RenderCameraComponents(wi::jobsystem::context& ctx) const;
 
+
+
 	public:
 		wi::graphics::Texture rtMain;
 		wi::graphics::Texture rtMain_render; // can be MSAA
@@ -172,6 +174,8 @@ namespace wi
 		virtual void RenderSSR(wi::graphics::CommandList cmd) const;
 		virtual void RenderSSGI(wi::graphics::CommandList cmd) const;
 		virtual void RenderOutline(wi::graphics::CommandList cmd) const;
+
+
 		virtual void RenderLightShafts(wi::graphics::CommandList cmd) const;
 		virtual void RenderVolumetrics(wi::graphics::CommandList cmd) const;
 		virtual void RenderSceneMIPChain(wi::graphics::CommandList cmd) const;

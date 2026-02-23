@@ -697,6 +697,7 @@ enum SKYRENDERING
 	SKYRENDERING_STATIC,
 	SKYRENDERING_DYNAMIC,
 	SKYRENDERING_SUN,
+	SKYRENDERING_MOON,
 	SKYRENDERING_ENVMAPCAPTURE_STATIC,
 	SKYRENDERING_ENVMAPCAPTURE_DYNAMIC,
 	SKYRENDERING_COUNT
@@ -946,6 +947,7 @@ void LoadShaders()
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_SKY_STATIC], "skyPS_static.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_SKY_DYNAMIC], "skyPS_dynamic.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_SUN], "sunPS.cso"); });
+	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_MOON], "moonPS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_SHADOW_ALPHATEST], "shadowPS_alphatest.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_SHADOW_TRANSPARENT], "shadowPS_transparent.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_SHADOW_WATER], "shadowPS_water.cso"); });
@@ -1606,6 +1608,13 @@ void LoadShaders()
 			desc.vs = &shaders[VSTYPE_SKY];
 			desc.ps = &shaders[PSTYPE_SUN];
 			break;
+
+			case SKYRENDERING_MOON:
+				desc.bs = &blendStates[BSTYPE_ADDITIVE];
+				desc.vs = &shaders[VSTYPE_SKY];
+				desc.ps = &shaders[PSTYPE_MOON];
+				desc.dss = &depthStencils[DSSTYPE_DEPTHDISABLED];
+				break;
 		case SKYRENDERING_ENVMAPCAPTURE_STATIC:
 			desc.bs = &blendStates[BSTYPE_OPAQUE];
 			desc.vs = &shaders[VSTYPE_ENVMAP_SKY];
@@ -5353,8 +5362,13 @@ void UpdateRenderData(
 
 	device->EventEnd(cmd);
 }
+	// MODIFY
+	static CustomTerrainGPUCallback s_customTerrainGPUCallback = nullptr;
 
-
+	void SetCustomTerrainGPUCallback(CustomTerrainGPUCallback callback)
+	{
+		s_customTerrainGPUCallback = callback;
+	}// MODIFY
 void UpdateRenderDataAsync(
 	const Visibility& vis,
 	const FrameCB& frameCB,
@@ -5369,7 +5383,10 @@ void UpdateRenderDataAsync(
 	{
 		vis.scene->terrains[i].UpdateVirtualTexturesGPU(cmd);
 	}
-
+		if (s_customTerrainGPUCallback)
+		{
+			s_customTerrainGPUCallback(cmd);
+		}
 	// Wetmaps will be initialized:
 	for (uint32_t objectIndex = 0; objectIndex < vis.scene->objects.GetCount(); ++objectIndex)
 	{
@@ -8902,21 +8919,23 @@ void ComputeSkyAtmosphereCameraVolumeLut(CommandList cmd)
 void DrawSky(const Scene& scene, CommandList cmd)
 {
 	device->EventBegin("DrawSky", cmd);
-	
+
+
 	if (scene.weather.skyMap.IsValid())
 	{
 		device->BindPipelineState(&PSO_sky[SKYRENDERING_STATIC], cmd);
+	//	wi::backlog::post("[wiRenderer::DrawSky] Draw SKYRENDERING_STATIC called");
 	}
 	else
 	{
 		device->BindPipelineState(&PSO_sky[SKYRENDERING_DYNAMIC], cmd);
+	//	wi::backlog::post("[wiRenderer::DrawSky] Draw SKYRENDERING_DYNAMIC called");
 	}
-
-	BindCommonResources(cmd);
-
-	device->Draw(3, 0, cmd);
+		BindCommonResources(cmd);
+		device->Draw(3, 0, cmd);
 
 	device->EventEnd(cmd);
+
 }
 void DrawSun(CommandList cmd)
 {
@@ -8931,6 +8950,15 @@ void DrawSun(CommandList cmd)
 	device->EventEnd(cmd);
 }
 
+	void DrawMoon(CommandList cmd)
+	{
+		device->EventBegin("DrawMoon", cmd);
+		device->BindPipelineState(&PSO_sky[SKYRENDERING_MOON], cmd);
+		BindCommonResources(cmd);
+		device->Draw(3, 0, cmd);
+	//	wi::backlog::post("[wiRenderer::DrawMoon] Draw called");
+		device->EventEnd(cmd);
+	}
 
 void RefreshEnvProbes(const Visibility& vis, CommandList cmd)
 {

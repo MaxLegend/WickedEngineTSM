@@ -904,6 +904,9 @@ float acosFastPositive(float x)
 
 inline half3 GetSunColor() { return unpack_half3(GetWeather().sun_color); } // sun color with intensity applied
 inline half3 GetSunDirection() { return normalize(unpack_half3(GetWeather().sun_direction)); }
+inline half3 GetMoonColor() { return unpack_half3(GetWeather().moon_color); }
+inline half3 GetMoonDirection() { return normalize(unpack_half3(GetWeather().moon_direction)); }
+
 inline half3 GetHorizonColor() { return unpack_half3(GetWeather().horizon); }
 inline half3 GetZenithColor() { return unpack_half3(GetWeather().zenith); }
 inline half3 GetAmbientColor() { return unpack_half3(GetWeather().ambient); }

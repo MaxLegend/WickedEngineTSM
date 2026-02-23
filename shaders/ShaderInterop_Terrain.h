@@ -32,5 +32,18 @@ struct alignas(16) ShaderTerrain
 		chunk_buffer_range = 0;
 	}
 };
+CBUFFER(TerrainVirtualTextureCB, CBSLOT_RENDERER_MISC)
+{
+	uint write_size;
+	uint dest_texture;
+	float2 resolution_rcp;
 
+	uint2 write_offset;
+	int blendmap_texture;
+	int biome_texture;
+
+	int heightmap_texture;
+	int material_offset;
+	uint2 padding;
+};
 #endif // WI_SHADERINTEROP_TERRAIN_H
