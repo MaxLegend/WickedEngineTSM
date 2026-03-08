@@ -378,6 +378,8 @@ namespace wi::renderer
 		wi::graphics::CommandList cmd
 	);
 
+
+
 	struct LuminanceResources
 	{
 		wi::graphics::GPUBuffer luminance; // result luminance value
