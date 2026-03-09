@@ -94,12 +94,19 @@ float3 gerstnerWave(float2 pos, float2 direction, float steepness, float wavelen
 
 float3 calculateWaveDisplacement(float2 worldPosXZ, float t, float amplitude, float frequency)
 {
-    float3 displacement = float3(0, 0, 0);
-    displacement += gerstnerWave(worldPosXZ, float2(1, 0), 0.25, 60.0, t * 0.8) * amplitude;
-    displacement += gerstnerWave(worldPosXZ, float2(0.7, 0.7), 0.2, 30.0, t * 1.1) * amplitude * 0.7;
-    displacement += gerstnerWave(worldPosXZ, float2(-0.3, 0.9), 0.15, 15.0, t * 1.3) * amplitude * 0.4;
-    displacement += gerstnerWave(worldPosXZ, float2(0.5, -0.5), 0.1, 8.0, t * 1.5) * amplitude * 0.2;
-    return displacement;
+    float3 d = float3(0, 0, 0);
+    // Large primary swells — two perpendicular dominant directions
+    d += gerstnerWave(worldPosXZ, float2( 0.92f,  0.38f), 0.22f, 58.0f, t * 0.72f) * amplitude;
+    d += gerstnerWave(worldPosXZ, float2(-0.28f,  0.96f), 0.18f, 47.0f, t * 0.63f) * amplitude * 0.85f;
+    // Counter-swell — nearly opposite directions for interference patterns
+    d += gerstnerWave(worldPosXZ, float2(-0.88f, -0.47f), 0.13f, 31.0f, t * 0.91f) * amplitude * 0.55f;
+    d += gerstnerWave(worldPosXZ, float2( 0.55f, -0.83f), 0.11f, 24.0f, t * 1.05f) * amplitude * 0.45f;
+    // Wind chop — high-frequency, 4 scattered directions for chaotic surface
+    d += gerstnerWave(worldPosXZ, float2( 0.38f,  0.92f), 0.07f, 11.0f, t * 1.65f) * amplitude * 0.28f;
+    d += gerstnerWave(worldPosXZ, float2(-0.71f,  0.70f), 0.06f,  8.0f, t * 1.95f) * amplitude * 0.22f;
+    d += gerstnerWave(worldPosXZ, float2( 0.98f, -0.19f), 0.05f,  6.0f, t * 2.20f) * amplitude * 0.18f;
+    d += gerstnerWave(worldPosXZ, float2(-0.35f, -0.93f), 0.04f,  4.5f, t * 2.50f) * amplitude * 0.14f;
+    return d;
 }
 
 float3 calculateWaveNormal(float2 worldPosXZ, float t, float amplitude, float frequency)
@@ -158,14 +165,14 @@ float calculateSpecular(float3 viewDir, float3 normal, float3 lightDir, float po
 // Dithering pattern for smooth edges
 float ditherPattern(float2 screenPos)
 {
-    const float4x4 thresholdMatrix = 
+    const float4x4 thresholdMatrix =
     {
         1.0 / 17.0,  9.0 / 17.0,  3.0 / 17.0, 11.0 / 17.0,
         13.0 / 17.0,  5.0 / 17.0, 15.0 / 17.0,  7.0 / 17.0,
         4.0 / 17.0, 12.0 / 17.0,  2.0 / 17.0, 10.0 / 17.0,
         16.0 / 17.0,  8.0 / 17.0, 14.0 / 17.0,  6.0 / 17.0
     };
-    
+
     uint x = uint(screenPos.x) % 4;
     uint y = uint(screenPos.y) % 4;
     return thresholdMatrix[x][y];

@@ -24,14 +24,14 @@ void main(uint DTid : SV_DispatchThreadID)
 		normal = normalize(normal);
 		drying *= lerp(4, 1, pow8(saturate(normal.y))); // modulate drying speed based on surface slope
 	}
-		
+
 	RWBuffer<float> wetmap = bindless_rwbuffers_float[descriptor_index(push.wetmap)];
 
 	float prev = wetmap[DTid];
 	float current = prev;
 
 	bool drying_enabled = true;
-	
+
 	const ShaderOcean ocean = GetWeather().ocean;
 	float3 ocean_pos = float3(world_pos.x, ocean.water_height, world_pos.z);
 	[branch]
@@ -74,12 +74,12 @@ void main(uint DTid : SV_DispatchThreadID)
 
 		if(shadow == 0)
 			drying_enabled = false;
-		
+
 		current = lerp(current, smoothstep(0, 1.4, sqrt(shadow)), saturate(GetDeltaTime() * 0.5));
 	}
 
 	if(drying_enabled)
 		current = lerp(current, 0, GetDeltaTime() * drying);
-	
+
 	wetmap[DTid] = current;
 }

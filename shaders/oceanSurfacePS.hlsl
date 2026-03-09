@@ -17,18 +17,18 @@ float4 main(PSIn input) : SV_TARGET
 	float lineardepth = GetCamera().IsOrtho() ? ((1 - input.pos.z) * GetCamera().z_far) : input.pos.w;
 	half4 color = xOceanWaterColor;
 	float2 ScreenCoord = input.pos.xy * GetCamera().internal_resolution_rcp;
-	
+
 	float3 V = input.GetViewVector();
 	float dist = length(V);
 	V /= dist;
-	
+
 	uint2 pixel = input.pos.xy;
 
 	const half gradient_fade = saturate(dist * 0.001);
 	const half4 gradientNear = texture_gradientmap.Sample(sampler_aniso_wrap, input.uv);
 	const half4 gradientFar = texture_gradientmap.Sample(sampler_aniso_wrap, input.uv * 0.125);
 	half4 gradient = lerp(gradientNear, gradientFar, gradient_fade);
-	
+
 	[branch]
 	if (GetCamera().texture_waterriples_index >= 0)
 	{
@@ -57,9 +57,9 @@ float4 main(PSIn input) : SV_TARGET
 	TiledLighting(surface, lighting, GetFlatTileIndex(pixel));
 
 	const float bump_strength = 0.1;
-	
+
 	float4 water_plane = GetCamera().reflection_plane;
-	
+
 	[branch]
 	if (GetCamera().texture_reflection_index >= 0)
 	{
@@ -89,7 +89,7 @@ float4 main(PSIn input) : SV_TARGET
 	if (GetCamera().texture_refraction_index >= 0)
 	{
 		// Water refraction:
-		const float camera_above_water = dot(float4(GetCamera().position, 1), water_plane) < 0; 
+		const float camera_above_water = dot(float4(GetCamera().position, 1), water_plane) < 0;
 		Texture2D texture_refraction = bindless_textures[descriptor_index(GetCamera().texture_refraction_index)];
 		// First sample using full perturbation:
 		float2 refraction_uv = ScreenCoord.xy + surface.N.xz * bump_strength;
@@ -124,7 +124,7 @@ float4 main(PSIn input) : SV_TARGET
 		surface.refraction.rgb *= transmittance;
 		color.a = 1;
 	}
-	
+
 #if 1
 	// FOAM:
 	float water_depth_diff = abs(texture_lineardepth[pixel] * GetCamera().z_far - lineardepth); // Note: for the shore foam, this is more accurate than water plane distance
@@ -150,14 +150,13 @@ float4 main(PSIn input) : SV_TARGET
 #endif
 
 	ApplyLighting(surface, lighting, color);
-	
+
 	// Blend out at distance:
 	color.a = saturate(1 - saturate(dist / GetCamera().z_far - 0.8) * 5.0); // fade will be on edge and inwards 20%
-	
+
 	ApplyAerialPerspective(ScreenCoord, surface.P, color);
-	
+
 	ApplyFog(dist, V, color);
 
 	return saturateMediump(color);
 }
-

@@ -14,6 +14,8 @@ StructuredBuffer<WaterCell> waterBuffer : register(t0);
 
 // ADDED: Terrain heights buffer for accurate surface calculation
 StructuredBuffer<float> terrainHeights : register(t1);
+StructuredBuffer<WaterCell> waterBufferPrev : register(t2);
+#define DEPTH_TEMPORAL_BLEND 0.2f
 
 // Outputs: Render textures
 // R32_FLOAT - surface height (terrain + water) in world space
@@ -41,11 +43,22 @@ void main(uint3 DTid : SV_DispatchThreadID)
     // Calculate water depth - STRICT zero check
     float waterDepth = cell.waterHeight;
 
-    // CRITICAL: Only render where there's actual water (not just waves)
-    // Zero threshold - if waterHeight <= 0, this cell has NO water
+ // Hard-zero dry cells immediately (no smoothing for absent water)
     if (waterDepth <= 0.0)
     {
-        waterDepth = 0.0; // Ensure exactly zero
+        waterDepth = 0.0;
+    }
+
+    // Temporal smoothing: blend with previous frame depth to kill flickering
+    // during active spreading (rapid depth oscillation between neighbor cells)
+    {
+        float prevDepth = max(waterBufferPrev[bufferIndex].waterHeight, 0.0f);
+        if (waterDepth > 0.0f)
+        {
+            // Blend toward new value; if prev was 0 - start from 0 (no phantom water)
+            waterDepth = lerp(prevDepth, waterDepth, DEPTH_TEMPORAL_BLEND);
+        }
+        // If waterDepth == 0 - stays 0, no blending (ensures dry cells stay dry)
     }
 	static const float VISUAL_TERRAIN_OFFSET = 0.25;
     // FIXED: Calculate absolute surface height using terrain from buffer

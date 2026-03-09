@@ -192,6 +192,13 @@ wi::vector<std::pair<Texture, Texture>> deferredBCQueue;
 static const uint32_t vertexCount_uvsphere = arraysize(UVSPHERE);
 static const uint32_t vertexCount_cone = arraysize(CONE);
 
+	// Custom water system wetmap integration
+	static std::atomic<int>      g_wetmapWaterHeightTex{ -1 };
+	static XMFLOAT3              g_wetmapWaterGridOrigin{ 0, 0, 0 };
+	static float                 g_wetmapWaterCellSize   = 1.0f;
+	static uint32_t              g_wetmapWaterGridWidth  = 0;
+	static uint32_t              g_wetmapWaterGridHeight = 0;
+
 std::atomic_bool initialized{ false };
 
 bool volumetric_clouds_precomputed = false;
@@ -2639,6 +2646,23 @@ void SetUpStates()
 	device->CreateSampler(&samplerDesc, &samplers[SAMPLER_CMP_DEPTH]);
 }
 
+	//  MODIFY ========================================
+	// void wi::renderer::SetCustomWaterForWetmap(int descriptorIndex,
+	// 										XMFLOAT3 gridOrigin,
+	// 										float cellSize,
+	// 										uint32_t gridWidth,
+	// 										uint32_t gridHeight) {
+	// g_wetmapWaterHeightTex.store(descriptorIndex);
+	// g_wetmapWaterGridOrigin = gridOrigin;
+	// g_wetmapWaterCellSize   = cellSize;
+	// g_wetmapWaterGridWidth  = gridWidth;
+	// g_wetmapWaterGridHeight = gridHeight;
+	// // wi::backlog::post("[wiRenderer::SetCustomWaterForWetmap] Registered water height tex descriptor=" +
+	// // 	   std::to_string(descriptorIndex) +
+	// // 	   " grid=" + std::to_string(gridWidth) + "x" + std::to_string(gridHeight) +
+	// // 	   " cellSize=" + std::to_string(cellSize));
+//}
+	// MODIFY ========================================
 const GPUBuffer& GetIndexBufferForQuads(uint32_t max_quad_count)
 {
 	const size_t required_max_index = max_quad_count * 4u;
@@ -11075,8 +11099,9 @@ void RefreshWetmaps(const Visibility& vis, CommandList cmd)
 	BindCommonResources(cmd);
 	device->BindComputeShader(&shaders[CSTYPE_WETMAP_UPDATE], cmd);
 
-	WetmapPush push = {};
-	push.rain_amount = vis.scene->weather.rain_amount;
+		WetmapPush push = {};
+		push.rain_amount        = vis.scene->weather.rain_amount;
+
 
 	// Note: every object wetmap is updated, not just visible
 	for (uint32_t objectIndex = 0; objectIndex < vis.scene->objects.GetCount(); ++objectIndex)

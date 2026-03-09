@@ -347,7 +347,9 @@ namespace wi
 		// MODIFY - callback for rendering snow
 		std::function<void(wi::graphics::CommandList)>	snowRenderCallback;
 		std::function<void(wi::graphics::CommandList)> snowUpdateCallback;
-
+		// MODIFY - callback for rendering ocean plane
+		std::function<void(wi::graphics::CommandList)> oceanRenderCallback;
+		std::function<void(wi::graphics::CommandList)> oceanUpdateCallback;
 
 		struct CustomPostprocess
 		{

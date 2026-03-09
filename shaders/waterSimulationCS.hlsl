@@ -267,7 +267,18 @@ void main(uint3 DTid : SV_DispatchThreadID)
         float evaporation = push.evaporationRate * push.deltaTime;
         newWaterHeight = max(0.0f, newWaterHeight - evaporation);
     }
-
+ // STEP 3.5: OCEAN DRAIN
+    // Water whose absolute surface level (terrain + water) reaches ocean (Y=0)
+    // drains rapidly — visually flows into the sea.
+    static const float OCEAN_LEVEL = 0.0f;
+    float surfaceLevel = myTerrain + newWaterHeight;
+    if (newWaterHeight > push.minWaterDepth && surfaceLevel <= OCEAN_LEVEL)
+    {
+        // Drain faster the deeper below sea level the surface is
+        float drainDepth = OCEAN_LEVEL - surfaceLevel; // >= 0
+        float drainRate = push.gravity * push.deltaTime * (0.5f + drainDepth * 0.4f);
+        newWaterHeight = max(0.0f, newWaterHeight - drainRate);
+    }
     // ========================================================================
     // STEP 5: UPDATE VELOCITY (with Adaptive Friction)
     // ========================================================================

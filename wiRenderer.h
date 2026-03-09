@@ -109,6 +109,12 @@ namespace wi::renderer
 	// MODIFY
 	using CustomTerrainGPUCallback = std::function<void(graphics::CommandList)>;
 	void SetCustomTerrainGPUCallback(CustomTerrainGPUCallback callback);
+	// Register custom water height texture for wetmap compute shader
+	// void SetCustomWaterForWetmap(int descriptorIndex,
+	// 							  XMFLOAT3 gridOrigin,
+	// 							  float cellSize,
+	// 							  uint32_t gridWidth,
+	// 							  uint32_t gridHeight);
 	// MODIFY
 	bool LoadShader(
 		wi::graphics::ShaderStage stage,
