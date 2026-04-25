@@ -1,7 +1,20 @@
 // =============================================================================
-// roadSDF_generateCS.hlsl - SIMPLIFIED VERSION
-// Pure SDF calculation from curved segments
-// Junction processing DISABLED (preserved for future use)
+// roadSDF_generateCS.hlsl
+// Compute Stage: SDF generation for road network
+//
+// Output textures:
+//   u0 (outputSDF)  — primary road:   R=d1,  G=packedHeightType1, B=U1, A=V1
+//   u1 (outputSDF2) — secondary road: R=d2,  G=packedHeightType2, B=U2, A=V2
+//
+// UV coordinate convention (square tiling, no stretching):
+//   V = signedLateral / roadWidth + 0.5  →  [0..1] across road
+//   U = arcLength / roadWidth            →  1 UV unit = 1 road-width along road
+//
+// With this convention texScale=1 in PS gives perfectly square tiles.
+// Larger texScale = more tiles per road-width; smaller = fewer.
+//
+// Secondary road carries data for the closest road with a DIFFERENT roadID,
+// consumed by the PS for seamless layered intersection blending.
 // =============================================================================
 
 #include "globals.hlsli"
@@ -9,9 +22,9 @@
 
 PUSHCONSTANT(push, RoadSDFPushConstants);
 
-// Slot-based binding
 ByteAddressBuffer segmentBuffer : register(t0);
-RWTexture2D<float4> outputSDF : register(u0);
+RWTexture2D<float4> outputSDF   : register(u0);
+RWTexture2D<float4> outputSDF2  : register(u1);  // secondary road (different roadID)
 
 // =============================================================================
 // Distance functions
@@ -31,58 +44,61 @@ float2 DistanceToLineSegment2D(float2 p, float2 a, float2 b)
     return float2(length(p - closest), t);
 }
 
-// Cubic bezier evaluation
 float2 EvaluateBezier2D(float2 p0, float2 p1, float2 p2, float2 p3, float t)
 {
-    float oneMinusT = 1.0f - t;
-    float w0 = oneMinusT * oneMinusT * oneMinusT;
-    float w1 = 3.0f * oneMinusT * oneMinusT * t;
-    float w2 = 3.0f * oneMinusT * t * t;
-    float w3 = t * t * t;
+    float omt = 1.0f - t;
+    float w0  = omt * omt * omt;
+    float w1  = 3.0f * omt * omt * t;
+    float w2  = 3.0f * omt * t * t;
+    float w3  = t * t * t;
     return w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3;
 }
 
 float EvaluateBezierY(float y0, float y1, float y2, float y3, float t)
 {
-    float oneMinusT = 1.0f - t;
-    float w0 = oneMinusT * oneMinusT * oneMinusT;
-    float w1 = 3.0f * oneMinusT * oneMinusT * t;
-    float w2 = 3.0f * oneMinusT * t * t;
-    float w3 = t * t * t;
+    float omt = 1.0f - t;
+    float w0  = omt * omt * omt;
+    float w1  = 3.0f * omt * omt * t;
+    float w2  = 3.0f * omt * t * t;
+    float w3  = t * t * t;
     return w0 * y0 + w1 * y1 + w2 * y2 + w3 * y3;
 }
 
-// Improved cubic smooth min - less bulging
-float SmoothMinCubic(float a, float b, float k)
-{
-    float h = max(k - abs(a - b), 0.0f) / k;
-    return min(a, b) - h * h * h * k * (1.0f / 6.0f);
-}
-
 // =============================================================================
-// Segment SDF calculation
+// Segment SDF
+// Returns float4(distanceSDF, bestT, heightAtClosestPoint, signedLateral)
+// distanceSDF < 0 = inside road footprint
 // =============================================================================
 
-float3 CalculateSegmentSDF(float2 worldXZ, float2 startXZ, float2 endXZ,
+float4 CalculateSegmentSDF(float2 worldXZ,
+                           float2 startXZ, float2 endXZ,
                            float2 ctrl1XZ, float2 ctrl2XZ,
-                           float startY, float endY, float ctrl1Y, float ctrl2Y,
+                           float startY,   float endY,
+                           float ctrl1Y,   float ctrl2Y,
                            float halfWidth, float curveStrength)
 {
     float minDist;
     float bestT;
+    float signedLateral = 0.0f;
 
     if (curveStrength < 0.01f)
     {
-        // Straight segment
-        float2 result = DistanceToLineSegment2D(worldXZ, startXZ, endXZ);
-        minDist = result.x - halfWidth;
-        bestT = result.y;
+        float2 result    = DistanceToLineSegment2D(worldXZ, startXZ, endXZ);
+        minDist          = result.x - halfWidth;
+        bestT            = result.y;
+
+        float2 closestPt = startXZ + bestT * (endXZ - startXZ);
+        float2 segDir    = endXZ - startXZ;
+        float  segLen    = length(segDir);
+        segDir           = (segLen > 0.001f) ? segDir / segLen : float2(1, 0);
+        float2 perpDir   = float2(-segDir.y, segDir.x);
+        signedLateral    = dot(worldXZ - closestPt, perpDir);
     }
     else
     {
-        // Curved segment - sample bezier with more points for accuracy
+        // Curved segment: sample bezier into 32 chords and query each chord
         const int SAMPLES = 32;
-        float bestDist = 10000.0f;
+        float bestRawDist = 10000.0f;
         bestT = 0.0f;
 
         float2 prevPt = startXZ;
@@ -90,41 +106,55 @@ float3 CalculateSegmentSDF(float2 worldXZ, float2 startXZ, float2 endXZ,
         [unroll]
         for (int i = 1; i <= SAMPLES; ++i)
         {
-            float t = float(i) / float(SAMPLES);
+            float  t         = float(i) / float(SAMPLES);
             float2 currentPt = EvaluateBezier2D(startXZ, ctrl1XZ, ctrl2XZ, endXZ, t);
+            float2 result    = DistanceToLineSegment2D(worldXZ, prevPt, currentPt);
 
-            float2 result = DistanceToLineSegment2D(worldXZ, prevPt, currentPt);
-
-            if (result.x < bestDist)
+            if (result.x < bestRawDist)
             {
-                bestDist = result.x;
-                float segT = float(i - 1) / float(SAMPLES);
+                bestRawDist    = result.x;
+                float segT     = float(i - 1) / float(SAMPLES);
                 float segTNext = t;
-                bestT = lerp(segT, segTNext, result.y);
+                bestT          = lerp(segT, segTNext, result.y);
             }
-
             prevPt = currentPt;
         }
+        minDist = bestRawDist - halfWidth;
 
-        minDist = bestDist - halfWidth;
+        // Signed lateral from bezier tangent at bestT
+        float  omt     = 1.0f - bestT;
+        float2 tangent = 3.0f * omt * omt * (ctrl1XZ - startXZ)
+                       + 6.0f * omt * bestT * (ctrl2XZ - ctrl1XZ)
+                       + 3.0f * bestT * bestT * (endXZ - ctrl2XZ);
+
+        float2 closestPt = EvaluateBezier2D(startXZ, ctrl1XZ, ctrl2XZ, endXZ, bestT);
+        float2 perpDir   = float2(-tangent.y, tangent.x);
+        float  tanLen    = length(tangent);
+        perpDir          = (tanLen > 0.001f) ? perpDir / tanLen : float2(0, 1);
+        signedLateral    = dot(worldXZ - closestPt, perpDir);
     }
 
-    // Calculate height at bestT
-    float height;
-    if (curveStrength < 0.01f)
-    {
-        height = lerp(startY, endY, bestT);
-    }
-    else
-    {
-        height = EvaluateBezierY(startY, ctrl1Y, ctrl2Y, endY, bestT);
-    }
+    float height = (curveStrength < 0.01f)
+        ? lerp(startY, endY, bestT)
+        : EvaluateBezierY(startY, ctrl1Y, ctrl2Y, endY, bestT);
 
-    return float3(minDist, bestT, height);
+    return float4(minDist, bestT, height, signedLateral);
 }
 
 // =============================================================================
-// Main entry point
+// Pack roadType into fractional part of height for single-channel storage
+// Encoding: intH + roadType * 0.01 + fracH * 0.001
+// =============================================================================
+
+float PackHeightType(float height, float roadType)
+{
+    float intH;
+    float fracH = modf(height, intH);
+    return intH + roadType * 0.01f + fracH * 0.001f;
+}
+
+// =============================================================================
+// Main
 // =============================================================================
 
 [numthreads(ROAD_SDF_GROUPSIZE, ROAD_SDF_GROUPSIZE, 1)]
@@ -135,91 +165,160 @@ void main(uint3 DTid : SV_DispatchThreadID)
 
     if (push.segmentCount == 0)
     {
-        outputSDF[DTid.xy] = float4(1000.0f, 0.0f, 0.0f, 0.0f);
+        outputSDF[DTid.xy]  = float4(1000.0f, 0.0f, 0.0f, 0.0f);
+        outputSDF2[DTid.xy] = float4(1000.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
 
-    float pixelSize = push.worldScale.x / push.resolution;
-    float2 safeWorldOrigin = push.worldOrigin - float2(pixelSize * 0.5f, pixelSize * 0.5f);
-    float2 safeWorldScale = push.worldScale + float2(pixelSize, pixelSize);
+    // Map thread to world-space XZ (half-pixel offset prevents boundary sampling artifacts)
+    float  pixelSize  = push.worldScale.x / push.resolution;
+    float2 safeOrigin = push.worldOrigin - float2(pixelSize * 0.5f, pixelSize * 0.5f);
+    float2 safeScale  = push.worldScale  + float2(pixelSize, pixelSize);
 
-    float2 uv = (float2(DTid.xy) + 0.5f) * push.resolution_rcp;
-    float2 worldXZ = safeWorldOrigin + uv * safeWorldScale;
+    float2 uv      = (float2(DTid.xy) + 0.5f) * push.resolution_rcp;
+    float2 worldXZ = safeOrigin + uv * safeScale;
 
-    float minDist = 10000.0f;
-    float closestY = 0.0f;
-    float closestType = 0.0f;
+    // --- Primary road: absolute closest segment ---
+    float bestDist    = 10000.0f;
+    float bestHeight  = 0.0f;
+    float bestU       = 0.0f;
+    float bestV       = 0.0f;
+    float bestType    = 0.0f;
+    float bestRoadID1 = -1.0f;
 
-    float sminK = push.sminK;
+    // --- Secondary road: closest segment with a DIFFERENT roadID ---
+    float bestDist2   = 10000.0f;
+    float bestHeight2 = 0.0f;
+    float bestU2      = 0.0f;
+    float bestV2      = 0.0f;
+    float bestType2   = 0.0f;
 
-    // Iterate all segments
     for (uint i = 0; i < push.segmentCount; ++i)
     {
-        // Load segment data (64 bytes = 4 * float4)
-        uint offset = i * 64;
-        float4 data0 = asfloat(segmentBuffer.Load4(offset + 0));
-        float4 data1 = asfloat(segmentBuffer.Load4(offset + 16));
-        float4 data2 = asfloat(segmentBuffer.Load4(offset + 32));
-        float4 data3 = asfloat(segmentBuffer.Load4(offset + 48));
+        uint   offset = i * 80;
+        float4 data0  = asfloat(segmentBuffer.Load4(offset +  0));
+        float4 data1  = asfloat(segmentBuffer.Load4(offset + 16));
+        float4 data2  = asfloat(segmentBuffer.Load4(offset + 32));
+        float4 data3  = asfloat(segmentBuffer.Load4(offset + 48));
+        float4 data4  = asfloat(segmentBuffer.Load4(offset + 64));
 
         float2 startXZ = data0.xy;
-        float2 endXZ = data0.zw;
+        float2 endXZ   = data0.zw;
         float2 ctrl1XZ = data1.xy;
         float2 ctrl2XZ = data1.zw;
 
-        float halfWidth = data2.x * 0.5f;
+        float halfWidth     = data2.x * 0.5f;
         float curveStrength = data2.y;
-        float roadType = data2.z;
+        float roadType      = data2.z;
 
         float startY = data3.x;
-        float endY = data3.y;
+        float endY   = data3.y;
         float ctrl1Y = data3.z;
         float ctrl2Y = data3.w;
 
-        // Calculate SDF for this segment
-        float3 result = CalculateSegmentSDF(
+        float roadID         = data4.x;
+        float segAccumLength = data4.y;
+        float segLength      = max(data4.z, 0.001f);
+
+        float4 result = CalculateSegmentSDF(
             worldXZ, startXZ, endXZ, ctrl1XZ, ctrl2XZ,
             startY, endY, ctrl1Y, ctrl2Y,
             halfWidth, curveStrength
         );
 
-        float segDist = result.x;
-        float segY = result.z;
+        float segDist   = result.x;
+        float segT      = result.y;
+        float segY      = result.z;
+        float signedLat = result.w;
 
-        // Blend Y using distance weighting
-        if (segDist < minDist)
-        {
-            float weight = exp(-max(0.0f, segDist + halfWidth) * 0.5f);
-            float prevWeight = exp(-max(0.0f, minDist) * 0.5f);
-            float totalWeight = weight + prevWeight + 0.001f;
+        // -------------------------------------------------------------------
+        // UV coordinates — road-width-normalized (square tiling)
+        //
+        // roadWidth normalization ensures:
+        //   V range [0..1] = one road-width laterally
+        //   U range [0..1] = one road-width along the spline
+        // → texScale=1 in PS produces perfectly square, un-stretched tiles.
+        //
+        // Previously U = raw world arc-length caused stretching because V
+        // always covered exactly 1 road-width while U covered 1 world-unit,
+        // making textures appear squeezed on any road wider than 1 world-unit.
+        // -------------------------------------------------------------------
+        float roadWidth = max(halfWidth * 2.0f, 0.001f);
+        float V_coord   = signedLat / roadWidth + 0.5f;
+        // float U_coord   = (segAccumLength + segLength * segT) / roadWidth; // old variant
 
-            closestY = (closestY * prevWeight + segY * weight) / totalWeight;
-            closestType = roadType;
-        }
-
-        // Apply smooth min with adaptive k
-        float localK = min(sminK, halfWidth * 1.5f);
-        minDist = SmoothMinCubic(minDist, segDist, localK);
-    }
-
-    // =============================================================================
-    // JUNCTION PROCESSING - DISABLED FOR NOW
-    // Preserved for future use with explicit intersection handling
-    // =============================================================================
-
-    /*
-    // Second pass: apply node-specific modifications
-    if (push.nodeCount > 0)
+float arcLengthWithinSeg;
+if (curveStrength >= 0.01f)
+{
+    // Re-integrate arc-length up to bestT using the same 32-chord approach
+    const int ARC_SAMPLES = 16;
+    float arcLen  = 0.0f;
+    float2 prevPt = startXZ;
+    for (int ai = 1; ai <= ARC_SAMPLES; ++ai)
     {
-        for (uint n = 0; n < push.nodeCount; ++n)
+        float  ti      = (float(ai) / float(ARC_SAMPLES)) * segT;
+        float2 currPt  = EvaluateBezier2D(startXZ, ctrl1XZ, ctrl2XZ, endXZ, ti);
+        arcLen        += length(currPt - prevPt);
+        prevPt         = currPt;
+    }
+    arcLengthWithinSeg = arcLen;
+}
+else
+{
+    // Straight: segT is exact fractional arc-length
+    arcLengthWithinSeg = segLength * segT;
+}
+
+float U_coord = (segAccumLength + arcLengthWithinSeg) / roadWidth;
+
+        // --- Two-road tracking ---
+        if (segDist < bestDist)
         {
-            // ... junction processing code ...
-            // T-junctions, crossroads, etc.
+            // Demote old primary to secondary if it was a different road
+            if (bestRoadID1 >= 0.0f && roadID != bestRoadID1)
+            {
+                if (bestDist < bestDist2)
+                {
+                    bestDist2   = bestDist;
+                    bestHeight2 = bestHeight;
+                    bestU2      = bestU;
+                    bestV2      = bestV;
+                    bestType2   = bestType;
+                }
+            }
+            bestDist    = segDist;
+            bestHeight  = segY;
+            bestU       = U_coord;
+            bestV       = V_coord;
+            bestType    = roadType;
+            bestRoadID1 = roadID;
+        }
+        else if (roadID != bestRoadID1 && segDist < bestDist2)
+        {
+            bestDist2   = segDist;
+            bestHeight2 = segY;
+            bestU2      = U_coord;
+            bestV2      = V_coord;
+            bestType2   = roadType;
         }
     }
-    */
 
-    minDist = clamp(minDist, -1000.0f, 1000.0f);
+    bestDist  = clamp(bestDist,  -1000.0f, 1000.0f);
+    bestDist2 = clamp(bestDist2, -1000.0f, 1000.0f);
 
-    outputSDF[DTid.xy] = float4(minDist, closestY, closestType, 1.0f);
+    // Primary:   R=d1, G=packedHeightType1, B=U1, A=V1
+    outputSDF[DTid.xy] = float4(
+        bestDist,
+        PackHeightType(bestHeight, bestType),
+        bestU,
+        bestV
+    );
+
+    // Secondary: R=d2, G=packedHeightType2, B=U2, A=V2
+    outputSDF2[DTid.xy] = float4(
+        bestDist2,
+        PackHeightType(bestHeight2, bestType2),
+        bestU2,
+        bestV2
+    );
 }

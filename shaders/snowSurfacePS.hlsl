@@ -44,13 +44,13 @@ float4 main(SnowPSInput input) : SV_TARGET
 albedo = pow(max(albedo, 0.001), 2.2);
         // Blend albedo toward white: snow bleaches the surface details
         // Deep snow is whiter, shallow snow shows more of the texture
-        float snowBleach = lerp(0.5, 0.85, depthMix);
+        float snowBleach = lerp(0.2, 0.5, depthMix);
         baseColor = lerp(albedo, float3(0.96, 0.97, 1.0), snowBleach);
     }
     else
     {
         // Procedural fallback: flat white-blue gradient
-        baseColor = lerp(float3(0.98, 0.98, 1.0), snow.deepSnowColor.rgb, depthMix);
+        baseColor = lerp(float3(0.85, 0.87, 0.92), snow.deepSnowColor.rgb, depthMix);
     }
 
     // ========================================================================
@@ -96,7 +96,7 @@ albedo = pow(max(albedo, 0.001), 2.2);
             1.0,
             (detail - detailHz) * 5.0
         ));
-        N = normalize(lerp(N, detailNormal, 0.4));
+        N = normalize(lerp(N, detailNormal, 0.7));
     }
 
     // ========================================================================
@@ -141,11 +141,13 @@ albedo = pow(max(albedo, 0.001), 2.2);
 
     float NdotL = saturate(dot(N, sunDir));
 
-    // Diffuse — wrap lighting (soft subsurface scattering simulation for snow)
-    float3 diffuse = baseColor * sunColor * (NdotL * 0.7 + 0.3) * ao;
+    // Diffuse — reduced wrap lighting to avoid self-illumination in shadow
+    // Original (NdotL * 0.7 + 0.3) gave 30% brightness even in full shadow
+    float3 diffuse = baseColor * sunColor * (NdotL * 0.35) * ao;
 
-    // Ambient from environment
-    float3 ambient = baseColor * (GetAmbient(N) + 0.06) * ao;
+    // Ambient from environment — reduced contribution to match waterSurfacePS approach
+    // GetAmbient() already includes flat ambient (GetAmbientColor), so no extra offset needed
+    float3 ambient = baseColor * GetAmbient(N) * ao * 0.4;
 
     // Specular — Blinn-Phong; rougher surface = softer highlight
     float3 H       = normalize(sunDir + V);
@@ -153,9 +155,9 @@ albedo = pow(max(albedo, 0.001), 2.2);
     float  specPow = max(2.0, (1.0 - roughness) * snow.specularPower);
     float3 specular = sunColor * pow(NdotH, specPow) * (1.0 - roughness) * (1.0 - metalness) * 0.25;
 
-    // Fresnel rim brightening
+    // Fresnel rim brightening — reduced to avoid polygon-edge glow
     float fresnel = pow(1.0 - saturate(dot(N, V)), snow.fresnelPower);
-    specular += float3(0.9, 0.95, 1.0) * fresnel * snow.reflectionStrength * 0.15;
+    specular += float3(0.9, 0.95, 1.0) * fresnel * snow.reflectionStrength * 0.06;
 
     float3 finalColor = diffuse + ambient + specular;
 
@@ -176,5 +178,5 @@ albedo = pow(max(albedo, 0.001), 2.2);
     half4 fogPart = GetFog(dist, cameraPos, V);
     result.rgb = lerp(result.rgb, fogPart.rgb, fogPart.a);
 
-    return result;
+    return saturateMediump(result);
 }

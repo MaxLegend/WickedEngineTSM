@@ -350,6 +350,17 @@ namespace wi
 		// MODIFY - callback for rendering ocean plane
 		std::function<void(wi::graphics::CommandList)> oceanRenderCallback;
 		std::function<void(wi::graphics::CommandList)> oceanUpdateCallback;
+		// MODIFY - CDLOD terrain rendering callbacks
+		std::function<void(wi::graphics::CommandList)> cdlodTerrainRenderCallback;
+		std::function<void(wi::graphics::CommandList)> cdlodTerrainShadowCallback;
+		std::function<void(wi::graphics::CommandList)> cdlodTerrainPrepareCallback; // buffer uploads before RenderPass
+		// MODIFY - Terrain decal overlay rendering callbacks
+		std::function<void(wi::graphics::CommandList)> terrainDecalPrepareCallback;  // PrepareFrame + UpdateMasks
+		std::function<void(wi::graphics::CommandList)> terrainDecalRenderCallback;    // PrepareRender + Render
+		// MODIFY - Ore overlay prepare callback (FlushMasks + PrepareFrame → binds CBSLOT_ORE_OVERLAY)
+		// Must fire BEFORE RenderPassBegin, same as terrainDecalPrepareCallback.
+		std::function<void(wi::graphics::CommandList)> oreOverlayPrepareCallback;
+		std::function<void(wi::graphics::CommandList)> oreOverlayRenderCallback;
 
 		struct CustomPostprocess
 		{

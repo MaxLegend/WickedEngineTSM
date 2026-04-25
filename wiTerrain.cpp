@@ -2125,7 +2125,7 @@ void Terrain::Generation_Update(const CameraComponent& camera)
 				if (push.blendmap_buffer < 0)
 					continue;
 				push.blendmap_buffer_offset = (uint)mem.offset;
-				push.snow_factor = snow_factor; // PATCH SNOW FACTOR
+
 				for (auto& request : vt->update_requests)
 				{
 					uint request_lod_resolution = std::max(1u, vt->resolution >> request.lod);

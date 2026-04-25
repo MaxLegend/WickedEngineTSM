@@ -273,6 +273,7 @@ namespace wi::gui
 		bool visible = true;
 		LocalizationEnabled localization_enabled = LocalizationEnabled::All;
 		float shadow = 1; // shadow radius
+
 		wi::Color shadow_color = wi::Color::Shadow();
 		bool shadow_highlight = false;
 		XMFLOAT3 shadow_highlight_color = XMFLOAT3(1, 1, 1);
@@ -319,7 +320,16 @@ namespace wi::gui
 		wi::Color GetColor() const;
 		float GetShadowRadius() const { return shadow; }
 		void SetShadowRadius(float value) { shadow = value; }
-
+		struct Outline2D
+		{
+			float thickness = 0.f;          // border line width in logical pixels
+			float outward   = 0.f;          // extend beyond widget bounds
+			wi::Color color      = wi::Color::White();
+			wi::enums::BLENDMODE blendFlag = wi::enums::BLENDMODE_ALPHA;
+			float glow           = 0.f;    // inner glow strip width
+			wi::Color glow_color = wi::Color::White();
+			wi::enums::BLENDMODE glow_blendFlag = wi::enums::BLENDMODE_ALPHA;
+		} outline2d;
 		bool IsShadowHighlightEnabled() { return shadow_highlight; }
 		void SetShadowHighlightEnabled(bool value) { shadow_highlight = value; }
 		XMFLOAT3 GetShadowHighlightColor() const { return shadow_highlight_color; }
@@ -399,6 +409,9 @@ namespace wi::gui
 
 		void Update(const wi::Canvas& canvas, float dt) override;
 		void Render(const wi::Canvas& canvas, wi::graphics::CommandList cmd) const override;
+
+
+		void DrawOutline(graphics::CommandList cmd) const;
 		void SetTheme(const Theme& theme, int id = -1) override;
 		const char* GetWidgetTypeName() const override { return "Button"; }
 

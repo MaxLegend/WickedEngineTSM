@@ -1254,6 +1254,18 @@ namespace wi
 			});
 		}
 
+
+		// MODIFY
+		if (getShadowsEnabled() && cdlodTerrainShadowCallback)
+		{
+			cmd = device->BeginCommandList();
+			wi::jobsystem::Execute(ctx, [this, cmd](wi::jobsystem::JobArgs args) {
+				wi::renderer::BindCommonResources(cmd);
+				wi::renderer::BindCameraCB(*camera, camera_previous, camera_reflection, cmd);
+				cdlodTerrainShadowCallback(cmd);
+			});
+		}
+		// MODIFY
 		if (wi::renderer::GetVXGIEnabled() && getSceneUpdateEnabled())
 		{
 			cmd = device->BeginCommandList();
@@ -1607,6 +1619,23 @@ namespace wi
 				ResourceState::DEPTHSTENCIL,
 				ResourceState::DEPTHSTENCIL
 			);
+
+			if (cdlodTerrainPrepareCallback)
+			{
+				cdlodTerrainPrepareCallback(cmd);
+			}
+
+			// Terrain decal overlay prepare (SelectLODs + UploadBuffers + UpdateMasks)
+			if (terrainDecalPrepareCallback)
+			{
+				terrainDecalPrepareCallback(cmd);
+			}
+			// Ore overlay prepare: uploads dirty mask textures + binds OreSystemCB at slot 11.
+			// Must execute before RenderPassBegin so the CB is live when terrainCDLOD_PS runs.
+			if (oreOverlayPrepareCallback)
+			{
+				oreOverlayPrepareCallback(cmd);
+			}
 			device->RenderPassBegin(rp, rp_count, cmd, RenderPassFlags::ALLOW_UAV_WRITES);
 
 			if (visibility_shading_in_compute)
@@ -1655,6 +1684,23 @@ namespace wi
 			}
 			// MODIFY DRAW MOON
 			wi::renderer::DrawMoon(cmd);
+
+			if (cdlodTerrainRenderCallback)
+			{
+				cdlodTerrainRenderCallback(cmd);
+			}
+
+			// Terrain decal overlay (rendered after CDLOD terrain, before atmospheric effects)
+			if (terrainDecalRenderCallback)
+			{
+				terrainDecalRenderCallback(cmd);
+			}
+
+			if (oreOverlayRenderCallback)
+			{
+				oreOverlayRenderCallback(cmd);
+			}
+
 			// Blend Aerial Perspective on top:
 			if (scene->weather.IsRealisticSky() && scene->weather.IsRealisticSkyAerialPerspective())
 			{
@@ -1736,10 +1782,6 @@ namespace wi
 			wi::renderer::BindCommonResources(cmd);
 
 			RenderLightShafts(cmd);
-
-
-
-
 
 			RenderVolumetrics(cmd);
 
@@ -2185,8 +2227,9 @@ namespace wi
 			device->RenderPassEnd(cmd);
 		}
 
-		if (snowRenderCallback) {
-			device->EventBegin("Update Water Constants", cmd);
+		if (snowRenderCallback)
+		{
+			device->EventBegin("Update Snow Constants", cmd);
 			if (snowUpdateCallback)
 			{
 				snowUpdateCallback(cmd);
@@ -2195,7 +2238,6 @@ namespace wi
 
 			device->RenderPassBegin(rp, rp_count, cmd);
 
-			// Bind viewport
 			Viewport vp;
 			vp.width = (float)depthBuffer_Main.GetDesc().width;
 			vp.height = (float)depthBuffer_Main.GetDesc().height;
@@ -2203,12 +2245,13 @@ namespace wi
 			vp.max_depth = 1;
 			device->BindViewports(1, &vp, cmd);
 
-			// Bind camera
 			wi::renderer::BindCameraCB(*camera, camera_previous, camera_reflection, cmd);
 
 			snowRenderCallback(cmd);
 
+
 			device->RenderPassEnd(cmd);
+
 		}
 		if (customWaterRenderCallback)
 		{
@@ -2233,6 +2276,8 @@ namespace wi
 			wi::renderer::BindCameraCB(*camera, camera_previous, camera_reflection, cmd);
 
 			customWaterRenderCallback(cmd);
+
+
 
 			device->RenderPassEnd(cmd);
 		}

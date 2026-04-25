@@ -50,28 +50,24 @@ WaterPSInput main(uint vertexID : SV_VertexID)
     // Depth-based wave scale: waves absent in <2m → no protruding mesh triangles
     float shallowFade = saturate(waterDepth / 2.0);
 
-    // --- Wave displacement ---
+    // --- Wave displacement + normal (precomputed in oceanWaveCS) ---
+    // Wave texture is now R16G16B16A16_FLOAT: x=height, y=normalX, z=normalZ.
+    // Normal is computed via central differences in CS (groupshared memory), saving 4 VS SampleLevels.
     float3 waveNormal = float3(0, 1, 0);
     [branch]
     if (oceanWaveTexIndex >= 0)
     {
-        float texelUV = 1.0 / (float)(waveTextureSize - 1);
-        float texelWX = (float)(oceanGridWidth  - 1) * oceanCellSize * texelUV;
-        float texelWZ = (float)(oceanGridHeight - 1) * oceanCellSize * texelUV;
+        half4 waveData = bindless_textures_half4[descriptor_index(oceanWaveTexIndex)]
+            .SampleLevel(sampler_linear_clamp, uv, 0);
 
-        float waveH = bindless_textures_float[descriptor_index(oceanWaveTexIndex)]
-            .SampleLevel(sampler_linear_clamp, uv, 0) * shallowFade;
-        worldPos.y += waveH;
+        // Height already has shallowFade baked in by the CS
+        worldPos.y += (float)waveData.x;
 
-        // Normal via central differences (also scaled by shallowFade for flat normal in shallow)
-        float hL = bindless_textures_float[descriptor_index(oceanWaveTexIndex)].SampleLevel(sampler_linear_clamp, uv + float2(-texelUV, 0), 0) * shallowFade;
-        float hR = bindless_textures_float[descriptor_index(oceanWaveTexIndex)].SampleLevel(sampler_linear_clamp, uv + float2( texelUV, 0), 0) * shallowFade;
-        float hD = bindless_textures_float[descriptor_index(oceanWaveTexIndex)].SampleLevel(sampler_linear_clamp, uv + float2(0, -texelUV), 0) * shallowFade;
-        float hU = bindless_textures_float[descriptor_index(oceanWaveTexIndex)].SampleLevel(sampler_linear_clamp, uv + float2(0,  texelUV), 0) * shallowFade;
-
-        float3 tX = normalize(float3(texelWX * 2.0, hR - hL, 0));
-        float3 tZ = normalize(float3(0, hU - hD, texelWZ * 2.0));
-        waveNormal = normalize(cross(tZ, tX));
+        // Reconstruct normalized normal from stored nx/nz; ny = sqrt(1 - nx^2 - nz^2)
+        float nx = (float)waveData.y;
+        float nz = (float)waveData.z;
+        float ny = sqrt(max(0.0, 1.0 - nx * nx - nz * nz));
+        waveNormal = float3(nx, ny, nz);
     }
 
     // Terrain slope → depth gradient for PS edge softening

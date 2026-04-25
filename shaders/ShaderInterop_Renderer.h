@@ -1244,6 +1244,7 @@ struct alignas(16) FrameCB
 
 	ShaderEntity entityArray[SHADER_ENTITY_COUNT];
 	float4x4 matrixArray[SHADER_ENTITY_COUNT];
+
 };
 
 enum SHADERCAMERA_OPTIONS
@@ -1301,7 +1302,7 @@ struct alignas(16) ShaderCamera
 
 	float2 canvas_size;
 	float2 canvas_size_rcp;
-		   
+
 	uint2 internal_resolution;
 	float2 internal_resolution_rcp;
 
@@ -1688,7 +1689,7 @@ struct alignas(16) TerrainVirtualTexturePush
 	int blendmap_texture;
 	uint blendmap_layers;
 	int output_texture;
-	float snow_factor;
+	float base_resolution_rcp;
 };
 struct VirtualTextureResidencyUpdateCB
 {

@@ -1,17 +1,20 @@
 // oceanWaveCS.hlsl
-// Shore-directed waves + global breathing.
-// KEY FIX: shoreDir computed from raw normalized height differences (no terrainInvSize scaling).
+// Longer wavelength shore waves (visible from bird's eye) + ocean swell.
+// shallowFade used only to prevent mesh triangle artifacts — NOT to kill wave amplitude.
+// Outputs float4: x=wave height (shallowFade applied), y=normal.x, z=normal.z, w=unused.
+// Normal precomputed via groupshared central differences so VS needs only 1 sample.
 
 #include "globals.hlsli"
 #include "ShaderInterop_OceanSurfaceAll.h"
 
-RWTexture2D<float> outputWaveHeight : register(u0);
+RWTexture2D<float4> outputWaveData : register(u0);
 
-// Returns water depth (m) and fills shoreDir = direction toward nearest land (world XZ)
+// 16x16 thread group + 1-texel border on each side for central differences.
+groupshared float gs_heights[18][18];
+
 float GetDepthAndShoreDir(float2 worldXZ, out float2 shoreDir)
 {
     shoreDir = float2(0, 0);
-
     if (terrainHeightmapIndex < 0)
         return oceanMaxVisibleDepth;
 
@@ -22,15 +25,11 @@ float GetDepthAndShoreDir(float2 worldXZ, out float2 shoreDir)
     if (!all(saturate(tUV) == tUV))
         return oceanMaxVisibleDepth;
 
-    // Slightly larger step = more stable gradient on low-detail downsampled heightmap
     const float uvStep = 0.008;
-
     float h  = bindless_textures_float[descriptor_index(terrainHeightmapIndex)].SampleLevel(sampler_linear_clamp, tUV,                       0);
     float hR = bindless_textures_float[descriptor_index(terrainHeightmapIndex)].SampleLevel(sampler_linear_clamp, tUV + float2(uvStep, 0),    0);
     float hU = bindless_textures_float[descriptor_index(terrainHeightmapIndex)].SampleLevel(sampler_linear_clamp, tUV + float2(0,    uvStep), 0);
 
-    // Raw height differences in normalized [0,1] space — NO terrainInvSize scaling.
-    // We only need direction, not magnitude. Scaling ruins the length check.
     float gx = hR - h;
     float gz = hU - h;
     float gLen = length(float2(gx, gz));
@@ -41,13 +40,49 @@ float GetDepthAndShoreDir(float2 worldXZ, out float2 shoreDir)
     return clamp(oceanGridOrigin.y - terrainY, 0.0, oceanMaxVisibleDepth);
 }
 
+// Pure procedural wave height — no terrain reads. Pass depth/shoreDir from GetDepthAndShoreDir.
+float ComputeWaveHeight(float worldX, float worldZ, float t, float depth, float2 shoreDir)
+{
+    float shallowFade = saturate(depth / 0.6);
+
+    float bFreq = oceanWaveFrequency * 0.007;
+    float breath = sin(worldX * bFreq        + worldZ * bFreq * 0.71 + t * 0.60) * 0.55
+                 + sin(worldX * bFreq * 1.43 - worldZ * bFreq * 0.88 + t * 0.45) * 0.45;
+    breath *= oceanWaveAmplitude * 0.40 * shallowFade;
+
+    float swellK = oceanWaveFrequency * 0.028;
+    float swell  = sin(worldX * swellK * 0.90 + worldZ * swellK * 0.44 - t * 1.1) * 0.65
+                 + sin(worldX * swellK * 0.50 - worldZ * swellK * 0.87 - t * 0.80) * 0.35;
+    swell *= oceanWaveAmplitude * 0.70 * shallowFade;
+
+    float shoreProximity = saturate(1.0 - depth / 60.0);
+    shoreProximity = shoreProximity * shoreProximity;
+
+    float shoreWave = 0.0;
+    [branch]
+    if (shoreProximity > 0.002 && length(shoreDir) > 0.0001)
+    {
+        float k     = oceanWaveFrequency * 0.055;
+        float phase = dot(float2(worldX, worldZ), shoreDir) * k - t * 2.8;
+
+        shoreWave  = sin(phase)             * 0.80
+                   + sin(phase * 1.87 - t * 0.50) * 0.25
+                   + sin(phase * 0.45 - t * 0.20) * 0.35;
+
+        float crestBoost = saturate(depth / 4.0) * saturate(1.0 - depth / 25.0);
+        crestBoost = crestBoost * crestBoost;
+
+        shoreWave *= oceanWaveAmplitude * (shoreProximity * 1.8 + crestBoost * 2.2) * shallowFade;
+    }
+
+    return breath + swell + shoreWave;
+}
+
 [numthreads(16, 16, 1)]
-void main(uint3 DTid : SV_DispatchThreadID)
+void main(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID)
 {
     uint texW, texH;
-    outputWaveHeight.GetDimensions(texW, texH);
-    if (DTid.x >= texW || DTid.y >= texH)
-        return;
+    outputWaveData.GetDimensions(texW, texH);
 
     float2 uv = float2((float)DTid.x / (float)(texW - 1),
                        (float)DTid.y / (float)(texH - 1));
@@ -57,47 +92,60 @@ void main(uint3 DTid : SV_DispatchThreadID)
 
     float t = oceanTime * oceanWaveSpeed;
 
+    // Compute depth and shore direction for this texel
     float2 shoreDir;
     float  depth = GetDepthAndShoreDir(float2(worldX, worldZ), shoreDir);
 
-    // Prevent geometry from protruding on dry/very shallow land
-    float shallowFade = saturate(depth / 1.5);
+    // Compute height for center position and store in groupshared memory
+    float height = ComputeWaveHeight(worldX, worldZ, t, depth, shoreDir);
+    gs_heights[GTid.y + 1][GTid.x + 1] = height;
 
-    // =========================================================
-    // GLOBAL BREATHING — slow, large-scale, no repeating pattern
-    // Increase time coefficients (×3 vs previous) for perceptible motion
-    // =========================================================
-    float bFreq = oceanWaveFrequency * 0.009;
-    float breath = sin(worldX * bFreq        + worldZ * bFreq * 0.71 + t * 0.65) * 0.60
-                 + sin(worldX * bFreq * 1.43 - worldZ * bFreq * 0.88 + t * 0.48) * 0.40;
-    breath *= oceanWaveAmplitude * 0.35 * shallowFade;
+    // Border threads compute their neighboring texel heights.
+    // Each border thread does one extra terrain read + wave computation.
+    // worldStep = one texel in world space (texW == oceanGridWidth, so step = oceanCellSize).
+    float wStep = oceanCellSize;
 
-    // =========================================================
-    // SHORE WAVES — toward land, die out in deep water
-    // Proximity zone: 0 at depth>30m, 1 at depth=0m
-    // =========================================================
-    float shoreProximity = saturate(1.0 - depth / 30.0);
-    shoreProximity = shoreProximity * shoreProximity * shoreProximity; // cubic — waves mainly in <~15m
-
-    float shoreWave = 0.0;
-    [branch]
-    if (shoreProximity > 0.002 && length(shoreDir) > 0.0001)
+    if (GTid.x == 0)
     {
-        // k controls wavelength: 2*PI / k = wavelength in world meters
-        // k=0.11 → wavelength ≈ 57m — clearly visible rolls on a 1000m+ ocean
-        float k = oceanWaveFrequency * 0.11;
-
-        // Phase travels toward shore (dot projects worldpos onto shore direction)
-        // Speed: 3.2 → ~29 m/s apparent (waveSpeed=0.55 → effective phase speed = 17 m/s)
-        float phase = dot(float2(worldX, worldZ), shoreDir) * k - t * 4.2;
-
-        // Primary swell + slight harmonic for natural shape
-        shoreWave  = sin(phase) * 0.75
-                   + sin(phase * 1.92 + worldX * 0.003 - t * 0.4) * 0.20
-                   + sin(phase * 0.48 - t * 0.25) * 0.30; // long-period backing swell
-
-        shoreWave *= oceanWaveAmplitude * shoreProximity * shallowFade;
+        float2 sd; float d = GetDepthAndShoreDir(float2(worldX - wStep, worldZ), sd);
+        gs_heights[GTid.y + 1][0] = ComputeWaveHeight(worldX - wStep, worldZ, t, d, sd);
+    }
+    if (GTid.x == 15)
+    {
+        float2 sd; float d = GetDepthAndShoreDir(float2(worldX + wStep, worldZ), sd);
+        gs_heights[GTid.y + 1][17] = ComputeWaveHeight(worldX + wStep, worldZ, t, d, sd);
+    }
+    if (GTid.y == 0)
+    {
+        float2 sd; float d = GetDepthAndShoreDir(float2(worldX, worldZ - wStep), sd);
+        gs_heights[0][GTid.x + 1] = ComputeWaveHeight(worldX, worldZ - wStep, t, d, sd);
+    }
+    if (GTid.y == 15)
+    {
+        float2 sd; float d = GetDepthAndShoreDir(float2(worldX, worldZ + wStep), sd);
+        gs_heights[17][GTid.x + 1] = ComputeWaveHeight(worldX, worldZ + wStep, t, d, sd);
     }
 
-    outputWaveHeight[DTid.xy] = breath + shoreWave;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (DTid.x >= texW || DTid.y >= texH)
+        return;
+
+    // Central differences for wave normal.
+    // Each neighboring height was computed with its own depth (exact shallowFade) via groupshared.
+    float hL = gs_heights[GTid.y + 1][GTid.x    ];
+    float hR = gs_heights[GTid.y + 1][GTid.x + 2];
+    float hD = gs_heights[GTid.y    ][GTid.x + 1];
+    float hU = gs_heights[GTid.y + 2][GTid.x + 1];
+
+    // texelWorldSize = oceanCellSize when texW == oceanGridWidth (both 256 after optimization)
+    float tWX = (float)(oceanGridWidth  - 1) * oceanCellSize / (float)(texW - 1);
+    float tWZ = (float)(oceanGridHeight - 1) * oceanCellSize / (float)(texH - 1);
+
+    float3 tX = normalize(float3(tWX * 2.0, hR - hL, 0));
+    float3 tZ = normalize(float3(0, hU - hD, tWZ * 2.0));
+    float3 normal = normalize(cross(tZ, tX));
+
+    // Store: x=height (shallowFade baked in), y=normal.x, z=normal.z, w=0
+    outputWaveData[DTid.xy] = float4(height, normal.x, normal.z, 0);
 }

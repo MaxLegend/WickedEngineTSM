@@ -1,6 +1,7 @@
 #include "globals.hlsli"
 #include "BlockCompress.hlsli"
 #include "ColorSpaceUtility.hlsli"
+#include "ShaderInterop_CDLODTerrain.h"
 
 #define BLENDMAP_BASE_LAYERS 4         // base, slope, low, high
 #define BLENDMAP_VARIANT_LAYERS 4      // варианты
@@ -20,6 +21,14 @@ static const uint2 block_offsets[16] =
 	uint2(0, 2), uint2(1, 2), uint2(2, 2), uint2(3, 2),
 	uint2(0, 3), uint2(1, 3), uint2(2, 3), uint2(3, 3),
 };
+
+float ComputeMaterialLOD(float2 texDim, float resolution_rcp)
+{
+    // LOD per DDS repetition, not total coverage.
+    // WRAP sampler reuses same mip data for each repetition,
+    // so tiling scale only affects UV, not per-repetition texel density.
+    return max(0.0f, log2(max(texDim.x, texDim.y) * resolution_rcp));
+}
 
 [numthreads(8, 8, 1)]
 void main(uint3 DTid : SV_DispatchThreadID)
@@ -59,7 +68,9 @@ void main(uint3 DTid : SV_DispatchThreadID)
 		const uint2 block_offset = block_offsets[idx];
 		const int2 pixel = push.offset + DTid.xy * 4 + block_offset;
 		const float2 uv = (pixel.xy + 0.5f) * push.resolution_rcp;
-		const float2 uv2 = float2(uv.x, 1 - uv.y);
+		// Material UV: tile the DDS vtMaterialTilingScale times across the terrain.
+		// uv is in [0..1] terrain space, uv2 drives DDS wrap sampling directly.
+		const float2 uv2 = float2(uv.x, 1 - uv.y) * vtMaterialTilingScale;
 
 		half4 total_color = 0;
 
@@ -122,7 +133,6 @@ void main(uint3 DTid : SV_DispatchThreadID)
 		// Нормализуем веса биомов
 		float biome_total = weight_equatorial + weight_tropical + weight_temperate + weight_polar + 0.0001f;
 		weight_equatorial /= biome_total;
-
 		weight_tropical /= biome_total;
 		weight_temperate /= biome_total;
 		weight_polar /= biome_total;
@@ -178,10 +188,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 					Texture2D tex = bindless_textures[descriptor_index(material.textures[BASECOLORMAP].texture_descriptor)];
 					float2 dim = 0;
 					tex.GetDimensions(dim.x, dim.y);
-					float2 diff = dim * push.resolution_rcp;
-					float lod = log2(max(diff.x, diff.y));
-					float2 overscale = lod < 0 ? diff : 1;
-					half4 baseColorMap = tex.SampleLevel(sampler_linear_wrap, uv2 / overscale, lod);
+					float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
+					half4 baseColorMap = tex.SampleLevel(sampler_linear_wrap, uv2, lod);
 					baseColor *= baseColorMap;
 				}
 				total_color += weight * baseColor;
@@ -195,10 +203,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 					Texture2D tex = bindless_textures[descriptor_index(material.textures[NORMALMAP].texture_descriptor)];
 					float2 dim = 0;
 					tex.GetDimensions(dim.x, dim.y);
-					float2 diff = dim * push.resolution_rcp;
-					float lod = log2(max(diff.x, diff.y));
-					float2 overscale = lod < 0 ? diff : 1;
-					normalMap = tex.SampleLevel(sampler_linear_wrap, uv2 / overscale, lod).rg;
+					float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
+					normalMap = tex.SampleLevel(sampler_linear_wrap, uv2, lod).rg;
 				}
 				total_color.rg += weight * normalMap;
 #endif // UPDATE_NORMALMAP
@@ -211,10 +217,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 					Texture2D tex = bindless_textures[descriptor_index(material.textures[SURFACEMAP].texture_descriptor)];
 					float2 dim = 0;
 					tex.GetDimensions(dim.x, dim.y);
-					float2 diff = dim * push.resolution_rcp;
-					float lod = log2(max(diff.x, diff.y));
-					float2 overscale = lod < 0 ? diff : 1;
-					half4 surfaceMap = tex.SampleLevel(sampler_linear_wrap, uv2 / overscale, lod);
+					float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
+					half4 surfaceMap = tex.SampleLevel(sampler_linear_wrap, uv2, lod);
 					surface *= surfaceMap;
 				}
 				total_color += weight * surface;
@@ -228,10 +232,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 					Texture2D tex = bindless_textures[descriptor_index(material.textures[EMISSIVEMAP].texture_descriptor)];
 					float2 dim = 0;
 					tex.GetDimensions(dim.x, dim.y);
-					float2 diff = dim * push.resolution_rcp;
-					float lod = log2(max(diff.x, diff.y));
-					float2 overscale = lod < 0 ? diff : 1;
-					half4 emissiveMap = tex.SampleLevel(sampler_linear_wrap, uv2 / overscale, lod);
+					float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
+					half4 emissiveMap = tex.SampleLevel(sampler_linear_wrap, uv2, lod);
 					emissiveColor.rgb = emissiveMap.rgb * emissiveMap.a;
 					emissiveColor.a = emissiveMap.a;
 				}
@@ -260,10 +262,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 				Texture2D tex = bindless_textures[descriptor_index(material.textures[BASECOLORMAP].texture_descriptor)];
 				float2 dim = 0;
 				tex.GetDimensions(dim.x, dim.y);
-				float2 diff = dim * push.resolution_rcp;
-				float lod = log2(max(diff.x, diff.y));
-				float2 overscale = lod < 0 ? diff : 1;
-				half4 baseColorMap = tex.SampleLevel(sampler_linear_wrap, uv2 / overscale, lod);
+				float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
+				half4 baseColorMap = tex.SampleLevel(sampler_linear_wrap, uv2, lod);
 				baseColor *= baseColorMap;
 			}
 			total_color += weight * baseColor;
@@ -277,10 +277,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 				Texture2D tex = bindless_textures[descriptor_index(material.textures[NORMALMAP].texture_descriptor)];
 				float2 dim = 0;
 				tex.GetDimensions(dim.x, dim.y);
-				float2 diff = dim * push.resolution_rcp;
-				float lod = log2(max(diff.x, diff.y));
-				float2 overscale = lod < 0 ? diff : 1;
-				normalMap = tex.SampleLevel(sampler_linear_wrap, uv2 / overscale, lod).rg;
+				float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
+				normalMap = tex.SampleLevel(sampler_linear_wrap, uv2, lod).rg;
 			}
 			total_color.rg += weight * normalMap;
 #endif // UPDATE_NORMALMAP
@@ -293,10 +291,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 				Texture2D tex = bindless_textures[descriptor_index(material.textures[SURFACEMAP].texture_descriptor)];
 				float2 dim = 0;
 				tex.GetDimensions(dim.x, dim.y);
-				float2 diff = dim * push.resolution_rcp;
-				float lod = log2(max(diff.x, diff.y));
-				float2 overscale = lod < 0 ? diff : 1;
-				half4 surfaceMap = tex.SampleLevel(sampler_linear_wrap, uv2 / overscale, lod);
+				float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
+				half4 surfaceMap = tex.SampleLevel(sampler_linear_wrap, uv2, lod);
 				surface *= surfaceMap;
 			}
 			total_color += weight * surface;
@@ -310,10 +306,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 				Texture2D tex = bindless_textures[descriptor_index(material.textures[EMISSIVEMAP].texture_descriptor)];
 				float2 dim = 0;
 				tex.GetDimensions(dim.x, dim.y);
-				float2 diff = dim * push.resolution_rcp;
-				float lod = log2(max(diff.x, diff.y));
-				float2 overscale = lod < 0 ? diff : 1;
-				half4 emissiveMap = tex.SampleLevel(sampler_linear_wrap, uv2 / overscale, lod);
+				float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
+				half4 emissiveMap = tex.SampleLevel(sampler_linear_wrap, uv2, lod);
 				emissiveColor.rgb = emissiveMap.rgb * emissiveMap.a;
 				emissiveColor.a = emissiveMap.a;
 			}

@@ -236,7 +236,7 @@ namespace wi::scene
 
 		// Impostor state:
 		static constexpr uint32_t maxImpostorCount = 8;
-		static constexpr uint32_t impostorTextureDim = 128;
+		static constexpr uint32_t impostorTextureDim = 256;
 		wi::graphics::Texture impostorDepthStencil;
 		wi::graphics::Texture impostorRenderTarget_Albedo_MSAA;
 		wi::graphics::Texture impostorRenderTarget_Normal_MSAA;

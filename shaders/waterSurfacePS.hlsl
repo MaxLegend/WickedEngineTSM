@@ -210,16 +210,16 @@ float3 sparkleNormal = normalize(float3(-sHx * 10.0f, 1.0f, -sHz * 10.0f));
     // Mip level based on flow strength for natural blur
     float reflectionRoughness = 2.0 + saturate(flowStrength * 3.0) * 2.0;
 
-    [branch]
-    if (GetScene().globalprobe >= 0)
-    {
-        TextureCube<half4> cubemap = bindless_cubemaps_half4[descriptor_index(GetScene().globalprobe)];
-        reflectionColor = cubemap.SampleLevel(sampler_linear_clamp, R, reflectionRoughness).rgb;
-    }
-    else
-    {
-        reflectionColor = GetDynamicSkyColor(R, false, false, true);
-    }
+// Dynamic sky for time-of-day correctness (adapts to dawn/dusk/night)
+reflectionColor = GetDynamicSkyColor(R, false, false, false);
+[branch]
+if (GetScene().globalprobe >= 0)
+{
+    // Blend probe with dynamic sky — probe adds local detail, sky handles TOD
+    TextureCube<half4> cubemap = bindless_cubemaps_half4[descriptor_index(GetScene().globalprobe)];
+    half3 probeColor = cubemap.SampleLevel(sampler_linear_clamp, R, reflectionRoughness).rgb;
+    reflectionColor = lerp(reflectionColor, (float3)probeColor, 0.35);
+}
 
     reflectionColor *= (baseWaterColor.rgb * 0.5 + 0.5);
 
@@ -227,9 +227,12 @@ float3 sparkleNormal = normalize(float3(-sHx * 10.0f, 1.0f, -sHz * 10.0f));
     float3 finalColor = lerp(refractionColor, reflectionColor, fresnel * reflectionStrength);
 
     // Direct Sun Diffuse
-    float NdotL = saturate(dot(finalNormal, sunDir));
-    float3 diffuse = baseWaterColor.rgb * NdotL * 0.3;
-    finalColor += diffuse;
+float NdotL = saturate(dot(finalNormal, sunDir));
+// Ambient from environment (time-of-day aware: dark at night, bright at noon)
+float3 ambient = GetAmbient(finalNormal);
+// Direct diffuse modulated by sun color (dims at sunrise/sunset/night)
+float3 diffuse = baseWaterColor.rgb * sunColor * NdotL * 0.3;
+finalColor += diffuse + ambient * baseWaterColor.rgb * 0.25;
 
     // Direct Sun Specular
  // Base specular from main normal

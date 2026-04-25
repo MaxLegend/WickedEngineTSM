@@ -1044,7 +1044,78 @@ namespace wi::gui
 		ApplyScissor(canvas, scissorRect, cmd);
 
 		sprites[state].Draw(cmd);
+		// --- Outline rendering (no fill, border only) ---
+		DrawOutline(cmd);
 		font.Draw(cmd);
+	}
+	void Button::DrawOutline(CommandList cmd) const {
+	if (outline2d.thickness > 0.f)
+{
+    // Snap to logical pixel grid to avoid sub-pixel width variation
+    auto snap = [](float v) -> float { return std::floor(v + 0.5f); };
+
+    const float th = std::max(1.f, snap(outline2d.thickness));
+    const float ox = outline2d.outward;
+    const float x  = snap(translation.x - ox);
+    const float y  = snap(translation.y - ox);
+    const float w  = snap(scale.x + ox * 2.f);
+    const float h  = snap(scale.y + ox * 2.f);
+
+    XMFLOAT4 col = outline2d.color.toFloat4();
+
+    auto drawStrip = [&](float px, float py, float pw, float ph)
+    {
+        if (pw <= 0.f || ph <= 0.f) return;
+        wi::image::Params fx;
+        fx.blendFlag = outline2d.blendFlag; // BLENDMODE_OPAQUE — writes directly, no mixing
+        fx.pos   = XMFLOAT3(px, py, 0.f);
+        fx.siz   = XMFLOAT2(pw, ph);
+        fx.color = col;
+        wi::image::Draw(nullptr, fx, cmd);
+    };
+
+    drawStrip(x,          y,          w,       th);           // top
+    drawStrip(x,          y + h - th, w,       th);           // bottom
+    drawStrip(x,          y + th,     th,      h - th * 2.f); // left
+    drawStrip(x + w - th, y + th,     th,      h - th * 2.f); // right
+
+    if (outline2d.glow > 0.f)
+    {
+        const float gw = std::min(outline2d.glow, (w - th * 2.f) * 0.5f); // prevent corner overlap
+        const float gh = std::min(outline2d.glow, (h - th * 2.f) * 0.5f);
+        XMFLOAT4 gc = outline2d.glow_color.toFloat4();
+        gc.w = 0.75f; // strong enough to dominate over any background color
+
+        // gradient_color: same RGB, alpha = 0 (fade to transparent, not to different color)
+        XMFLOAT4 gtrans = XMFLOAT4(gc.x, gc.y, gc.z, 0.f);
+
+        const float ix = x + th;
+        const float iy = y + th;
+        const float iw = w - th * 2.f;
+        const float ih = h - th * 2.f;
+
+        auto drawGlow = [&](float gx, float gy, float gW, float gH,
+                            XMFLOAT2 uvS, XMFLOAT2 uvE)
+        {
+            if (gW <= 0.f || gH <= 0.f) return;
+            wi::image::Params gfx;
+            gfx.blendFlag         = outline2d.glow_blendFlag;
+            gfx.pos               = XMFLOAT3(gx, gy, 0.f);
+            gfx.siz               = XMFLOAT2(gW, gH);
+            gfx.color             = gc;       // red @ 0.75 alpha at border edge
+            gfx.gradient          = wi::image::Params::Gradient::Linear;
+            gfx.gradient_color    = gtrans;   // same red @ 0 alpha toward center
+            gfx.gradient_uv_start = uvS;
+            gfx.gradient_uv_end   = uvE;
+            wi::image::Draw(nullptr, gfx, cmd);
+        };
+
+        drawGlow(ix,           iy,          iw, gh,  {0,0}, {0,1}); // top   → fade down
+        drawGlow(ix,           iy + ih - gh,iw, gh,  {0,1}, {0,0}); // bottom→ fade up
+        drawGlow(ix,           iy,          gw, ih,  {0,0}, {1,0}); // left  → fade right
+        drawGlow(ix + iw - gw, iy,          gw, ih,  {1,0}, {0,0}); // right → fade left
+    }
+}
 	}
 	void Button::OnClick(std::function<void(EventArgs args)> func)
 	{

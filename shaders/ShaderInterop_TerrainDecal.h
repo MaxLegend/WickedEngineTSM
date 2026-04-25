@@ -1,0 +1,85 @@
+#pragma once
+#include "ShaderInterop.h"
+
+// ============================================================================
+// TERRAIN DECAL OVERLAY SYSTEM
+// Noise-masked texture layers blended in terrainCDLOD_PS from worldPos.xz FBM.
+// Add a layer: add one entry to config.layers in GameState::TerrainDecalInit.
+// To support >8 layers: bump TERRAIN_DECAL_MAX_LAYERS.
+// ============================================================================
+
+#define TERRAIN_DECAL_MAX_LAYERS 8
+
+// Per-layer data — packed in TerrainDecalCB array
+struct TerrainDecalLayer
+{
+    int   albedoDesc;         // bindless SRV (Texture2D, RGBA)
+    int   normalDesc;         // bindless SRV (-1 = no normal)
+    float worldTileSize;      // texture repeats every N world units (e.g. 8.0)
+    float opacity;            // max blend [0..1]
+
+    float noiseFrequency;     // 1/featureSize — e.g. 0.004 = features ~250 world units wide
+    float noiseSeedOffset;    // unique per-layer seed offset
+    float noiseThreshold;     // FBM cutoff: lower = more coverage (0.35 ≈ 70% terrain)
+    float noiseEdgeSoftness;  // smoothstep half-width (0.15 = soft edge, 0.02 = sharp)
+};
+
+// Dedicated CB — does NOT touch CDLODTerrainCB
+CBUFFER(TerrainDecalCB, CBSLOT_TERRAIN_DECAL)
+{
+    uint  layerCount;    // 0 = system inactive
+    uint  noiseSeed;     // global seed
+    uint  noiseOctaves;  // FBM octaves (3 = fast, 4 = organic, 6 = detailed)
+    float _pad0;
+
+    TerrainDecalLayer layers[TERRAIN_DECAL_MAX_LAYERS];
+};
+// Total CB size: 16 + 8*32 = 272 bytes
+
+// ============================================================================
+// Shader-only: FBM noise functions (included in terrainCDLOD_PS.hlsl)
+// ============================================================================
+#ifndef __cplusplus
+
+// --- Gradient vector hash: returns float2 in [-1,1] ---
+float2 TerrainDecal_GradVec(float2 p)
+{
+    float3 p3 = frac(float3(p.xyx) * float3(443.8975f, 397.2973f, 491.1871f));
+    p3 += dot(p3, p3.zyx + 31.32f);
+    float2 h = frac(float2((p3.x + p3.y) * p3.z, (p3.x + p3.z) * p3.y));
+    return h * 2.0f - 1.0f;
+}
+
+// --- Gradient noise: range [-0.7, +0.7], no grid-alignment artifacts ---
+float TerrainDecal_GradNoise(float2 p, float s)
+{
+    p += s * 0.017f;
+    float2 i = floor(p);
+    float2 f = frac(p);
+    // Quintic smoothstep — C2 continuity, no derivative kinks at cell boundaries
+    float2 u = f * f * f * (10.0f + f * (f * 6.0f - 15.0f));
+
+    float n00 = dot(TerrainDecal_GradVec(i),               f              );
+    float n10 = dot(TerrainDecal_GradVec(i + float2(1,0)), f - float2(1,0));
+    float n01 = dot(TerrainDecal_GradVec(i + float2(0,1)), f - float2(0,1));
+    float n11 = dot(TerrainDecal_GradVec(i + float2(1,1)), f - float2(1,1));
+    return lerp(lerp(n00, n10, u.x), lerp(n01, n11, u.x), u.y);
+}
+
+// --- FBM: remaps gradient noise to [0,1] ---
+// Gradient FBM output ≈ Gaussian around 0.5, most values in [0.15, 0.85]
+// threshold=0.55 → ~40% terrain covered; 0.45 → ~60%; 0.40 → ~70%
+float TerrainDecal_FBM(float2 p, float s, uint oct)
+{
+    float v = 0.0f, a = 0.5f, freq = 1.0f;
+    for (uint i = 0; i < oct; i++)
+    {
+        v += a * TerrainDecal_GradNoise(p * freq, s + float(i) * 17.31f);
+        freq *= 2.0f;
+        a    *= 0.5f;
+    }
+    // Remap: gradient FBM range ≈ [-0.875, +0.875] for 4 octaves → [0, 1]
+    return saturate(v * 0.5714f + 0.5f); // 0.5714 ≈ 1/1.75
+}
+
+#endif // !__cplusplus
