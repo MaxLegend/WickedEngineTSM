@@ -191,7 +191,7 @@ wi::vector<std::pair<Texture, Texture>> deferredBCQueue;
 
 static const uint32_t vertexCount_uvsphere = arraysize(UVSPHERE);
 static const uint32_t vertexCount_cone = arraysize(CONE);
-
+	static bool shadow_atlas_needs_full_clear = true;
 	// Custom water system wetmap integration
 	static std::atomic<int>      g_wetmapWaterHeightTex{ -1 };
 	static XMFLOAT3              g_wetmapWaterGridOrigin{ 0, 0, 0 };
@@ -695,6 +695,7 @@ PipelineState PSO_copyStencilBit[8];
 PipelineState PSO_copyStencilBit_MSAA[8];
 PipelineState PSO_extractStencilBit[8];
 PipelineState PSO_waveeffect;
+	PipelineState PSO_shadow_tile_clear;
 PipelineState PSO_mesh_blend_resolve;
 
 RaytracingPipelineState RTPSO_reflection;
@@ -958,6 +959,7 @@ void LoadShaders()
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_SHADOW_ALPHATEST], "shadowPS_alphatest.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_SHADOW_TRANSPARENT], "shadowPS_transparent.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_SHADOW_WATER], "shadowPS_water.cso"); });
+	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_SHADOW_TILE_CLEAR],  "shadowPS_tileclear.cso");   }); // MODIFY
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_VOXELIZER], "objectPS_voxelizer.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_VOXEL], "voxelPS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_FORCEFIELDVISUALIZER], "forceFieldVisualizerPS.cso"); });
@@ -1531,6 +1533,23 @@ void LoadShaders()
 
 		device->CreatePipelineState(&desc, &PSO_outline);
 		});
+	// Вставить после блока с PSO_copyDepth (строка ~1542):
+	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) {
+		PipelineStateDesc desc;
+		desc.vs  = &shaders[VSTYPE_SCREEN];             // fullscreen triangle, z=0 (reverse-Z far)
+		desc.ps  = &shaders[PSTYPE_SHADOW_TILE_CLEAR];  // outputs float4(1,1,1,0)
+		desc.bs  = &blendStates[BSTYPE_OPAQUE];
+		desc.rs  = &rasterizers[RSTYPE_DOUBLESIDED];    // без culling
+		desc.dss = &depthStencils[DSSTYPE_WRITEONLY];   // depth_func=ALWAYS, write=ON
+
+		RenderPassInfo rp_info;
+		rp_info.rt_count      = 1;
+		rp_info.rt_formats[0] = format_rendertarget_shadowmap;  // RGBA16F
+		rp_info.ds_format     = format_depthbuffer_shadowmap;   // D16_UNORM
+		rp_info.sample_count  = 1;
+
+		device->CreatePipelineState(&desc, &PSO_shadow_tile_clear, &rp_info);
+	});
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) {
 		PipelineStateDesc desc;
 
@@ -4085,6 +4104,7 @@ void UpdateVisibility(Visibility& vis)
 						desc.layout = ResourceState::SHADER_RESOURCE;
 						desc.misc_flags = ResourceMiscFlag::TEXTURE_COMPATIBLE_COMPRESSION;
 						device->CreateTexture(&desc, nullptr, &shadowMapAtlas);
+						shadow_atlas_needs_full_clear = true; // MODIFY
 						device->SetName(&shadowMapAtlas, "shadowMapAtlas");
 
 						desc.format = format_rendertarget_shadowmap;
@@ -6670,7 +6690,7 @@ void DrawShadowmaps(
 	const RenderPassImage rp[] = {
 		RenderPassImage::DepthStencil(
 			&shadowMapAtlas,
-			RenderPassImage::LoadOp::CLEAR,
+			RenderPassImage::LoadOp::LOAD,
 			RenderPassImage::StoreOp::STORE,
 			ResourceState::SHADER_RESOURCE,
 			ResourceState::DEPTHSTENCIL,
@@ -6678,12 +6698,29 @@ void DrawShadowmaps(
 		),
 		RenderPassImage::RenderTarget(
 			&shadowMapAtlas_Transparent,
-			RenderPassImage::LoadOp::CLEAR,
+			RenderPassImage::LoadOp::LOAD,
 			RenderPassImage::StoreOp::STORE,
 			ResourceState::SHADER_RESOURCE,
 			ResourceState::SHADER_RESOURCE
 		),
 	};
+		// MODIFY ====
+		if (shadow_atlas_needs_full_clear)
+		{
+			// Временный render pass только для клира всего атласа
+			const RenderPassImage rp_clear[] = {
+				RenderPassImage::DepthStencil(&shadowMapAtlas,
+					RenderPassImage::LoadOp::CLEAR, RenderPassImage::StoreOp::STORE,
+					ResourceState::SHADER_RESOURCE, ResourceState::DEPTHSTENCIL, ResourceState::SHADER_RESOURCE),
+				RenderPassImage::RenderTarget(&shadowMapAtlas_Transparent,
+					RenderPassImage::LoadOp::CLEAR, RenderPassImage::StoreOp::STORE,
+					ResourceState::SHADER_RESOURCE, ResourceState::SHADER_RESOURCE),
+			};
+			device->RenderPassBegin(rp_clear, arraysize(rp_clear), cmd);
+			device->RenderPassEnd(cmd);
+			shadow_atlas_needs_full_clear = false;
+		}
+		// MODIFY ====
 	device->RenderPassBegin(rp, arraysize(rp), cmd);
 
 	for (uint32_t lightIndex : vis.visibleLights)
@@ -6714,139 +6751,269 @@ void DrawShadowmaps(
 			Viewport* viewports = (Viewport*)alloca(sizeof(Viewport) * cascade_count);
 			Rect* scissors = (Rect*)alloca(sizeof(Rect) * cascade_count);
 			SHCAM* shcams = (SHCAM*)alloca(sizeof(SHCAM) * cascade_count);
+
+
+
 			CreateDirLightShadowCams(light, *vis.camera, shcams, cascade_count, shadow_rect, vis.scene->character_dedicated_shadows.data(), vis.scene->character_dedicated_shadows.size());
 
-			for (size_t i = 0; i < vis.scene->aabb_objects.size(); ++i)
-			{
-				const AABB& aabb = vis.scene->aabb_objects[i];
-				if (aabb.layerMask & vis.layerMask)
-				{
-					if (i >= vis.scene->objects.GetCount()) continue;
+static const uint32_t kCascadeInterval[] = { 1, 2, 4 };
+const uint64_t frame = device->GetFrameCount();
 
-					const ObjectComponent& object = vis.scene->objects[i];
-					if (object.IsRenderable() && object.IsCastingShadow())
-					{
-						const float distanceSq = wi::math::DistanceSquared(EYE, object.center);
-						if (distanceSq > sqr(object.draw_distance + object.radius)) // Note: here I use draw_distance instead of fadeDeistance because this doesn't account for impostor switch fade
-							continue;
+for (uint32_t cascade = 0; cascade < cascade_count; ++cascade)
+{
+    // --- Проверка: нужен ли этот каскад в текущий кадр ---
+    const uint32_t interval = (cascade < 3) ? kCascadeInterval[cascade] : 4;
+    if ((frame % interval) != (cascade % interval))
+        continue;
 
-						// CRITICAL FIX: Validate mesh_index before accessing meshes array
-						if (object.mesh_index >= vis.scene->meshes.GetCount())
-						{
-							// wi::backlog::post("[DrawShadowmaps::DirectionalLight] ERROR: Invalid mesh_index " +
-							// 	std::to_string(object.mesh_index) + " for object " + std::to_string(i) +
-							// 	" (meshes count: " + std::to_string(vis.scene->meshes.GetCount()) + ")", wi::backlog::LogLevel::Error);
-							 continue;
-						}
+    // --- Viewport и scissor для этого каскада ---
+    Viewport vp;
+    vp.top_left_x = float(shadow_rect.x + cascade * shadow_rect.w);
+    vp.top_left_y = float(shadow_rect.y);
+    vp.width      = float(shadow_rect.w);
+    vp.height     = float(shadow_rect.h);
+    Rect scissor;
+    scissor.from_viewport(vp);
 
-						// Determine which cascades the object is contained in:
-						uint8_t camera_mask = 0;
-						uint8_t shadow_lod = 0xFF;
-						for (uint32_t cascade = 0; cascade < cascade_count; ++cascade)
-						{
-							if ((cascade < (cascade_count - object.cascadeMask)) && shcams[cascade].frustum.CheckBoxFast(aabb))
-							{
-								camera_mask |= 1 << cascade;
-								if (shadow_lod_override)
-								{
-									const uint8_t candidate_lod = (uint8_t)vis.scene->ComputeObjectLODForView(object, aabb, vis.scene->meshes[object.mesh_index], shcams[cascade].view_projection);
-									shadow_lod = std::min(shadow_lod, candidate_lod);
-								}
-							}
-						}
-						if (camera_mask == 0)
-							continue;
+    // --- Клир тайла этого каскада ---
+    device->BindPipelineState(&PSO_shadow_tile_clear, cmd);
+    device->BindViewports(1, &vp, cmd);
+    device->BindScissorRects(1, &scissor, cmd);
+    device->Draw(3, 0, cmd);  // fullscreen triangle
 
-						RenderBatch batch;
-						batch.Create(object.mesh_index, uint32_t(i), 0, object.sort_bits, camera_mask, shadow_lod);
+    // --- Строим renderQueue только для этого каскада ---
+    renderQueue.init();
+    renderQueue_transparent.init();
 
-						const uint32_t filterMask = object.GetFilterMask();
-						if (filterMask & FILTER_OPAQUE)
-						{
-							renderQueue.add(batch);
-						}
-						if ((filterMask & FILTER_TRANSPARENT) || (filterMask & FILTER_WATER))
-						{
-							renderQueue_transparent.add(batch);
-						}
-					}
-				}
-			}
+    for (size_t i = 0; i < vis.scene->aabb_objects.size(); ++i)
+    {
+        const AABB& aabb = vis.scene->aabb_objects[i];
+        if (!(aabb.layerMask & vis.layerMask))
+            continue;
+        if (i >= vis.scene->objects.GetCount())
+            continue;
 
-			if (!renderQueue.empty() || !renderQueue_transparent.empty())
-			{
-				for (uint32_t cascade = 0; cascade < cascade_count; ++cascade)
-				{
-					XMStoreFloat4x4(&cb.cameras[cascade].view_projection, shcams[cascade].view_projection);
-					cb.cameras[cascade].output_index = cascade;
-					for (int i = 0; i < arraysize(cb.cameras[cascade].frustum.planes); ++i)
-					{
-						cb.cameras[cascade].frustum.planes[i] = shcams[cascade].frustum.planes[i];
-					}
-					cb.cameras[cascade].options = SHADERCAMERA_OPTION_ORTHO;
-					cb.cameras[cascade].forward.x = -light.direction.x;
-					cb.cameras[cascade].forward.y = -light.direction.y;
-					cb.cameras[cascade].forward.z = -light.direction.z;
+        const ObjectComponent& object = vis.scene->objects[i];
+        if (!object.IsRenderable() || !object.IsCastingShadow())
+            continue;
 
-					Viewport vp;
-					vp.top_left_x = float(shadow_rect.x + cascade * shadow_rect.w);
-					vp.top_left_y = float(shadow_rect.y);
-					vp.width = float(shadow_rect.w);
-					vp.height = float(shadow_rect.h);
-					viewports[cascade] = vp; // instead of reference, copy it to be sure every member is initialized (alloca)
-					scissors[cascade].from_viewport(vp);
-				}
+        const float distanceSq = wi::math::DistanceSquared(EYE, object.center);
+        if (distanceSq > sqr(object.draw_distance + object.radius))
+            continue;
+        if (object.mesh_index >= vis.scene->meshes.GetCount())
+            continue;
 
-				device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
-				device->BindViewports(cascade_count, viewports, cmd);
-				device->BindScissorRects(cascade_count, scissors, cmd);
+        // Проверяем видимость объекта именно в этом каскаде
+        if (cascade >= (cascade_count - object.cascadeMask))
+            continue;
+        if (!shcams[cascade].frustum.CheckBoxFast(aabb))
+            continue;
 
-				renderQueue.sort_opaque();
-				renderQueue_transparent.sort_transparent();
-			//	RenderMeshes(vis, renderQueue, RENDERPASS_SHADOW, FILTER_OPAQUE, cmd, 0, cascade_count); // ORIGINAL
-				RenderMeshes(vis, renderQueue, RENDERPASS_SHADOW, FILTER_OPAQUE, cmd, DRAWSCENE_TESSELLATION, cascade_count);
-				RenderMeshes(vis, renderQueue_transparent, RENDERPASS_SHADOW, FILTER_TRANSPARENT | FILTER_WATER, cmd, 0, cascade_count);
-			}
+        uint8_t shadow_lod = 0xFF;
+        if (shadow_lod_override)
+        {
+            shadow_lod = (uint8_t)vis.scene->ComputeObjectLODForView(
+                object, aabb,
+                vis.scene->meshes[object.mesh_index],
+                shcams[cascade].view_projection
+            );
+        }
 
-			if (!vis.visibleHairs.empty())
-			{
-				cb.cameras[0].position = vis.camera->Eye;
-				for (uint32_t cascade = 0; cascade < std::min(2u + (uint32_t)vis.scene->character_dedicated_shadows.size(), cascade_count); ++cascade)
-				{
-					XMStoreFloat4x4(&cb.cameras[0].view_projection, shcams[cascade].view_projection);
-					cb.cameras[0].options = SHADERCAMERA_OPTION_ORTHO;
-					if (cascade < vis.scene->character_dedicated_shadows.size())
-					{
-						// Note: this hack is to improve the look of dedicated character shadow cascade which otherwise has too sharp grass shadows and cascade transition becomes too obvious
-						cb.cameras[0].options |= SHADERCAMERA_OPTION_DEDICATED_SHADOW_LODBIAS;
-					}
-					device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
+        // camera_mask=1: рендерим в viewport 0 (единственный в этом проходе)
+        RenderBatch batch;
+        batch.Create(object.mesh_index, uint32_t(i), 0, object.sort_bits, 1, shadow_lod);
 
-					Viewport vp;
-					vp.top_left_x = float(shadow_rect.x + cascade * shadow_rect.w);
-					vp.top_left_y = float(shadow_rect.y);
-					vp.width = float(shadow_rect.w);
-					vp.height = float(shadow_rect.h);
-					device->BindViewports(1, &vp, cmd);
+        const uint32_t filterMask = object.GetFilterMask();
+        if (filterMask & FILTER_OPAQUE)
+            renderQueue.add(batch);
+        if ((filterMask & FILTER_TRANSPARENT) || (filterMask & FILTER_WATER))
+            renderQueue_transparent.add(batch);
+    }
 
-					Rect scissor;
-					scissor.from_viewport(vp);
-					device->BindScissorRects(1, &scissor, cmd);
+    // --- Рендер геометрии каскада ---
+    if (!renderQueue.empty() || !renderQueue_transparent.empty())
+    {
+        // Заполняем cameras[0] данными этого каскада
+        // (camera_count=1, поэтому шейдер смотрит только cameras[0])
+        XMStoreFloat4x4(&cb.cameras[0].view_projection, shcams[cascade].view_projection);
+        cb.cameras[0].output_index = 0;
+        for (int i = 0; i < arraysize(cb.cameras[0].frustum.planes); ++i)
+            cb.cameras[0].frustum.planes[i] = shcams[cascade].frustum.planes[i];
+        cb.cameras[0].options    = SHADERCAMERA_OPTION_ORTHO;
+        cb.cameras[0].forward.x  = -light.direction.x;
+        cb.cameras[0].forward.y  = -light.direction.y;
+        cb.cameras[0].forward.z  = -light.direction.z;
 
-					for (uint32_t hairIndex : vis.visibleHairs)
-					{
-						const HairParticleSystem& hair = vis.scene->hairs[hairIndex];
-						if (!shcams[cascade].frustum.CheckBoxFast(hair.aabb))
-							continue;
-						Entity entity = vis.scene->hairs.GetEntity(hairIndex);
-						const MaterialComponent* material = vis.scene->materials.GetComponent(entity);
-						if (material != nullptr)
-						{
-							hair.Draw(*material, RENDERPASS_SHADOW, cmd);
-						}
-					}
-				}
-			}
+        device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
+        device->BindViewports(1, &vp, cmd);
+        device->BindScissorRects(1, &scissor, cmd);
+
+        renderQueue.sort_opaque();
+        renderQueue_transparent.sort_transparent();
+        RenderMeshes(vis, renderQueue, RENDERPASS_SHADOW, FILTER_OPAQUE,
+                     cmd, DRAWSCENE_TESSELLATION, /*camera_count=*/1);
+        RenderMeshes(vis, renderQueue_transparent, RENDERPASS_SHADOW,
+                     FILTER_TRANSPARENT | FILTER_WATER, cmd, 0, /*camera_count=*/1);
+    }
+
+    // --- Волосы для этого каскада ---
+    if (!vis.visibleHairs.empty())
+    {
+        cb.cameras[0].position = vis.camera->Eye;
+        XMStoreFloat4x4(&cb.cameras[0].view_projection, shcams[cascade].view_projection);
+        cb.cameras[0].options = SHADERCAMERA_OPTION_ORTHO;
+        if (cascade < vis.scene->character_dedicated_shadows.size())
+            cb.cameras[0].options |= SHADERCAMERA_OPTION_DEDICATED_SHADOW_LODBIAS;
+
+        device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
+        device->BindViewports(1, &vp, cmd);
+        device->BindScissorRects(1, &scissor, cmd);
+
+        for (uint32_t hairIndex : vis.visibleHairs)
+        {
+            const HairParticleSystem& hair = vis.scene->hairs[hairIndex];
+            if (!shcams[cascade].frustum.CheckBoxFast(hair.aabb))
+                continue;
+            Entity entity = vis.scene->hairs.GetEntity(hairIndex);
+            const MaterialComponent* material = vis.scene->materials.GetComponent(entity);
+            if (material != nullptr)
+                hair.Draw(*material, RENDERPASS_SHADOW, cmd);
+        }
+    }
+
+} // for cascade
+			// ORIGINAL =====
+			// for (size_t i = 0; i < vis.scene->aabb_objects.size(); ++i)
+			// {
+			// 	const AABB& aabb = vis.scene->aabb_objects[i];
+			// 	if (aabb.layerMask & vis.layerMask)
+			// 	{
+			// 		if (i >= vis.scene->objects.GetCount()) continue;
+			//
+			// 		const ObjectComponent& object = vis.scene->objects[i];
+			// 		if (object.IsRenderable() && object.IsCastingShadow())
+			// 		{
+			// 			const float distanceSq = wi::math::DistanceSquared(EYE, object.center);
+			// 			if (distanceSq > sqr(object.draw_distance + object.radius)) // Note: here I use draw_distance instead of fadeDeistance because this doesn't account for impostor switch fade
+			// 				continue;
+			//
+			// 			// CRITICAL FIX: Validate mesh_index before accessing meshes array
+			// 			if (object.mesh_index >= vis.scene->meshes.GetCount())
+			// 			{
+			// 				// wi::backlog::post("[DrawShadowmaps::DirectionalLight] ERROR: Invalid mesh_index " +
+			// 				// 	std::to_string(object.mesh_index) + " for object " + std::to_string(i) +
+			// 				// 	" (meshes count: " + std::to_string(vis.scene->meshes.GetCount()) + ")", wi::backlog::LogLevel::Error);
+			// 				 continue;
+			// 			}
+			//
+			// 			// Determine which cascades the object is contained in:
+			// 			uint8_t camera_mask = 0;
+			// 			uint8_t shadow_lod = 0xFF;
+			// 			for (uint32_t cascade = 0; cascade < cascade_count; ++cascade)
+			// 			{
+			// 				if ((cascade < (cascade_count - object.cascadeMask)) && shcams[cascade].frustum.CheckBoxFast(aabb))
+			// 				{
+			// 					camera_mask |= 1 << cascade;
+			// 					if (shadow_lod_override)
+			// 					{
+			// 						const uint8_t candidate_lod = (uint8_t)vis.scene->ComputeObjectLODForView(object, aabb, vis.scene->meshes[object.mesh_index], shcams[cascade].view_projection);
+			// 						shadow_lod = std::min(shadow_lod, candidate_lod);
+			// 					}
+			// 				}
+			// 			}
+			// 			if (camera_mask == 0)
+			// 				continue;
+			//
+			// 			RenderBatch batch;
+			// 			batch.Create(object.mesh_index, uint32_t(i), 0, object.sort_bits, camera_mask, shadow_lod);
+			//
+			// 			const uint32_t filterMask = object.GetFilterMask();
+			// 			if (filterMask & FILTER_OPAQUE)
+			// 			{
+			// 				renderQueue.add(batch);
+			// 			}
+			// 			if ((filterMask & FILTER_TRANSPARENT) || (filterMask & FILTER_WATER))
+			// 			{
+			// 				renderQueue_transparent.add(batch);
+			// 			}
+			// 		}
+			// 	}
+			// }
+			//
+			// if (!renderQueue.empty() || !renderQueue_transparent.empty())
+			// {
+			// 	for (uint32_t cascade = 0; cascade < cascade_count; ++cascade)
+			// 	{
+			// 		XMStoreFloat4x4(&cb.cameras[cascade].view_projection, shcams[cascade].view_projection);
+			// 		cb.cameras[cascade].output_index = cascade;
+			// 		for (int i = 0; i < arraysize(cb.cameras[cascade].frustum.planes); ++i)
+			// 		{
+			// 			cb.cameras[cascade].frustum.planes[i] = shcams[cascade].frustum.planes[i];
+			// 		}
+			// 		cb.cameras[cascade].options = SHADERCAMERA_OPTION_ORTHO;
+			// 		cb.cameras[cascade].forward.x = -light.direction.x;
+			// 		cb.cameras[cascade].forward.y = -light.direction.y;
+			// 		cb.cameras[cascade].forward.z = -light.direction.z;
+			//
+			// 		Viewport vp;
+			// 		vp.top_left_x = float(shadow_rect.x + cascade * shadow_rect.w);
+			// 		vp.top_left_y = float(shadow_rect.y);
+			// 		vp.width = float(shadow_rect.w);
+			// 		vp.height = float(shadow_rect.h);
+			// 		viewports[cascade] = vp; // instead of reference, copy it to be sure every member is initialized (alloca)
+			// 		scissors[cascade].from_viewport(vp);
+			// 	}
+			//
+			// 	device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
+			// 	device->BindViewports(cascade_count, viewports, cmd);
+			// 	device->BindScissorRects(cascade_count, scissors, cmd);
+			//
+			// 	renderQueue.sort_opaque();
+			// 	renderQueue_transparent.sort_transparent();
+			// //	RenderMeshes(vis, renderQueue, RENDERPASS_SHADOW, FILTER_OPAQUE, cmd, 0, cascade_count); // ORIGINAL
+			// 	RenderMeshes(vis, renderQueue, RENDERPASS_SHADOW, FILTER_OPAQUE, cmd, DRAWSCENE_TESSELLATION, cascade_count);
+			// 	RenderMeshes(vis, renderQueue_transparent, RENDERPASS_SHADOW, FILTER_TRANSPARENT | FILTER_WATER, cmd, 0, cascade_count);
+			// }
+			//
+			// if (!vis.visibleHairs.empty())
+			// {
+			// 	cb.cameras[0].position = vis.camera->Eye;
+			// 	for (uint32_t cascade = 0; cascade < std::min(2u + (uint32_t)vis.scene->character_dedicated_shadows.size(), cascade_count); ++cascade)
+			// 	{
+			// 		XMStoreFloat4x4(&cb.cameras[0].view_projection, shcams[cascade].view_projection);
+			// 		cb.cameras[0].options = SHADERCAMERA_OPTION_ORTHO;
+			// 		if (cascade < vis.scene->character_dedicated_shadows.size())
+			// 		{
+			// 			// Note: this hack is to improve the look of dedicated character shadow cascade which otherwise has too sharp grass shadows and cascade transition becomes too obvious
+			// 			cb.cameras[0].options |= SHADERCAMERA_OPTION_DEDICATED_SHADOW_LODBIAS;
+			// 		}
+			// 		device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
+			//
+			// 		Viewport vp;
+			// 		vp.top_left_x = float(shadow_rect.x + cascade * shadow_rect.w);
+			// 		vp.top_left_y = float(shadow_rect.y);
+			// 		vp.width = float(shadow_rect.w);
+			// 		vp.height = float(shadow_rect.h);
+			// 		device->BindViewports(1, &vp, cmd);
+			//
+			// 		Rect scissor;
+			// 		scissor.from_viewport(vp);
+			// 		device->BindScissorRects(1, &scissor, cmd);
+			//
+			// 		for (uint32_t hairIndex : vis.visibleHairs)
+			// 		{
+			// 			const HairParticleSystem& hair = vis.scene->hairs[hairIndex];
+			// 			if (!shcams[cascade].frustum.CheckBoxFast(hair.aabb))
+			// 				continue;
+			// 			Entity entity = vis.scene->hairs.GetEntity(hairIndex);
+			// 			const MaterialComponent* material = vis.scene->materials.GetComponent(entity);
+			// 			if (material != nullptr)
+			// 			{
+			// 				hair.Draw(*material, RENDERPASS_SHADOW, cmd);
+			// 			}
+			// 		}
+			// 	}
+			// }
 		}
 		break;
 		case LightComponent::SPOT:
