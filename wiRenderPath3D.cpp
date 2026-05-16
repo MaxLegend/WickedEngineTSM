@@ -2253,8 +2253,15 @@ namespace wi
 			device->RenderPassEnd(cmd);
 
 		}
+
 		if (customWaterRenderCallback)
 		{
+			// Ensure rtSceneCopy contains current frame's opaque scene for water refraction.
+			// Without this, water samples stale prev-frame refraction texture.
+			device->EventBegin("Copy scene for water refraction", cmd);
+			wi::renderer::Postprocess_Downsample4x(rtMain, rtSceneCopy, cmd);
+			device->EventEnd(cmd);
+
 			device->EventBegin("Update Water Constants", cmd);
 			if (customWaterUpdateCallback)
 			{

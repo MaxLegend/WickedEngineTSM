@@ -3610,9 +3610,79 @@ std::mutex queue_locker;
 		{
 			texture->desc.mip_levels = GetMipCount(texture->desc.width, texture->desc.height, texture->desc.depth);
 		}
-
+// 		// ========= MODIFY ==========
+// // Clamp mip count for block-compressed formats (BC1-BC7, block size = 4x4).
+// // DX12 rejects mip levels where dimension is > 4 but not divisible by 4.
+// // Example: 512x600 -> mip3 = 64x75 -> E_INVALIDARG.
+// // We stop before the first mip where either dimension is non-multiple-of-4 and still > 4.
+// {
+//     bool isBC = false;
+//     switch (resourcedesc.Format)
+//     {
+//     case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC1_UNORM: case DXGI_FORMAT_BC1_UNORM_SRGB:
+//     case DXGI_FORMAT_BC2_TYPELESS: case DXGI_FORMAT_BC2_UNORM: case DXGI_FORMAT_BC2_UNORM_SRGB:
+//     case DXGI_FORMAT_BC3_TYPELESS: case DXGI_FORMAT_BC3_UNORM: case DXGI_FORMAT_BC3_UNORM_SRGB:
+//     case DXGI_FORMAT_BC4_TYPELESS: case DXGI_FORMAT_BC4_UNORM: case DXGI_FORMAT_BC4_SNORM:
+//     case DXGI_FORMAT_BC5_TYPELESS: case DXGI_FORMAT_BC5_UNORM: case DXGI_FORMAT_BC5_SNORM:
+//     case DXGI_FORMAT_BC6H_TYPELESS: case DXGI_FORMAT_BC6H_UF16: case DXGI_FORMAT_BC6H_SF16:
+//     case DXGI_FORMAT_BC7_TYPELESS: case DXGI_FORMAT_BC7_UNORM: case DXGI_FORMAT_BC7_UNORM_SRGB:
+//         isBC = true;
+//         break;
+//     default:
+//         break;
+//     }
+//
+//     if (isBC)
+//     {
+//         // Round up to next multiple of 4 (block boundary)
+//         const UINT64 alignedW = AlignTo(resourcedesc.Width,  (UINT64)4);
+//         const UINT   alignedH = AlignTo(resourcedesc.Height, (UINT)4);
+//
+//         if (alignedW != resourcedesc.Width || alignedH != resourcedesc.Height)
+//         {
+//             wi::backlog::post(
+//                 "[GraphicsDevice_DX12::CreateTexture] BC dimension pad: " +
+//                 std::to_string(resourcedesc.Width) + "x" + std::to_string(resourcedesc.Height) +
+//                 " -> " + std::to_string(alignedW) + "x" + std::to_string(alignedH),
+//                 wi::backlog::LogLevel::Warning
+//             );
+//             resourcedesc.Width  = alignedW;
+//             resourcedesc.Height = alignedH;
+//             // Patch desc copy too so footprints match resource dimensions
+//             texture->desc.width  = (uint32_t)alignedW;
+//             texture->desc.height = (uint32_t)alignedH;
+//         }
+//
+//         // Clamp mip chain: stop before any mip where dim > 4 but not divisible by 4
+//         if (texture->desc.mip_levels > 1)
+//         {
+//             uint32_t safeMips = 1;
+//             uint32_t w = texture->desc.width;
+//             uint32_t h = texture->desc.height;
+//             for (uint32_t m = 1; m < texture->desc.mip_levels; ++m)
+//             {
+//                 w = std::max(1u, w >> 1);
+//                 h = std::max(1u, h >> 1);
+//                 if ((w > 4 && w % 4 != 0) || (h > 4 && h % 4 != 0))
+//                     break;
+//                 ++safeMips;
+//             }
+//             if (safeMips < texture->desc.mip_levels)
+//             {
+//                 wi::backlog::post(
+//                     "[GraphicsDevice_DX12::CreateTexture] BC mip clamp: " +
+//                     std::to_string(texture->desc.mip_levels) + " -> " + std::to_string(safeMips),
+//                     wi::backlog::LogLevel::Warning
+//                 );
+//                 texture->desc.mip_levels = safeMips;
+//                 resourcedesc.MipLevels   = (UINT16)safeMips;
+//             }
+//         }
+//     }
+// }
 		internal_state->total_size = 0;
 		internal_state->footprints.resize(desc->array_size * std::max(1u, desc->mip_levels));
+
 		internal_state->rowSizesInBytes.resize(internal_state->footprints.size());
 		internal_state->numRows.resize(internal_state->footprints.size());
 		device->GetCopyableFootprints(

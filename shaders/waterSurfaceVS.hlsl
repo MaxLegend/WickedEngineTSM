@@ -25,75 +25,30 @@ WaterPSInput main(uint vertexID : SV_VertexID)
     float depthGradient = 0.0;
 
 [branch]
-    if (waterHeightTextureIndex >= 0 && waterFlowTextureIndex >= 0)
-    {
-        // Gather neighbors for analysis
-        float4 heights = bindless_textures_float[descriptor_index(waterHeightTextureIndex)].Gather(sampler_linear_clamp, uv);
-        float4 depths = bindless_textures_float2[descriptor_index(waterFlowTextureIndex)].GatherRed(sampler_linear_clamp, uv);
+if (waterHeightTextureIndex >= 0 && waterFlowTextureIndex >= 0)
+{
+    float2 texelSize = float2(1.0 / (float)gridWidth, 1.0 / (float)gridHeight);
 
-        // Point sampling for current cell (no interpolation initially)
-        float2 texelSize = float2(1.0 / (gridWidth - 1), 1.0 / (gridHeight - 1));
-        float centerHeight = bindless_textures_float[descriptor_index(waterHeightTextureIndex)].SampleLevel(sampler_point_clamp, uv, 0);
-        float centerDepth = bindless_textures_float2[descriptor_index(waterFlowTextureIndex)].SampleLevel(sampler_point_clamp, uv, 0).x;
-        
-        waterDepthVal = centerDepth;
-        surfaceHeight = centerHeight;
+    // Bilinear sampling — hardware interpolation smooths cell-to-cell transitions
+    // This is the primary fix for the sawtooth/stepped edge artifact
+    float centerHeight = bindless_textures_float[descriptor_index(waterHeightTextureIndex)]
+        .SampleLevel(sampler_linear_clamp, uv, 0);
+    float centerDepth = (float)bindless_textures_half4[descriptor_index(waterFlowTextureIndex)]
+        .SampleLevel(sampler_linear_clamp, uv, 0).x;
 
-        // AGGRESSIVE DRY-CELL EXCLUSION
-        if(waterDepthVal > 0.001f) 
-        {
-            float totalWeight = 0.0;
-            float weightedHeight = 0.0;
-            int wetNeighbors = 0;
-            
-            for(int i = 0; i < 4; i++) 
-            {
-                float neighborDepth = depths[i];
-                float neighborHeight = heights[i];
-                
-                // Only include wet neighbors OR dry neighbors that are LOWER
-                if(neighborDepth >= 0.001f) 
-                {
-                    // Neighbor has water - full weight
-                    weightedHeight += neighborHeight;
-                    totalWeight += 1.0;
-                    wetNeighbors++;
-                }
-                else 
-                {
-                    // Dry neighbor - only include if LOWER than current
-                    if(neighborHeight <= centerHeight + 0.05f) 
-                    {
-                        weightedHeight += neighborHeight;
-                        totalWeight += 1.0;
-                    }
-                    // If higher - completely ignore (zero weight)
-                }
-            }
-            
-            // Apply corrected interpolation only if we have valid neighbors
-            if(totalWeight > 0.0) 
-            {
-                float avgHeight = weightedHeight / totalWeight;
-                
-                // Blend factor based on: depth, wet neighbor count
-                float blendFactor = saturate(waterDepthVal / 0.5) * saturate(wetNeighbors / 2.0);
-                surfaceHeight = lerp(avgHeight, centerHeight, blendFactor);
-            }
-            else 
-            {
-                // No valid neighbors - use center only
-                surfaceHeight = centerHeight;
-            }
-        }
-        
-        // Calculate depth gradient for edge detection in PS
-        float depthX = abs(bindless_textures_float2[descriptor_index(waterFlowTextureIndex)]
-            .SampleLevel(sampler_point_clamp, uv + float2(texelSize.x, 0), 0).x - centerDepth);
-        float depthZ = abs(bindless_textures_float2[descriptor_index(waterFlowTextureIndex)]
-            .SampleLevel(sampler_point_clamp, uv + float2(0, texelSize.y), 0).x - centerDepth);
-        depthGradient = max(depthX, depthZ) * 10.0;
-    }
+    waterDepthVal = centerDepth;
+
+    // Wet-cell guard: if bilinear depth is zero, keep surfaceHeight at terrain level
+    // (dry cells in height texture store terrainHeight+0, bilinear blends naturally)
+    surfaceHeight = centerHeight;
+
+    // Depth gradient for PS edge detection (using linear sampling for consistency)
+    float depthX = abs((float)bindless_textures_half4[descriptor_index(waterFlowTextureIndex)]
+        .SampleLevel(sampler_linear_clamp, uv + float2(texelSize.x, 0), 0).x - centerDepth);
+    float depthZ = abs((float)bindless_textures_half4[descriptor_index(waterFlowTextureIndex)]
+        .SampleLevel(sampler_linear_clamp, uv + float2(0, texelSize.y), 0).x - centerDepth);
+    depthGradient = max(depthX, depthZ) * 10.0;
+}
 
     worldPos.y = surfaceHeight;
 
@@ -155,6 +110,26 @@ WaterPSInput main(uint vertexID : SV_VertexID)
     }
 
     output.pos = mul(GetCamera().view_projection, float4(worldPos, 1.0));
+
+    if (hasWater)
+    {
+        // Reversed-Z bias: ~5cm push toward near plane compensates grid discretization at wall edges.
+      //  output.pos.z += output.pos.w * 0.0003f;
+       output.pos.z -= output.pos.w * 0.0000001f; // здесь проблема - надо было в отрицательную сторону. Теперь все ок. Уменьшать множитель для увеличения дистанции отрисовки
+    }
+    else
+    {
+        // FIX: dry-cell cliff-ramp artifact.
+        // Dry vertices placed at terrainHeight create a linear ramp in clip-space from
+        // valley floor (wet, low Y) to cliff base (dry, high Y). CDLOD LOD1 vertex morphing
+        // slightly lowers the morphed cliff face depth in depthBuffer_Main, causing the
+        // interpolated ramp clip-Z to match or exceed it — GREATER_EQUAL depth test passes
+        // and water renders through cliffs.
+        // Fix: force dry vertices to reversed-Z far plane (z=0). Any triangle touching a dry
+        // vertex produces interpolated clip-Z pulled toward 0 (far) — depth test always fails
+        // at cliff-face pixels. Wet-only triangles are unaffected.
+        output.pos.z = 0.0f;
+    }
     output.worldPos = worldPos;
     output.uv = uv;
     output.flowUV = uv * 4.0;

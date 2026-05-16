@@ -46,10 +46,20 @@ struct SnowModificationPushConstants
 // Must stay ≤ 48 bytes
 struct SnowMeltToWaterPushConstants
 {
-    uint  gridWidth;   // Grid width in cells (same for snow and water)
-    uint  gridHeight;  // Grid height in cells
-    float meltRate;    // Base melt rate (m/s) — same as simulation shader
-    float deltaTime;   // Frame dt (seconds)
+    uint  snowGridWidth;
+    uint  snowGridHeight;
+    float snowCellSize;
+    float meltRate;
+
+    float deltaTime;
+    uint  waterGridWidth;
+    uint  waterGridHeight;
+    float waterCellSize;
+
+    float snowOriginX;
+    float snowOriginZ;
+    float waterOriginX;
+    float waterOriginZ;
 };
 
 #ifndef __cplusplus

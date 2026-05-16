@@ -46,7 +46,17 @@ SnowPSInput main(uint vertexID : SV_VertexID)
             .SampleLevel(sampler_linear_clamp, uv, 0);
         snowDepth = flowData.x;
     }
-
+// Safety: never render snow below ocean level
+    if (surfaceHeight <= 0.0)
+    {
+        output.pos      = float4(0, 0, 0, 0);
+        output.worldPos = worldPos;
+        output.uv       = uv;
+        output.detailUV = uv * 20.0;
+        output.snowDepth = -1.0;
+        output.normal   = float3(0, 1, 0);
+        return output;
+    }
     // ========================================================================
     // DETERMINE IF THIS VERTEX HAS SNOW
     // ========================================================================

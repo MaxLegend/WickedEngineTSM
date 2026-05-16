@@ -15,13 +15,13 @@ StructuredBuffer<WaterCell> waterBuffer : register(t0);
 // ADDED: Terrain heights buffer for accurate surface calculation
 StructuredBuffer<float> terrainHeights : register(t1);
 StructuredBuffer<WaterCell> waterBufferPrev : register(t2);
-#define DEPTH_TEMPORAL_BLEND 0.2f
+#define DEPTH_TEMPORAL_BLEND 0.65f
 
 // Outputs: Render textures
 // R32_FLOAT - surface height (terrain + water) in world space
 RWTexture2D<float> outputHeightTexture : register(u0);
-// R16G16_FLOAT - water depth in .x, velocity magnitude in .y
-RWTexture2D<float2> outputFlowTexture : register(u1);
+// R16G16B16A16_FLOAT - .x=depth, .y=velMag, .z=velocityX, .w=velocityZ
+RWTexture2D<float4> outputFlowTexture : register(u1);
 
 // Thread group size: 8x8 threads
 [numthreads(8, 8, 1)]
@@ -70,7 +70,9 @@ void main(uint3 DTid : SV_DispatchThreadID)
     // Flow texture stores:
     // .x = water depth (exactly 0.0 if no water)
     // .y = velocity magnitude for effects
+    // .z = velocityX (world-space, for flow direction in PS)
+    // .w = velocityZ (world-space, for flow direction in PS)
     float velocityMagnitude = length(float2(cell.velocityX, cell.velocityZ));
 
-    outputFlowTexture[DTid.xy] = float2(waterDepth, velocityMagnitude);
+    outputFlowTexture[DTid.xy] = float4(waterDepth, velocityMagnitude, cell.velocityX, cell.velocityZ);
 }

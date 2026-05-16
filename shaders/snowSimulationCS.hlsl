@@ -31,7 +31,19 @@ void main(uint3 DTid : SV_DispatchThreadID)
     // Per-cell temperature: correctly follows the sinusoidal biome boundary,
     // unlike push.temperature which is sampled only at camera position.
     float cellTemp = g_temperatures[idx];
-
+// Skip cells below ocean level — snow cannot accumulate underwater
+    static const float OCEAN_LEVEL = 0.0f;
+    if (myTerrain <= OCEAN_LEVEL)
+    {
+        // Force zero snow for underwater cells, clear any residual
+        SnowCell outputCell;
+        outputCell.snowHeight    = 0.0f;
+        outputCell.terrainHeight = myTerrain;
+        outputCell.velocityX     = 0.0f;
+        outputCell.velocityZ     = 0.0f;
+        snowCurrent[idx] = outputCell;
+        return;
+    }
     float snowChange = 0.0f;
 
     // ========================================================================

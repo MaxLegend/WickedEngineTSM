@@ -354,6 +354,7 @@ namespace wi
 		std::function<void(wi::graphics::CommandList)> cdlodTerrainRenderCallback;
 		std::function<void(wi::graphics::CommandList)> cdlodTerrainShadowCallback;
 		std::function<void(wi::graphics::CommandList)> cdlodTerrainPrepareCallback; // buffer uploads before RenderPass
+
 		// MODIFY - Terrain decal overlay rendering callbacks
 		std::function<void(wi::graphics::CommandList)> terrainDecalPrepareCallback;  // PrepareFrame + UpdateMasks
 		std::function<void(wi::graphics::CommandList)> terrainDecalRenderCallback;    // PrepareRender + Render

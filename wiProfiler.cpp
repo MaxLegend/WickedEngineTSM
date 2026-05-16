@@ -325,9 +325,9 @@ namespace wi::profiler
 			return;
 		drawn_this_frame = true;
 
-		const XMFLOAT2 graph_size = XMFLOAT2(190, 100);
+		const XMFLOAT2 graph_size = XMFLOAT2(190, 60);
 		const float graph_left_offset = 45;
-		const float graph_padding_y = 40;
+		const float graph_padding_y = 20;
 
 		wi::image::SetCanvas(canvas);
 		wi::font::SetCanvas(canvas);
@@ -388,14 +388,17 @@ namespace wi::profiler
 			x.second.total_time = 0;
 		}
 
-		wi::font::Params params = wi::font::Params(x, y + (graph_size.y + graph_padding_y) * 2, wi::font::WIFONTSIZE_DEFAULT - 6, wi::font::WIFALIGN_LEFT, wi::font::WIFALIGN_TOP, text_color);
-
+	//	wi::font::Params params = wi::font::Params(x, y + (graph_size.y + graph_padding_y) * 2, wi::font::WIFONTSIZE_DEFAULT - 6, wi::font::WIFALIGN_LEFT, wi::font::WIFALIGN_TOP, text_color);
+		wi::font::Params params = wi::font::Params(x, y + (graph_size.y + graph_padding_y) * 2, wi::font::WIFONTSIZE_DEFAULT - 8, wi::font::WIFALIGN_LEFT, wi::font::WIFALIGN_TOP, text_color);
 		// Background:
 		wi::image::Params fx;
 		fx.pos.x = x - 10;
 		fx.pos.y = y - 10;
 		fx.siz.x = std::max(graph_size.x, (float)wi::font::TextWidth(ss.str(), params)) + 200;
+	//	fx.siz.y = (float)wi::font::TextHeight(ss.str(), params) + (graph_size.y + graph_padding_y) * 2 + 20;
 		fx.siz.y = (float)wi::font::TextHeight(ss.str(), params) + (graph_size.y + graph_padding_y) * 2 + 20;
+		// Не выходим за нижнюю границу экрана:
+		fx.siz.y = std::min(fx.siz.y, canvas.height - y);
 		fx.color = background_color;
 
 		if (colorspace != ColorSpace::SRGB)

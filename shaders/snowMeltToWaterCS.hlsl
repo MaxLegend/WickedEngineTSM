@@ -1,48 +1,52 @@
-// ============================================================================
-// SNOW MELT → WATER TRANSFER COMPUTE SHADER
-// Per-cell 1:1 mapping: snow grid cell → water grid cell (same resolution).
-// Replicates melt formula from snowSimulationCS.hlsl.
-// Runs AFTER snow simulation, BEFORE water simulation.
-// ============================================================================
-
 #include "globals.hlsli"
 #include "ShaderInterop_Snow.h"
 #include "ShaderInterop_Water.h"
 
 PUSHCONSTANT(push, SnowMeltToWaterPushConstants);
 
-// Snow state from PREVIOUS frame (pre-simulation snapshot — conservative melt input)
 StructuredBuffer<SnowCell>    snowBuffer    : register(t0);
-// Per-cell biome-blended temperatures
 StructuredBuffer<float>       g_temperatures : register(t1);
-// Water buffer — direct 1:1 write, same grid index
 RWStructuredBuffer<WaterCell> waterBuffer   : register(u0);
 
 [numthreads(8, 8, 1)]
 void main(uint3 DTid : SV_DispatchThreadID)
 {
-    if (DTid.x >= push.gridWidth || DTid.y >= push.gridHeight)
+    if (DTid.x >= push.snowGridWidth || DTid.y >= push.snowGridHeight)
         return;
 
-    const uint idx = DTid.x + DTid.y * push.gridWidth;
+    const uint snowIdx = DTid.x + DTid.y * push.snowGridWidth;
 
-    const SnowCell snow = snowBuffer[idx];
+    const SnowCell snow = snowBuffer[snowIdx];
     if (snow.snowHeight <= 0.0f)
         return;
-
-    const float cellTemp = g_temperatures[idx];
+// Skip underwater cells — no meaningful melt transfer
+    if (snow.terrainHeight <= 0.0f)
+        return;
+    const float cellTemp = g_temperatures[snowIdx];
     if (cellTemp <= 0.0f)
         return;
 
-    // Replicate melt formula from snowSimulationCS — linear with temperature
     const float tempFactor = cellTemp / 10.0f;
     const float melt = min(snow.snowHeight, push.meltRate * push.deltaTime * tempFactor);
 
-    if (melt > 0.0f)
-    {
-        // Direct 1:1 cell mapping — no radius, no iteration
-        WaterCell wc = waterBuffer[idx];
-        wc.waterHeight += melt * 50.0f;
-        waterBuffer[idx] = wc;
-    }
+    if (melt <= 0.0f)
+        return;
+
+    // Map snow cell world position → water grid cell
+    float snowWorldX = push.snowOriginX + DTid.x * push.snowCellSize;
+    float snowWorldZ = push.snowOriginZ + DTid.y * push.snowCellSize;
+
+    int waterX = (int)((snowWorldX - push.waterOriginX) / push.waterCellSize);
+    int waterZ = (int)((snowWorldZ - push.waterOriginZ) / push.waterCellSize);
+
+    if (waterX < 0 || waterX >= (int)push.waterGridWidth ||
+        waterZ < 0 || waterZ >= (int)push.waterGridHeight)
+        return;
+
+    uint waterIdx = waterX + waterZ * push.waterGridWidth;
+
+    // Snow volume → water volume conversion (snow density ~0.1 of water)
+    WaterCell wc = waterBuffer[waterIdx];
+    wc.waterHeight += melt * 0.1f;   // was 50.0 — absurdly high, should be ~0.1 (snow-water equivalent)
+    waterBuffer[waterIdx] = wc;
 }
