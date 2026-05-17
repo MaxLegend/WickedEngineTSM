@@ -28,14 +28,14 @@ static const uint ROAD_FLAG_HAS_MARKING = (1u << 2);
 // =============================================================================
 
 // Road segment data (80 bytes, 16-byte aligned)
-// Expanded: data4 carries roadID, accumulatedLength, segmentLength, blendFactor
+// data4.w carries laneCount (1-6) for multi-lane road rendering
 struct RoadSegmentGPU
 {
     float4 data0;  // xy = start XZ, zw = end XZ
     float4 data1;  // xy = control1 XZ, zw = control2 XZ
     float4 data2;  // x = width, y = curveStrength, z = roadType, w = flags
     float4 data3;  // x = startY, y = endY, z = ctrl1Y, w = ctrl2Y
-    float4 data4;  // x = roadID, y = accumulatedLength, z = segmentLength, w = blendFactor
+    float4 data4;  // x = roadID, y = accumulatedLength, z = segmentLength, w = laneCount
 };
 
 // =============================================================================

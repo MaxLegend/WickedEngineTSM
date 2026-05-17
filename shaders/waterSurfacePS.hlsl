@@ -11,7 +11,7 @@ Texture2D<float>  texture_waterHeight : register(t0);
 // SEASCAPE WAVE SYSTEM
 // =============================================================================
 static const int      WTR_ITER   = 4;
-static const float    WTR_HEIGHT = 0.35;
+static const float    WTR_HEIGHT = 2.0; // TEST: extreme (was 0.35)
 static const float    WTR_CHOPPY = 3.0;
 static const float    WTR_SPEED  = 0.7;
 static const float    WTR_FREQ   = 0.35;
@@ -173,7 +173,7 @@ float4 main(WaterPSInput input) : SV_TARGET
     [branch]
     if (refractionStrength > 0.001 && GetCamera().texture_refraction_index >= 0)
     {
-        float2 refrUV     = saturate(screenUV + N.xz * refractionStrength * 0.1);
+        float2 refrUV     = saturate(screenUV + N.xz * refractionStrength);
         float3 refracted  = bindless_textures[descriptor_index(GetCamera().texture_refraction_index)]
                                .SampleLevel(sampler_linear_clamp, refrUV, 2.0).rgb;
         float3 extinction = calculateExtinction(opticalDepth, extinctionColor);

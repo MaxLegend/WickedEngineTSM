@@ -165,8 +165,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 
     if (push.segmentCount == 0)
     {
-        outputSDF[DTid.xy]  = float4(1000.0f, 0.0f, 0.0f, 0.0f);
-        outputSDF2[DTid.xy] = float4(1000.0f, 0.0f, 0.0f, 0.0f);
+        outputSDF[DTid.xy]  = float4(1000.0f, 0.0f, 0.0f, 10.5f);
+        outputSDF2[DTid.xy] = float4(1000.0f, 0.0f, 0.0f, 10.5f);
         return;
     }
 
@@ -179,19 +179,25 @@ void main(uint3 DTid : SV_DispatchThreadID)
     float2 worldXZ = safeOrigin + uv * safeScale;
 
     // --- Primary road: absolute closest segment ---
-    float bestDist    = 10000.0f;
-    float bestHeight  = 0.0f;
-    float bestU       = 0.0f;
-    float bestV       = 0.0f;
-    float bestType    = 0.0f;
-    float bestRoadID1 = -1.0f;
+    float bestDist       = 10000.0f;
+    float bestHeight     = 0.0f;
+    float bestU_raw      = 0.0f;   // raw arc length (normalised at output)
+    float bestSignedLat  = 0.0f;   // raw signed lateral (combined with laneOffset at output)
+    uint  bestLaneIdx    = 0u;
+    uint  bestLaneCount  = 1u;
+    float bestLaneWidth  = 3.0f;
+    float bestType       = 0.0f;
+    float bestRoadID1    = -1.0f;
 
     // --- Secondary road: closest segment with a DIFFERENT roadID ---
-    float bestDist2   = 10000.0f;
-    float bestHeight2 = 0.0f;
-    float bestU2      = 0.0f;
-    float bestV2      = 0.0f;
-    float bestType2   = 0.0f;
+    float bestDist2      = 10000.0f;
+    float bestHeight2    = 0.0f;
+    float bestU_raw2     = 0.0f;
+    float bestSignedLat2 = 0.0f;
+    uint  bestLaneIdx2   = 0u;
+    uint  bestLaneCount2 = 1u;
+    float bestLaneWidth2 = 3.0f;
+    float bestType2      = 0.0f;
 
     for (uint i = 0; i < push.segmentCount; ++i)
     {
@@ -219,6 +225,10 @@ void main(uint3 DTid : SV_DispatchThreadID)
         float roadID         = data4.x;
         float segAccumLength = data4.y;
         float segLength      = max(data4.z, 0.001f);
+        uint  packedLane     = (uint)data4.w;
+        uint  laneIdx        = packedLane / 16u;
+        uint  lnCount        = max(packedLane % 16u, 1u);
+        float laneWidth      = data2.x;  // full lane width (halfWidth * 2)
 
         float4 result = CalculateSegmentSDF(
             worldXZ, startXZ, endXZ, ctrl1XZ, ctrl2XZ,
@@ -231,94 +241,94 @@ void main(uint3 DTid : SV_DispatchThreadID)
         float segY      = result.z;
         float signedLat = result.w;
 
-        // -------------------------------------------------------------------
-        // UV coordinates — road-width-normalized (square tiling)
-        //
-        // roadWidth normalization ensures:
-        //   V range [0..1] = one road-width laterally
-        //   U range [0..1] = one road-width along the spline
-        // → texScale=1 in PS produces perfectly square, un-stretched tiles.
-        //
-        // Previously U = raw world arc-length caused stretching because V
-        // always covered exactly 1 road-width while U covered 1 world-unit,
-        // making textures appear squeezed on any road wider than 1 world-unit.
-        // -------------------------------------------------------------------
-        float roadWidth = max(halfWidth * 2.0f, 0.001f);
-        float V_coord   = signedLat / roadWidth + 0.5f;
-        // float U_coord   = (segAccumLength + segLength * segT) / roadWidth; // old variant
+        // Arc-length within segment
+        float arcLengthWithinSeg;
+        if (curveStrength >= 0.01f)
+        {
+            const int ARC_SAMPLES = 16;
+            float arcLen  = 0.0f;
+            float2 prevPt = startXZ;
+            for (int ai = 1; ai <= ARC_SAMPLES; ++ai)
+            {
+                float  ti     = (float(ai) / float(ARC_SAMPLES)) * segT;
+                float2 currPt = EvaluateBezier2D(startXZ, ctrl1XZ, ctrl2XZ, endXZ, ti);
+                arcLen       += length(currPt - prevPt);
+                prevPt        = currPt;
+            }
+            arcLengthWithinSeg = arcLen;
+        }
+        else
+        {
+            arcLengthWithinSeg = segLength * segT;
+        }
+        float rawArcLength = segAccumLength + arcLengthWithinSeg;
 
-float arcLengthWithinSeg;
-if (curveStrength >= 0.01f)
-{
-    // Re-integrate arc-length up to bestT using the same 32-chord approach
-    const int ARC_SAMPLES = 16;
-    float arcLen  = 0.0f;
-    float2 prevPt = startXZ;
-    for (int ai = 1; ai <= ARC_SAMPLES; ++ai)
-    {
-        float  ti      = (float(ai) / float(ARC_SAMPLES)) * segT;
-        float2 currPt  = EvaluateBezier2D(startXZ, ctrl1XZ, ctrl2XZ, endXZ, ti);
-        arcLen        += length(currPt - prevPt);
-        prevPt         = currPt;
-    }
-    arcLengthWithinSeg = arcLen;
-}
-else
-{
-    // Straight: segT is exact fractional arc-length
-    arcLengthWithinSeg = segLength * segT;
-}
-
-float U_coord = (segAccumLength + arcLengthWithinSeg) / roadWidth;
-
-        // --- Two-road tracking ---
+        // --- Two-road tracking (raw values; global V/U computed at output) ---
         if (segDist < bestDist)
         {
-            // Demote old primary to secondary if it was a different road
-            if (bestRoadID1 >= 0.0f && roadID != bestRoadID1)
+            if (bestRoadID1 >= 0.0f && roadID != bestRoadID1 && bestDist < bestDist2)
             {
-                if (bestDist < bestDist2)
-                {
-                    bestDist2   = bestDist;
-                    bestHeight2 = bestHeight;
-                    bestU2      = bestU;
-                    bestV2      = bestV;
-                    bestType2   = bestType;
-                }
+                bestDist2      = bestDist;
+                bestHeight2    = bestHeight;
+                bestU_raw2     = bestU_raw;
+                bestSignedLat2 = bestSignedLat;
+                bestLaneIdx2   = bestLaneIdx;
+                bestLaneCount2 = bestLaneCount;
+                bestLaneWidth2 = bestLaneWidth;
+                bestType2      = bestType;
             }
-            bestDist    = segDist;
-            bestHeight  = segY;
-            bestU       = U_coord;
-            bestV       = V_coord;
-            bestType    = roadType;
-            bestRoadID1 = roadID;
+            bestDist      = segDist;
+            bestHeight    = segY;
+            bestU_raw     = rawArcLength;
+            bestSignedLat = signedLat;
+            bestLaneIdx   = laneIdx;
+            bestLaneCount = lnCount;
+            bestLaneWidth = laneWidth;
+            bestType      = roadType;
+            bestRoadID1   = roadID;
         }
         else if (roadID != bestRoadID1 && segDist < bestDist2)
         {
-            bestDist2   = segDist;
-            bestHeight2 = segY;
-            bestU2      = U_coord;
-            bestV2      = V_coord;
-            bestType2   = roadType;
+            bestDist2      = segDist;
+            bestHeight2    = segY;
+            bestU_raw2     = rawArcLength;
+            bestSignedLat2 = signedLat;
+            bestLaneIdx2   = laneIdx;
+            bestLaneCount2 = lnCount;
+            bestLaneWidth2 = laneWidth;
+            bestType2      = roadType;
         }
     }
 
     bestDist  = clamp(bestDist,  -1000.0f, 1000.0f);
     bestDist2 = clamp(bestDist2, -1000.0f, 1000.0f);
 
-    // Primary:   R=d1, G=packedHeightType1, B=U1, A=V1
+    // Compute global V across all lanes of the road, and U normalised by total road width.
+    // laneOffset = centre of this lane relative to road centre (in road-perpendicular direction).
+    // CS perpendicular convention: positive signedLat = LEFT, so globalV = (laneOffset - signedLat)/totalWidth + 0.5
+    float totalWidth1  = (float)bestLaneCount * bestLaneWidth;
+    float laneOffset1  = ((float)bestLaneIdx - ((float)(bestLaneCount - 1u)) * 0.5f) * bestLaneWidth;
+    float finalV1      = (laneOffset1 - bestSignedLat) / max(totalWidth1, 0.001f) + 0.5f;
+    float finalU1      = bestU_raw / max(totalWidth1, 0.001f);
+
+    float totalWidth2  = (float)bestLaneCount2 * bestLaneWidth2;
+    float laneOffset2  = ((float)bestLaneIdx2 - ((float)(bestLaneCount2 - 1u)) * 0.5f) * bestLaneWidth2;
+    float finalV2      = (laneOffset2 - bestSignedLat2) / max(totalWidth2, 0.001f) + 0.5f;
+    float finalU2      = bestU_raw2 / max(totalWidth2, 0.001f);
+
+    // Primary:   R=dist, G=packedHeightType, B=U, A=V+laneCount*10
     outputSDF[DTid.xy] = float4(
         bestDist,
         PackHeightType(bestHeight, bestType),
-        bestU,
-        bestV
+        finalU1,
+        finalV1 + (float)bestLaneCount * 10.0f
     );
 
-    // Secondary: R=d2, G=packedHeightType2, B=U2, A=V2
+    // Secondary: R=dist, G=packedHeightType, B=U, A=V+laneCount*10
     outputSDF2[DTid.xy] = float4(
         bestDist2,
         PackHeightType(bestHeight2, bestType2),
-        bestU2,
-        bestV2
+        finalU2,
+        finalV2 + (float)bestLaneCount2 * 10.0f
     );
 }

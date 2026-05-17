@@ -78,7 +78,7 @@ float4 main(PixelInput input) : SV_TARGET
     // =========================================================================
 
     float2 sdfUV     = uvsets.xy;
-    float4 sdfSample = float4(1000.0f, 0.0f, 0.0f, 0.5f);
+    float4 sdfSample = float4(1000.0f, 0.0f, 0.0f, 10.5f);
 
     [branch]
     if (sdfTexIdx >= 0)
@@ -89,7 +89,11 @@ float4 main(PixelInput input) : SV_TARGET
 
     float d1 = sdfSample.r;
     float U1 = sdfSample.b;
-    float V1 = sdfSample.a;
+
+    // Decode lane count from packed alpha: A = V + laneCount * 10
+    float rawA1     = sdfSample.a;
+    uint  laneCount = (uint)clamp(floor(rawA1 * 0.1f), 1.0f, 6.0f);
+    float V1        = rawA1 - (float)laneCount * 10.0f;
 
     float roadHeight1;
     uint  roadType;
@@ -99,7 +103,7 @@ float4 main(PixelInput input) : SV_TARGET
     // 1b. SAMPLE SECONDARY SDF
     // =========================================================================
 
-    float4 sdfSample2 = float4(10000.0f, 0.0f, 0.0f, 0.5f);
+    float4 sdfSample2 = float4(10000.0f, 0.0f, 0.0f, 10.5f);
     [branch]
     if (sdfBlendTexIdx >= 0)
     {
@@ -109,7 +113,11 @@ float4 main(PixelInput input) : SV_TARGET
 
     float d2 = sdfSample2.r;
     float U2 = sdfSample2.b;
-    float V2 = sdfSample2.a;
+
+    float rawA2      = sdfSample2.a;
+    uint  laneCount2 = (uint)clamp(floor(rawA2 * 0.1f), 1.0f, 6.0f);
+    float V2         = rawA2 - (float)laneCount2 * 10.0f;
+
     float roadHeight2;
     uint  roadType2;
     DecodeHeightType(sdfSample2.g, roadHeight2, roadType2);
@@ -209,6 +217,36 @@ float4 main(PixelInput input) : SV_TARGET
     float asphaltMask  = saturate(1.0f - curbMask - sidewalkMask);
 
     // =========================================================================
+    // 7b. LANE MARKINGS (dashed white lines between lanes)
+    // =========================================================================
+
+    float laneMarkMask = 0.0f;
+    if (laneCount >= 2u && asphaltMask > 0.01f)
+    {
+        float N = (float)laneCount;
+        float markHalfWidth = 0.008f;
+
+        // Interior lane dividers: dashed white at V = k/N, k = 1..N-1
+        float interiorMask = 0.0f;
+        for (uint k = 1; k < laneCount; k++)
+        {
+            float boundary = (float)k / N;
+            float dist = abs(V1 - boundary);
+            interiorMask = max(interiorMask, 1.0f - smoothstep(0.0f, markHalfWidth, dist));
+        }
+
+        // Dashed pattern for interior dividers
+        float dashU = frac(U1 * texScale * 0.5f);
+        interiorMask *= step(dashU, 0.375f);
+
+        // Solid edge lines at road boundaries
+        float edgeMarkL = 1.0f - smoothstep(0.0f, markHalfWidth, abs(V1 - 0.02f));
+        float edgeMarkR = 1.0f - smoothstep(0.0f, markHalfWidth, abs(V1 - 0.98f));
+
+        laneMarkMask = max(interiorMask, max(edgeMarkL, edgeMarkR));
+    }
+
+    // =========================================================================
     // 8. PBR MATERIAL SAMPLING — Layered blending
     // =========================================================================
 
@@ -283,6 +321,13 @@ float4 main(PixelInput input) : SV_TARGET
                + float3(0.64f, 0.61f, 0.57f)   * sidewalkMask;
     }
 
+    // --- Lane markings: white paint over asphalt ---
+    if (laneMarkMask > 0.01f)
+    {
+        float3 markColor = float3(0.92f, 0.92f, 0.90f);
+        albedo = lerp(albedo, markColor, laneMarkMask * 0.85f);
+    }
+
     // --- NORMALMAP (1) ---
     [branch]
     if (material.textures[NORMALMAP].IsValid())
@@ -348,6 +393,10 @@ float4 main(PixelInput input) : SV_TARGET
         roughness = lerp(0.88f, 0.60f, curbMask);
         roughness = lerp(roughness, 0.75f, sidewalkMask);
     }
+
+    // Lane marking paint: smoother than asphalt
+    if (laneMarkMask > 0.01f)
+        roughness = lerp(roughness, 0.45f, laneMarkMask);
 
     // =========================================================================
     // 9. ENGINE LIGHTING — Surface + ForwardLighting (shadows, all lights)
