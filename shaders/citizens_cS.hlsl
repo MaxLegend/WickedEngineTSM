@@ -64,5 +64,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
     inst.posY = pos.y;
     inst.posZ = pos.z;
 
+    // Facing direction (yaw) for the render path to orient the FBX model.
+    inst.heading = atan2(dir.x, dir.z);
+
     g_instances[dtid.x] = inst;
 }

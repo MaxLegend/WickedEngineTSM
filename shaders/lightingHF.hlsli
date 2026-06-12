@@ -78,12 +78,17 @@ inline void light_directional(in ShaderEntity light, in Surface surface, inout L
 #endif // SHADOW_MASK_ENABLED
 		{
 			// Loop through cascades from closest (smallest) to furthest (largest)
+			// Slope-scaled receiver bias: prevents shadow acne on terrain at low/grazing sun angles.
+			// Formula: bias = 0.002 / NdotL, clamped to [0.002, 0.025].
+			// OLD: no bias was applied — shadow_pos.z used directly → terrain self-shadows at NdotL < 0.1.
+		//	const float shadowSlopeBias = clamp(0.002f / max((float)surface_to_light.NdotL, 0.05f), 0.002f, 0.025f);
 			[loop]
 			for (min16uint cascade = 0; cascade < light.GetShadowCascadeCount(); ++cascade)
 			{
 				// Project into shadow map space (no need to divide by .w because ortho projection!):
 				const float4x4 cascade_projection = load_entitymatrix(light.GetMatrixIndex() + cascade);
 				float3 shadow_pos = mul(cascade_projection, float4(surface.P, 1)).xyz;
+				//shadow_pos.z -= shadowSlopeBias; // receiver-side slope bias (revert: remove this line + the shadowSlopeBias var)
 				float3 shadow_uv = clipspace_to_uv(shadow_pos);
 
 				// Determine if pixel is inside current cascade bounds and compute shadow if it is:
@@ -112,6 +117,7 @@ inline void light_directional(in ShaderEntity light, in Surface surface, inout L
 						// Project into next shadow cascade (no need to divide by .w because ortho projection!):
 						cascade += 1;
 						shadow_pos = mul(load_entitymatrix(light.GetMatrixIndex() + cascade), float4(surface.P, 1)).xyz;
+					//	shadow_pos.z -= shadowSlopeBias; // receiver-side slope bias (fallback cascade)
 						shadow_uv = clipspace_to_uv(shadow_pos);
 						const half3 shadow_fallback = shadow_2D(light, shadow_pos.z, shadow_uv.xy, cascade, surface.pixel);
 

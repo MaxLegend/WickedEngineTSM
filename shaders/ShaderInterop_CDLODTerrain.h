@@ -48,7 +48,8 @@ CBUFFER(CDLODTerrainCB, CBSLOT_CDLOD_TERRAIN)
     uint   vtDetailMaterialBufOffset;  // byte offset into material buffer (always 0 for base terrain)
     float  vtDetailBlendStart;         // VT LOD below which detail is fully visible (e.g. 1.5)
     float  vtDetailBlendEnd;           // VT LOD above which detail fully fades (e.g. 3.5)
-    float2 _cbpad3;
+    int    terrainDiagMode;            // 0=off; 1=albedo_raw; 2=albedo_src; 3=normals; 4=ao; 5=roughness; 8-14=lighting modes
+    float  _cbpad3;
 
 };
 

@@ -63,42 +63,7 @@ if (waterHeightTextureIndex >= 0 && waterFlowTextureIndex >= 0)
         edgeBlendFactor = smoothstep(0.0, 1.0, edgeBlendFactor);
     }
 
-    float3 waveDisplacement = float3(0, 0, 0);
-    [branch]
-    if (hasWater && waveAmplitude > 0.001 && edgeBlendFactor > 0.1)
-    {
-        waveDisplacement = calculateWaveDisplacement(
-            worldPos.xz,
-            time * waveSpeed,
-            waveAmplitude,
-            waveFrequency
-        );
-
-        float depthFactor = saturate(waterDepthVal / 2.0);
-        waveDisplacement *= depthFactor * edgeBlendFactor;
-
-        float dist = length(worldPos - GetCamera().position);
-        float distanceFade = saturate(1.0 - saturate(dist / GetCamera().z_far - 0.8) * 5.0);
-        waveDisplacement *= distanceFade;
-    }
-
-    worldPos.y += waveDisplacement.y;
-    worldPos.x += waveDisplacement.x * 0.1;
-    worldPos.z += waveDisplacement.z * 0.1;
-
     float3 normal = float3(0, 1, 0);
-    [branch]
-    if (hasWater && waveAmplitude > 0.001 && edgeBlendFactor > 0.1)
-    {
-        float epsilon = 0.1;
-        float h0 = calculateWaveDisplacement(worldPos.xz, time * waveSpeed, waveAmplitude, waveFrequency).y;
-        float hx = calculateWaveDisplacement(worldPos.xz + float2(epsilon, 0), time * waveSpeed, waveAmplitude, waveFrequency).y;
-        float hz = calculateWaveDisplacement(worldPos.xz + float2(0, epsilon), time * waveSpeed, waveAmplitude, waveFrequency).y;
-
-        float3 tangentX = normalize(float3(epsilon, hx - h0, 0));
-        float3 tangentZ = normalize(float3(0, hz - h0, epsilon));
-        normal = normalize(cross(tangentZ, tangentX));
-    }
 
     if (!hasWater)
     {

@@ -1,5 +1,5 @@
 #include "globals.hlsli"
-#include "lightingHF.hlsli"
+#include "shadingHF.hlsli"   // provides TiledLighting, GetFlatTileIndex, ApplyFog (includes lightingHF)
 #include "ShaderInterop_Renderer.h"
 #include "ShaderInterop_CDLODTerrain.h"
 #include "ShaderInterop_TerrainDecal.h"
@@ -207,6 +207,9 @@ float4 main(PixelInput input) : SV_TARGET
         surfaceSamp  = half4(1.0h, 0.7h, 0.0h, 1.0h);
     }
 
+    // 0=VT atlas, 1=detail BASECOLORMAP dominant, 2=procedural gray
+    uint diagAlbedoSrc = (vtResidencyDescriptor >= 0) ? 0u : 2u;
+
     // =========================================================================
     // DETAIL LAYER — bypass VT for close-up full-res DDS sampling
     // At low VT LOD (close camera), VT resolution is limited to
@@ -323,6 +326,7 @@ float4 main(PixelInput input) : SV_TARGET
             {
                 detail_color /= accum_color;
                 albedo.rgb = (half3)lerp((float3)albedo.rgb, (float3)detail_color, detailFade);
+                if (detailFade > 0.5f) diagAlbedoSrc = 1u; // detail BASECOLORMAP dominant
             }
             [branch]
             if (accum_normal > 0.001h)
@@ -472,9 +476,9 @@ float4 main(PixelInput input) : SV_TARGET
             {
                 Texture2D oreSurf = bindless_textures[descriptor_index(oreLayer.surfaceDesc)];
                 half4 oreSurfSamp = (half4)oreSurf.SampleLevel(sampler_linear_wrap, oreUV, oreMip);
-                // Layout: R=AO, G=roughness, B=metalness
-                surfaceSamp.r = lerp(surfaceSamp.r, oreSurfSamp.g, (half)oreBlend); // roughness
-                surfaceSamp.b = lerp(surfaceSamp.b, oreSurfSamp.r, (half)oreBlend); // AO
+                // Ore surface: R=AO, G=roughness — matches VT bake layout
+                surfaceSamp.g = lerp(surfaceSamp.g, oreSurfSamp.g, (half)oreBlend); // roughness G→G
+                surfaceSamp.r = lerp(surfaceSamp.r, oreSurfSamp.r, (half)oreBlend); // AO     R→R
             }
 
             // Displacement parallax offset
@@ -528,13 +532,87 @@ float4 main(PixelInput input) : SV_TARGET
 
     float3 worldN = normalize(tsNormal.x * T + tsNormal.y * B + tsNormal.z * N);
 
+    // =========================================================================
+    // TERRAIN DIAGNOSTIC VISUALIZATION
+    // Mode  0 NONE        — normal PBR render
+    // Mode  1 ALBEDO_RAW  — albedo without lighting
+    // Mode  2 ALBEDO_SRC  — CYAN=VT atlas, YELLOW=detail BASECOLORMAP, ORANGE=procedural gray
+    // Mode  3 NORMALS     — world-space normal as RGB
+    // Mode  4 AO          — GREEN=1.0 (correct), RED=0.0 (occlusion black — suspect)
+    // Mode  5 ROUGHNESS   — RED=rough, BLUE=smooth
+    // Mode  8 LIGHTING_ALL   — white albedo + all lighting
+    // Mode  9 AMBIENT_ONLY   — white albedo + indirect/ambient only
+    // Mode 10 DIRECT_ONLY    — white albedo + direct lights only
+    // Mode 11 NO_ALBEDO      — 18% neutral gray + full PBR
+    // Mode 12 NO_NORMAL      — geometric normal + full PBR
+    // Mode 13 NO_SURFACE     — AO=1, roughness=0.88 + full PBR
+    // Mode 14 NO_AMBIENT     — real textures + direct light only
+    // =========================================================================
+    [branch]
+    if (terrainDiagMode >= 1 && terrainDiagMode <= 5)
+    {
+        if (terrainDiagMode == 1)
+            return float4(albedo.rgb, 1.0h);
+
+        if (terrainDiagMode == 2)
+        {
+            float3 srcColor = (diagAlbedoSrc == 0u) ? float3(0.0, 1.0, 1.0)   // CYAN  = VT atlas
+                            : (diagAlbedoSrc == 1u) ? float3(1.0, 1.0, 0.0)   // YELLOW = detail BASECOLORMAP
+                            :                         float3(1.0, 0.5, 0.0);   // ORANGE = procedural gray
+            return float4(srcColor, 1.0);
+        }
+
+        if (terrainDiagMode == 3)
+            return float4(worldN * 0.5 + 0.5, 1.0);
+
+        if (terrainDiagMode == 4)
+        {
+            float ao = float(surfaceSamp.r); // R=AO in VT bake layout
+            return float4(ao, 1.0 - ao, 0.0, 1.0); // GREEN=ao=1 (correct), RED=ao=0 (suspect)
+        }
+
+        if (terrainDiagMode == 5)
+        {
+            float rough = float(surfaceSamp.g); // G=roughness in VT bake layout
+            return float4(rough, 0.0, 1.0 - rough, 1.0); // RED=rough, BLUE=smooth
+        }
+
+        return float4(1, 0, 1, 1); // magenta: unknown mode id
+    }
+
+    // Pre-lighting overrides for lighting diagnostic modes (8-14)
+    [branch] if (terrainDiagMode == 8 || terrainDiagMode == 9 || terrainDiagMode == 10)
+        albedo.rgb = 1.0h; // white albedo isolates lighting contribution
+
+    [branch] if (terrainDiagMode == 11)
+        albedo.rgb = 0.18h; // 18% neutral gray
+
+    [branch] if (terrainDiagMode == 12)
+        worldN = normalize(input.normal); // geometric normal, bypass normal map
+
+    [branch] if (terrainDiagMode == 13)
+    {
+        surfaceSamp.r = 1.0h;  // AO = 1.0 (R=AO in VT bake layout)
+        surfaceSamp.g = 0.88h; // roughness = 0.88 (G=roughness in VT bake layout)
+    }
+    // =========================================================================
+    // END DIAGNOSTIC
+    // =========================================================================
+
+    ShaderCamera camera = GetCamera();
+
     Surface surf;
     surf.init();
-    surf.P         = input.worldPos;
-    surf.N         = worldN;
-    surf.V         = normalize(GetCamera().position - input.worldPos);
-    surf.albedo    = albedo.rgb;
-    surf.roughness = surfaceSamp.r;
+    surf.P          = input.worldPos;
+    surf.N          = worldN;
+    surf.V          = normalize(camera.position - input.worldPos);
+    surf.albedo     = albedo.rgb;
+    surf.f0         = (half3)0.04f; // terrain is non-metallic
+    surf.roughness  = surfaceSamp.g;  // VT bake: R=AO, G=roughness, B=metalness
+    surf.occlusion  = surfaceSamp.r;
+    surf.facenormal = (half3)normalize(input.normal); // geometric normal before normal map
+    surf.pixel      = uint2(input.pos.xy);
+    surf.screenUV   = input.pos.xy * camera.internal_resolution_rcp; // required for SSAO/SSR/SSGI
 
     // Wetmap visual effect — darkened, desaturated, shiny wet ground
     surf.albedo    = lerp(surf.albedo, surf.albedo * 0.15f, wetness);
@@ -542,24 +620,51 @@ float4 main(PixelInput input) : SV_TARGET
     surf.N         = normalize(lerp(surf.N, input.normal, wetness * 0.5f));
     surf.roughness = lerp(surf.roughness, 0.02f, wetness);
     surf.albedo    = lerp(surf.albedo, dot(surf.albedo, 0.33) * 0.3f, wetness * 0.6f);
-    surf.occlusion = surfaceSamp.b;
-    surf.pixel     = uint2(input.pos.xy);
-    surf.update();
+
+    surf.update(); // computes NdotV, R, F
+
+    // SSAO — multiply texture AO by screen-space AO before lighting
+    [branch]
+    if (camera.texture_ao_index >= 0)
+    {
+        surf.occlusion *= bindless_textures_half4[descriptor_index(camera.texture_ao_index)]
+            .SampleLevel(sampler_linear_clamp, surf.screenUV, 0).r;
+    }
 
     Lighting lighting;
     lighting.create(0, 0, GetAmbient(surf.N), 0);
 
-    ShaderEntityIterator dir_iter = directional_lights();
-    if (!dir_iter.empty())
+    // Full tiled lighting: directional + point + spot lights, environment probes
+    TiledLighting(surf, lighting, GetFlatTileIndex(surf.pixel));
+
+    // Diagnostic: zero lighting components for isolation modes
+    [branch] if (terrainDiagMode == 9)
+    { lighting.direct.diffuse = 0; lighting.direct.specular = 0; } // AMBIENT_ONLY
+    [branch] if (terrainDiagMode == 10 || terrainDiagMode == 14)
+    { lighting.indirect.diffuse = 0; lighting.indirect.specular = 0; } // DIRECT_ONLY / NO_AMBIENT
+
+    // SSR — screen-space reflections into indirect specular
+    // Skipped for DIRECT_ONLY / NO_AMBIENT modes (SSR is indirect)
+    [branch]
+    if (camera.texture_ssr_index >= 0 && terrainDiagMode != 10 && terrainDiagMode != 14)
     {
-        for (uint i = dir_iter.first_item(); i <= dir_iter.last_item(); ++i)
-        {
-            ShaderEntity light = load_entity(i);
-            light_directional(light, surf, lighting);
-        }
+        half4 ssr = bindless_textures_half4[descriptor_index(camera.texture_ssr_index)]
+            .SampleLevel(sampler_linear_clamp, surf.screenUV, 0);
+        lighting.indirect.specular = lerp(lighting.indirect.specular, ssr.rgb * surf.F, ssr.a);
     }
 
-    half4 color = half4(albedo.rgb, 1.0h);
+    // SSGI — screen-space global illumination
+    [branch]
+    if (camera.texture_ssgi_index >= 0)
+    {
+        surf.ssgi = bindless_textures_half4[descriptor_index(camera.texture_ssgi_index)]
+            .SampleLevel(sampler_linear_clamp, surf.screenUV, 0).rgb;
+    }
+    // DIRECT_ONLY / NO_AMBIENT: suppress SSGI (it is indirect)
+    [branch] if (terrainDiagMode == 10 || terrainDiagMode == 14)
+        surf.ssgi = 0;
+
+    half4 color = half4(surf.albedo, 1.0h);
     ApplyLighting(surf, lighting, color);
 
     // Water layer: fake reflection + Fresnel gloss on top of lit surface
@@ -589,6 +694,10 @@ float4 main(PixelInput input) : SV_TARGET
 
         color.rgb += envColor * half(fresnel * wetness * 0.65);
     }
+
+    // Fog — same as standard object pipeline
+    float dist = length(input.worldPos - camera.position);
+    ApplyFog(dist, surf.V, color);
 
     return float4(color);
 }

@@ -1701,6 +1701,11 @@ namespace wi
 				oreOverlayRenderCallback(cmd);
 			}
 
+			if (citizensRenderCallback)
+			{
+				citizensRenderCallback(cmd);
+			}
+
 			// Blend Aerial Perspective on top:
 			if (scene->weather.IsRealisticSky() && scene->weather.IsRealisticSkyAerialPerspective())
 			{
@@ -2365,7 +2370,23 @@ namespace wi
 			wi::profiler::EndRange(range); // Transparent Scene
 		}
 
+		// Wire rendering (power lines): drawn here so it correctly composites over both
+		// opaque AND transparent geometry. The depth buffer has all opaque+transparent
+		// depths by this point, so the GREATER test against buildings/vehicles is correct.
+		if (wireRenderCallback)
+		{
+			wireRenderCallback(cmd);
+		}
+
 		wi::renderer::DrawDebugWorld(*scene, *camera, *this, cmd);
+
+		// MODIFY - custom visual-feedback overlay (brush discs, selection glows, AA ribbons)
+		if (vizRenderCallback)
+		{
+			device->EventBegin("SocViz Overlay", cmd);
+			vizRenderCallback(cmd);
+			device->EventEnd(cmd);
+		}
 
 		wi::renderer::DrawLightVisualizers(visibility_main, cmd);
 

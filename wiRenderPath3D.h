@@ -362,6 +362,13 @@ namespace wi
 		// Must fire BEFORE RenderPassBegin, same as terrainDecalPrepareCallback.
 		std::function<void(wi::graphics::CommandList)> oreOverlayPrepareCallback;
 		std::function<void(wi::graphics::CommandList)> oreOverlayRenderCallback;
+		// MODIFY - Citizens instanced rendering (after ore overlay, inside scene render pass)
+		std::function<void(wi::graphics::CommandList)> citizensRenderCallback;
+		// MODIFY - Infrastructure GPU wire rendering (alpha-blended catenary wires, after citizens)
+		std::function<void(wi::graphics::CommandList)> wireRenderCallback;
+		// MODIFY - Custom visual-feedback overlay (socrep::viz): drawn after DrawDebugWorld,
+		// inside the transparent render pass (camera CB bound, depth read-only).
+		std::function<void(wi::graphics::CommandList)> vizRenderCallback;
 
 		struct CustomPostprocess
 		{
