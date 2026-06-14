@@ -9,6 +9,30 @@
 #include "waterSurfaceHF.hlsli"
 #include "lightingHF.hlsli"
 #include "oceanCDLOD_Common.hlsli"
+#include "iceSurfaceHF.hlsli"
+
+// Per-cell TEMPERATURE field (°C) — the SAME low-res field the dynamic water uses,
+// bound at t1 by SurfaceTerrain::RenderOceanCDLOD. The sea freezes locally at
+// oceanFreezePoint (e.g. -20°C), so a warm-biome sea stays liquid while a cold one ices.
+StructuredBuffer<float> oceanTempField : register(t1);
+
+float SampleOceanTemp(float2 worldXZ)
+{
+    float2 uv = (worldXZ - float2(oceanFreezeOriginX, oceanFreezeOriginZ))
+              / float2(max(oceanFreezeSizeX, 1.0), max(oceanFreezeSizeZ, 1.0));
+    uv = saturate(uv);
+    int    dim = max(oceanFreezeFieldDim, 2);
+    float2 p   = uv * (float)(dim - 1);
+    int2   i0  = (int2)floor(p);
+    float2 f   = p - (float2)i0;
+    int x0 = clamp(i0.x, 0, dim - 1), z0 = clamp(i0.y, 0, dim - 1);
+    int x1 = min(x0 + 1, dim - 1),    z1 = min(z0 + 1, dim - 1);
+    float a = oceanTempField[z0 * dim + x0];
+    float b = oceanTempField[z0 * dim + x1];
+    float c = oceanTempField[z1 * dim + x0];
+    float d = oceanTempField[z1 * dim + x1];
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
 
 // ─── Seascape wave constants ──────────────────────────────────────────────────
 static const int    SEA_ITER   = 5;
@@ -322,6 +346,22 @@ float4 main(OceanPixelInput input) : SV_TARGET
     }
 
     float4 result = float4(finalColor, alpha);
+
+    // ── Sea ice — freeze locally at oceanFreezePoint (e.g. -20°C), smooth boundary ──
+    [branch]
+    if (oceanTempFieldValid != 0)
+    {
+        float T      = SampleOceanTemp(input.worldPos.xz);
+        float freeze = saturate((oceanFreezePoint - T) / max(oceanFreezeBand, 0.001));
+        [branch]
+        if (freeze > 0.001)
+        {
+            float4 ice = ComputeIceSurface(input.worldPos, V, input.pos.xy, input.uv,
+                                           pixelDepth, freeze,
+                                           oceanFresnelPower, oceanReflectionStrength, oceanSpecularPower);
+            result = lerp(result, ice, freeze);
+        }
+    }
 
     // ── Fog ───────────────────────────────────────────────────────────────────
     half4 fogPart = GetFog(dist, GetCamera().position, V);

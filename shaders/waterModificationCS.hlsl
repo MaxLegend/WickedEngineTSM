@@ -49,10 +49,18 @@ void main(uint3 DTid : SV_DispatchThreadID)
         
         // Read current water state
         WaterCell cell = waterBuffer[bufferIndex];
-        
+
+        float oldHeight = cell.waterHeight;
+
         // Add water (clamped to non-negative)
         cell.waterHeight = max(0.0, cell.waterHeight + addAmount);
-        
+
+        // Freshly ADDED water is liquid (freeze 0) — dilute the existing freeze by mass
+        // ratio so new water poured onto/into ice does NOT appear instantly frozen.
+        // (Removal leaves the freeze fraction unchanged.)
+        if (addAmount > 0.0 && cell.waterHeight > 1e-6)
+            cell.freeze *= oldHeight / cell.waterHeight;
+
         // Write back
         waterBuffer[bufferIndex] = cell;
     }

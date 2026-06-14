@@ -17,6 +17,10 @@ struct WaterCell
     float terrainHeight;   // Terrain elevation at this point
     float velocityX;       // Flow velocity X component
     float velocityZ;       // Flow velocity Z component
+    float freeze;          // Actual freeze STATE [0..1] with cooldown (0=liquid, 1=ice).
+                           // Lags toward the temperature target (freeze field) over GAME
+                           // time, so water flowing into the cold freezes gradually, not
+                           // instantly. Reset to 0 when the cell goes dry.
 };
 
 // Push constants for water simulation compute shader

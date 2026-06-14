@@ -3,22 +3,22 @@
 // ============================================================================
 // ICE SURFACE helper — ComputeIceSurface()
 // ----------------------------------------------------------------------------
-// Frozen-water look for the dynamic water grid, evaluated PER PIXEL and blended
-// against the liquid-water look by a per-cell `freeze` value (0..1). Included by
-// waterSurfacePS.hlsl; assumes globals.hlsli + waterSurfaceHF.hlsli + lightingHF
-// are already included (uses GetCamera/GetDynamicSkyColor/GetSunDirection/etc and
-// the WaterPSInput struct + WaterSurfaceParams CB).
+// Frozen-water look for any water surface (dynamic water grid OR the static
+// ocean plane), evaluated PER PIXEL and blended against the liquid look by a
+// freeze value [0..1]. Takes EXPLICIT params (no CB dependency) so both the
+// water PS (WaterSurfaceParams CB) and the ocean PS (CDLODOcean CB) can call it.
+// Assumes globals.hlsli + lightingHF.hlsli are already included.
 //
 // Cheap 2D world-space fields (no screen-space raymarch): deep frozen body +
 // glowing voronoi cracks + trapped bubbles + surface snow + fresnel sky.
 // Returns pre-fog (color.rgb, alpha); the caller applies fog once after blending.
 // ============================================================================
 
-// ---- palette (LINEAR space; engine tonemaps/gamma-encodes later) ----
-static const float3 ICE_DEEP  = float3(0.015, 0.060, 0.090); // dark frozen depths
-static const float3 ICE_TINT  = float3(0.30,  0.55,  0.62);  // body tint of thick ice
-static const float3 ICE_CRACK = float3(0.45,  0.85,  1.00);  // glowing crack seams
-static const float3 ICE_SNOW  = float3(0.90,  0.95,  1.00);  // surface snow patches
+// ---- palette (LINEAR space; engine tonemaps/gamma-encodes later) — bluish ice ----
+static const float3 ICE_DEEP  = float3(0.015, 0.045, 0.120); // dark blue frozen depths
+static const float3 ICE_TINT  = float3(0.22,  0.42,  0.72);  // body tint — blue
+static const float3 ICE_CRACK = float3(0.38,  0.68,  1.05);  // glowing blue crack seams
+static const float3 ICE_SNOW  = float3(0.86,  0.92,  1.00);  // surface snow (cool white)
 
 // ---- value noise -----------------------------------------------------------
 float iceHash(float2 p)
@@ -76,13 +76,21 @@ float iceCrackEdges(float2 p, float scale, float thickness)
 }
 
 // ============================================================================
-// ComputeIceSurface — pre-fog (rgb, alpha)
+// ComputeIceSurface — pre-fog (rgb, alpha). Explicit params:
+//   worldPos    : surface world position
+//   V           : view dir (normalized, surface->camera)
+//   screenPos   : SV_POSITION.xy (pixel coords) for refraction lookup
+//   edgeUV      : grid/coverage UV in [0,1] for soft border fade
+//   shoreDepth  : water depth (m) for shore fade (use a large value for open sea)
+//   freeze      : [0..1] freeze amount
+//   fresnelP/reflStrength/specP : lighting params from the caller's own CB
 // ============================================================================
-float4 ComputeIceSurface(WaterPSInput input, float ppDepth, float freeze)
+float4 ComputeIceSurface(float3 worldPos, float3 V, float2 screenPos, float2 edgeUV,
+                         float shoreDepth, float freeze,
+                         float fresnelP, float reflStrength, float specP)
 {
-    freeze        = saturate(freeze);
-    float3 V      = input.GetViewDir();
-    float2 wxz    = input.worldPos.xz;
+    freeze     = saturate(freeze);
+    float2 wxz = worldPos.xz;
 
     // subtle surface normal (near-flat; faint bump so it is not a perfect mirror)
     float eps = 0.5;
@@ -101,7 +109,7 @@ float4 ComputeIceSurface(WaterPSInput input, float ppDepth, float freeze)
     [branch]
     if (GetCamera().texture_refraction_index >= 0)
     {
-        float2 screenUV = input.pos.xy * GetCamera().internal_resolution_rcp;
+        float2 screenUV = screenPos * GetCamera().internal_resolution_rcp;
         float3 refr = bindless_textures[descriptor_index(GetCamera().texture_refraction_index)]
                         .SampleLevel(sampler_linear_clamp, saturate(screenUV + N.xz * 0.02), 3.0).rgb;
         col = lerp(refr * ICE_TINT + ICE_DEEP, col, saturate(0.35 + 0.65 * freeze));
@@ -120,7 +128,7 @@ float4 ComputeIceSurface(WaterPSInput input, float ppDepth, float freeze)
     col = lerp(col, ICE_CRACK, crack * 0.85);
 
     // fresnel sky reflection + sun glint
-    float  fres = pow(1.0 - saturate(dot(N, V)), fresnelPower) * 0.9 + 0.05;
+    float  fres = pow(1.0 - saturate(dot(N, V)), fresnelP) * 0.9 + 0.05;
     float3 R    = reflect(-V, N);
     float3 sky  = GetDynamicSkyColor(R, true, false, false);
     [branch]
@@ -130,12 +138,12 @@ float4 ComputeIceSurface(WaterPSInput input, float ppDepth, float freeze)
         half3 probeColor = cubemap.SampleLevel(sampler_linear_clamp, R, 2.0).rgb;
         sky = lerp(sky, (float3)probeColor, 0.35);
     }
-    col = lerp(col, sky, saturate(fres * reflectionStrength));
+    col = lerp(col, sky, saturate(fres * reflStrength));
 
     float3 sunDir   = (float3)GetSunDirection();
     float3 sunColor = saturate((float3)GetSunColor());
-    float  sPow     = max(specularPower * 4.0, 128.0);
-    col += sunColor * pow(max(dot(R, sunDir), 0.0), sPow) * reflectionStrength * 0.4;
+    float  sPow     = max(specP * 4.0, 128.0);
+    col += sunColor * pow(max(dot(R, sunDir), 0.0), sPow) * reflStrength * 0.4;
 
     // surface snow patches (more coverage the colder it gets)
     float snowMask = smoothstep(0.55, 0.70, iceFbm(wxz * 0.12));
@@ -148,9 +156,9 @@ float4 ComputeIceSurface(WaterPSInput input, float ppDepth, float freeze)
     // alpha: thin clear ice at onset -> near-opaque thick/snowy ice
     float alpha = lerp(0.40, 0.96, freeze);
     alpha = max(alpha, snowMask * 0.95);
-    alpha *= smoothstep(0.0, 0.4, ppDepth);            // shore fade
-    alpha *= smoothstep(0.0, 0.05, input.uv.x) * smoothstep(1.0, 0.95, input.uv.x)
-           * smoothstep(0.0, 0.05, input.uv.y) * smoothstep(1.0, 0.95, input.uv.y);
+    alpha *= smoothstep(0.0, 0.4, shoreDepth);          // shore fade
+    alpha *= smoothstep(0.0, 0.05, edgeUV.x) * smoothstep(1.0, 0.95, edgeUV.x)
+           * smoothstep(0.0, 0.05, edgeUV.y) * smoothstep(1.0, 0.95, edgeUV.y);
     alpha = max(alpha, crack * 0.6);
 
     return float4(col, saturate(alpha));

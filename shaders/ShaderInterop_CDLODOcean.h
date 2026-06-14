@@ -49,6 +49,17 @@ CBUFFER(CDLODOceanCB, CBSLOT_RENDERER_OCEAN_SURFACE)
     float  oceanWaveSpeed;
     float  oceanWaveFrequency;
     float  _oceanPad;
+
+    // --- Freeze (ice). Temperature field (°C) bound at t1; same one the dynamic water uses ---
+    float  oceanFreezeOriginX;     // temperature-field world origin (XZ)
+    float  oceanFreezeOriginZ;
+    float  oceanFreezeSizeX;       // temperature-field world size (XZ)
+    float  oceanFreezeSizeZ;
+
+    int    oceanTempFieldValid;    // 1 if a temperature field is bound at t1
+    int    oceanFreezeFieldDim;    // temperature-field resolution (square)
+    float  oceanFreezePoint;       // °C at/below which the sea is fully frozen (e.g. -20)
+    float  oceanFreezeBand;        // °C transition band
 };
 
 #ifdef __cplusplus
@@ -94,8 +105,18 @@ struct CDLODOceanCB_Data
     float     oceanWaveSpeed;
     float     oceanWaveFrequency;
     float     _oceanPad;
+
+    float     oceanFreezeOriginX;
+    float     oceanFreezeOriginZ;
+    float     oceanFreezeSizeX;
+    float     oceanFreezeSizeZ;
+
+    int32_t   oceanTempFieldValid;
+    int32_t   oceanFreezeFieldDim;
+    float     oceanFreezePoint;
+    float     oceanFreezeBand;
 };
-static_assert(sizeof(CDLODOceanCB_Data) == 192, "CDLODOceanCB_Data size mismatch with HLSL");
+static_assert(sizeof(CDLODOceanCB_Data) == 224, "CDLODOceanCB_Data size mismatch with HLSL");
 #endif
 
 #endif // WI_SHADERINTEROP_CDLOD_OCEAN_H

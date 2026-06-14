@@ -10,12 +10,13 @@ PUSHCONSTANT(push, WaterSimulationPushConstants);
 // Input/Output buffers (ping-pong)
 StructuredBuffer<WaterCell> waterPrevious : register(t0);      // Previous frame state (read-only)
 StructuredBuffer<float> terrainHeights : register(t1);          // Terrain height map (read-only)
-StructuredBuffer<float> waterFreezeField : register(t2);       // Per-cell freeze [0..1] (low-res, read-only)
+StructuredBuffer<float> waterTemperatureField : register(t2); // Per-cell TEMPERATURE °C (low-res, read-only)
 RWStructuredBuffer<WaterCell> waterCurrent : register(u0);     // Current frame state (write)
 
-// ---- Per-cell freeze (frozen water does not flow) --------------------------
-// Bilinear sample of the low-res freeze field at a grid UV in [0..1].
-float SampleFreezeField(float2 uv)
+// ---- Per-cell temperature (drives the freeze target) -----------------------
+// Bilinear sample of the low-res temperature field (°C) at a grid UV in [0..1].
+// (The same field is consumed by the ocean PS with its own freeze threshold.)
+float SampleTemperatureField(float2 uv)
 {
     float2 p  = saturate(uv) * (float)(WATER_FREEZE_FIELD_DIM - 1);
     int2   i0 = (int2)floor(p);
@@ -24,10 +25,10 @@ float SampleFreezeField(float2 uv)
     int z0 = clamp(i0.y, 0, WATER_FREEZE_FIELD_DIM - 1);
     int x1 = min(x0 + 1, WATER_FREEZE_FIELD_DIM - 1);
     int z1 = min(z0 + 1, WATER_FREEZE_FIELD_DIM - 1);
-    float a = waterFreezeField[z0 * WATER_FREEZE_FIELD_DIM + x0];
-    float b = waterFreezeField[z0 * WATER_FREEZE_FIELD_DIM + x1];
-    float c = waterFreezeField[z1 * WATER_FREEZE_FIELD_DIM + x0];
-    float d = waterFreezeField[z1 * WATER_FREEZE_FIELD_DIM + x1];
+    float a = waterTemperatureField[z0 * WATER_FREEZE_FIELD_DIM + x0];
+    float b = waterTemperatureField[z0 * WATER_FREEZE_FIELD_DIM + x1];
+    float c = waterTemperatureField[z1 * WATER_FREEZE_FIELD_DIM + x0];
+    float d = waterTemperatureField[z1 * WATER_FREEZE_FIELD_DIM + x1];
     return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
 }
 
@@ -36,6 +37,13 @@ float FreezeOutflowScale(float freeze)
 {
     return saturate(1.0 - (freeze - 0.4) / 0.4); // full flow <=0.4, locked >=0.8
 }
+
+// Freeze/thaw COOLDOWN rates (freeze units per unit of push.deltaTime, which is already
+// game-time-scaled by CalendarSystem). Water entering the cold ramps toward the local
+// temperature target instead of snapping — so it freezes gradually over ~game-minutes.
+// Tunable: larger = faster. (~1/rate "normalised seconds" to fully freeze/thaw.)
+static const float ICE_FREEZE_RATE = 0.05; // ~20s @ default time scale to fully freeze
+static const float ICE_THAW_RATE   = 0.03; // thawing is slower than freezing
 
 // Grid cell -> freeze-field UV
 float2 CellFreezeUV(int x, int z)
@@ -147,10 +155,11 @@ void main(uint3 DTid : SV_DispatchThreadID)
     float myTerrain = GetTerrainHeight(idx);
     float myLevel = myTerrain + myCell.waterHeight;
 
-    // Per-cell freeze: frozen water is locked (no outflow), so it neither "breathes"
-    // nor spreads; liquid water flowing into a cold cell accumulates and freezes there.
-    float myFreeze      = SampleFreezeField(CellFreezeUV(x, z));
-    float myFreezeScale = FreezeOutflowScale(myFreeze);
+    // Per-cell freeze STATE (with cooldown) gates flow: frozen water is locked (no
+    // outflow), so it neither "breathes" nor spreads. Fresh water flowing into the cold
+    // starts liquid (freeze≈0) and ramps up over game-time (see STEP 6) — gradual, not
+    // instant. Gating uses the stored (previous-frame) state.
+    float myFreezeScale = FreezeOutflowScale(myCell.freeze);
 
     // ========================================================================
     // STEP 1: CALCULATE TOTAL OUTFLOW
@@ -228,6 +237,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
     // ========================================================================
 
     float totalInflow = 0.0f;
+    float inflowFreezeAccum = 0.0f; // sum(inflow_i * neighbor.freeze_i) — freeze carried by inflow
     [unroll]
     for (int dir = 0; dir < 8; ++dir)
     {
@@ -292,11 +302,11 @@ void main(uint3 DTid : SV_DispatchThreadID)
                     inflowFromNeighbor *= (neighbor.waterHeight / neighborTotalOutflow);
                 }
 
-                // A frozen neighbour gives no water — gate inflow by the giver's freeze.
-                inflowFromNeighbor *= FreezeOutflowScale(
-                    SampleFreezeField(CellFreezeUV(neighborPos.x, neighborPos.y)));
+                // A frozen neighbour gives no water — gate inflow by the giver's freeze state.
+                inflowFromNeighbor *= FreezeOutflowScale(neighbor.freeze);
 
-                totalInflow += inflowFromNeighbor;
+                totalInflow       += inflowFromNeighbor;
+                inflowFreezeAccum += inflowFromNeighbor * neighbor.freeze; // carries giver's freeze
             }
         }
     }
@@ -309,7 +319,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 
     if (push.evaporationRate > 0.0f && newWaterHeight > 0.0f)
     {
-        float evaporation = push.evaporationRate * push.deltaTime;
+        // Ice does not evaporate — scale evaporation to 0 as the cell freezes.
+        float evaporation = push.evaporationRate * push.deltaTime * (1.0f - saturate(myCell.freeze));
         newWaterHeight = max(0.0f, newWaterHeight - evaporation);
     }
  // STEP 3.5: OCEAN DRAIN
@@ -351,6 +362,33 @@ void main(uint3 DTid : SV_DispatchThreadID)
     outputCell.terrainHeight = myTerrain;
     outputCell.velocityX = smoothedVelocity.x;
     outputCell.velocityZ = smoothedVelocity.y;
+
+    // ========================================================================
+    // STEP 7: FREEZE — advect (mix by mass) then ramp toward temperature target.
+    // ------------------------------------------------------------------------
+    // 1) Mass-weighted mix: water that STAYED keeps its freeze; INFLOW carries the
+    //    donors' freeze. So fresh liquid water (freeze≈0) flowing/poured into ice
+    //    DILUTES it instead of inheriting freeze=1 — new water is never instantly
+    //    frozen. Dry cells hold no ice (freeze=0).
+    // 2) Cooldown: the mixed freeze ramps toward the local target over GAME time,
+    //    so it then re-freezes (or thaws) gradually, not instantly.
+    // ========================================================================
+    float keptWater  = max(myCell.waterHeight - totalOutflow, 0.0f);
+    float massFreeze = myCell.freeze;
+    if (outputCell.waterHeight > 1e-6f)
+        massFreeze = saturate((keptWater * myCell.freeze + inflowFreezeAccum) / outputCell.waterHeight);
+
+    float newFreeze = 0.0f;
+    if (outputCell.waterHeight > push.minWaterDepth)
+    {
+        // Dynamic (fresh) water freezes at 0°C: target = saturate((0 - T)/2).
+        float T      = SampleTemperatureField(CellFreezeUV(x, z));
+        float target = saturate((0.0f - T) / 2.0f);
+        float rate   = (target > massFreeze) ? ICE_FREEZE_RATE : ICE_THAW_RATE;
+        float step   = rate * push.deltaTime;                 // deltaTime is game-time-scaled
+        newFreeze = saturate(massFreeze + clamp(target - massFreeze, -step, step));
+    }
+    outputCell.freeze = newFreeze;
 
     waterCurrent[idx] = outputCell;
 }

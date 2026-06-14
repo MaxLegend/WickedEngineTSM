@@ -5,9 +5,8 @@
 #include "lightingHF.hlsli"
 #include "iceSurfaceHF.hlsli"
 
-Texture2D<half4>  texture_waterFlow   : register(t1);
+Texture2D<half4>  texture_waterFlow   : register(t1); // .x=depth, .y=freeze state, .zw=velXZ
 Texture2D<float>  texture_waterHeight : register(t0);
-StructuredBuffer<float> waterFreezeField : register(t2); // per-cell freeze [0..1] (low-res)
 
 // =============================================================================
 // SEASCAPE WAVE SYSTEM
@@ -77,31 +76,19 @@ float3 wtrGetNormal(float2 xz, float eps)
 }
 
 // =============================================================================
-// Per-cell FREEZE field — bilinear sample at grid UV in [0..1]
-// =============================================================================
-float SampleFreezeField(float2 uv)
-{
-    float2 p  = saturate(uv) * (float)(WATER_FREEZE_FIELD_DIM - 1);
-    int2   i0 = (int2)floor(p);
-    float2 f  = p - (float2)i0;
-    int x0 = clamp(i0.x, 0, WATER_FREEZE_FIELD_DIM - 1);
-    int z0 = clamp(i0.y, 0, WATER_FREEZE_FIELD_DIM - 1);
-    int x1 = min(x0 + 1, WATER_FREEZE_FIELD_DIM - 1);
-    int z1 = min(z0 + 1, WATER_FREEZE_FIELD_DIM - 1);
-    float a = waterFreezeField[z0 * WATER_FREEZE_FIELD_DIM + x0];
-    float b = waterFreezeField[z0 * WATER_FREEZE_FIELD_DIM + x1];
-    float c = waterFreezeField[z1 * WATER_FREEZE_FIELD_DIM + x0];
-    float d = waterFreezeField[z1 * WATER_FREEZE_FIELD_DIM + x1];
-    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
-}
-
-// =============================================================================
 // LIQUID WATER SHADING — returns pre-fog (rgb, alpha). Caller applies fog once.
 // =============================================================================
 float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
 {
     float2 pixelUV = input.uv;
     float  edgeBlend = smoothstep(0.0, 1.0, saturate(ppDepth / 0.2));
+
+    // Freshwater (river/lake) look: PALER + shifted toward GREEN vs the configured blue
+    // by lerping 50% toward a muted green-teal target. ONLY the colour is changed; the sea
+    // keeps its own blue (handled in the ocean PS).
+    const float3 freshWater = float3(0.10, 0.17, 0.14); // muted green-teal (river)
+    float4 wColor = float4(saturate(lerp(waterColor.rgb,     freshWater,        0.5)), waterColor.a);
+    float4 wDeep  = float4(saturate(lerp(deepWaterColor.rgb, freshWater * 0.55, 0.5)), deepWaterColor.a);
 
     float3 V    = input.GetViewDir();
     float  dist = input.GetDistance();
@@ -155,7 +142,7 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
     }
 
     // ── Underwater color ──────────────────────────────────────────────────────
-    float4 baseWC      = calculateWaterColor(opticalDepth, waterColor, deepWaterColor, maxVisibleDepth);
+    float4 baseWC      = calculateWaterColor(opticalDepth, wColor, wDeep, maxVisibleDepth);
     float3 underwaterC = baseWC.rgb * ambient;
 
     [branch]
@@ -185,7 +172,7 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
     float sunDiff  = pow(saturate(dot(N, sunDir)  * 0.4 + 0.6), 80.0) * shadowTerm;
     float moonDiff = pow(saturate(dot(N, moonDir) * 0.4 + 0.6), 80.0);
 
-    float3 seaWater = waterColor.rgb;
+    float3 seaWater = wColor.rgb;
     float3 litWater = underwaterC;
     litWater += sunDiff  * saturate(sunColor)  * seaWater * 0.12;
     litWater += moonDiff * saturate(moonColor) * seaWater * 0.06;
@@ -270,20 +257,22 @@ float4 main(WaterPSInput input) : SV_TARGET
     if (input.waterDepth < 0.0)
         discard;
 
-    float  ppDepth = (float)texture_waterFlow.SampleLevel(sampler_linear_clamp, input.uv, 0).x;
+    half4  flow    = texture_waterFlow.SampleLevel(sampler_linear_clamp, input.uv, 0);
+    float  ppDepth = (float)flow.x;
     if (ppDepth < 0.001)
         discard;
     if (ppDepth < 0.1 && ppDepth < ditherPattern(input.pos.xy) * 0.15)
         discard;
 
-    // ── Per-cell freeze: pick/blend water vs ice locally (smooth boundary) ────
-    float  freeze = SampleFreezeField(input.uv);
+    // ── Per-cell freeze STATE (cooled, from flow.y): blend water vs ice locally ──
+    float  freeze = saturate((float)flow.y);
     float4 surf;
 
     [branch]
     if (freeze >= 0.999)
     {
-        surf = ComputeIceSurface(input, ppDepth, 1.0);          // fully frozen
+        surf = ComputeIceSurface(input.worldPos, input.GetViewDir(), input.pos.xy, input.uv,
+                                 ppDepth, 1.0, fresnelPower, reflectionStrength, specularPower);
     }
     else
     {
@@ -291,7 +280,8 @@ float4 main(WaterPSInput input) : SV_TARGET
         [branch]
         if (freeze > 0.001)
         {
-            float4 ice = ComputeIceSurface(input, ppDepth, freeze);
+            float4 ice = ComputeIceSurface(input.worldPos, input.GetViewDir(), input.pos.xy, input.uv,
+                                           ppDepth, freeze, fresnelPower, reflectionStrength, specularPower);
             surf = lerp(surf, ice, freeze);                     // boundary blend
         }
     }

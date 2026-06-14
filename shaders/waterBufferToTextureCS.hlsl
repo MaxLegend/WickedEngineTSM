@@ -69,10 +69,9 @@ void main(uint3 DTid : SV_DispatchThreadID)
 
     // Flow texture stores:
     // .x = water depth (exactly 0.0 if no water)
-    // .y = velocity magnitude for effects
+    // .y = FREEZE state [0..1] (cooled) — sampled by the render PS to blend water<->ice
+    //      (was velocity magnitude, which nothing read)
     // .z = velocityX (world-space, for flow direction in PS)
     // .w = velocityZ (world-space, for flow direction in PS)
-    float velocityMagnitude = length(float2(cell.velocityX, cell.velocityZ));
-
-    outputFlowTexture[DTid.xy] = float4(waterDepth, velocityMagnitude, cell.velocityX, cell.velocityZ);
+    outputFlowTexture[DTid.xy] = float4(waterDepth, cell.freeze, cell.velocityX, cell.velocityZ);
 }
