@@ -3,9 +3,11 @@
 #include "globals.hlsli"
 #include "waterSurfaceHF.hlsli"
 #include "lightingHF.hlsli"
+#include "iceSurfaceHF.hlsli"
 
 Texture2D<half4>  texture_waterFlow   : register(t1);
 Texture2D<float>  texture_waterHeight : register(t0);
+StructuredBuffer<float> waterFreezeField : register(t2); // per-cell freeze [0..1] (low-res)
 
 // =============================================================================
 // SEASCAPE WAVE SYSTEM
@@ -75,44 +77,31 @@ float3 wtrGetNormal(float2 xz, float eps)
 }
 
 // =============================================================================
-// MAIN PIXEL SHADER
+// Per-cell FREEZE field — bilinear sample at grid UV in [0..1]
 // =============================================================================
-float4 main(WaterPSInput input) : SV_TARGET
+float SampleFreezeField(float2 uv)
 {
-#if DEBUG_MODE == 1
-    return float4(waterColor.rgb, 1.0);
-#endif
-#if DEBUG_MODE == 2
-    return float4(deepWaterColor.rgb, 1.0);
-#endif
-#if DEBUG_MODE == 3
-    return float4(extinctionColor, 1.0);
-#endif
-#if DEBUG_MODE == 4
-    return float4(normalize(input.normal) * 0.5 + 0.5, 1.0);
-#endif
-#if DEBUG_MODE == 7
-    return float4(input.uv, 0.0, 1.0);
-#endif
-#if DEBUG_MODE == 6
-    float depthVis = saturate(input.waterDepth / maxVisibleDepth);
-    return float4(depthVis, depthVis, 1.0 - depthVis, 1.0);
-#endif
+    float2 p  = saturate(uv) * (float)(WATER_FREEZE_FIELD_DIM - 1);
+    int2   i0 = (int2)floor(p);
+    float2 f  = p - (float2)i0;
+    int x0 = clamp(i0.x, 0, WATER_FREEZE_FIELD_DIM - 1);
+    int z0 = clamp(i0.y, 0, WATER_FREEZE_FIELD_DIM - 1);
+    int x1 = min(x0 + 1, WATER_FREEZE_FIELD_DIM - 1);
+    int z1 = min(z0 + 1, WATER_FREEZE_FIELD_DIM - 1);
+    float a = waterFreezeField[z0 * WATER_FREEZE_FIELD_DIM + x0];
+    float b = waterFreezeField[z0 * WATER_FREEZE_FIELD_DIM + x1];
+    float c = waterFreezeField[z1 * WATER_FREEZE_FIELD_DIM + x0];
+    float d = waterFreezeField[z1 * WATER_FREEZE_FIELD_DIM + x1];
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
 
-    if (input.waterDepth < 0.0)
-        discard;
-
-    // ── Per-pixel depth resampling ───────────────────────────────────────────
-    float2 pixelUV  = input.uv;
-    float  ppDepth  = (float)texture_waterFlow.SampleLevel(sampler_linear_clamp, pixelUV, 0).x;
-
-    if (ppDepth < 0.001)
-        discard;
-
-    if (ppDepth < 0.1 && ppDepth < ditherPattern(input.pos.xy) * 0.15)
-        discard;
-
-    float edgeBlend = smoothstep(0.0, 1.0, saturate(ppDepth / 0.2));
+// =============================================================================
+// LIQUID WATER SHADING — returns pre-fog (rgb, alpha). Caller applies fog once.
+// =============================================================================
+float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
+{
+    float2 pixelUV = input.uv;
+    float  edgeBlend = smoothstep(0.0, 1.0, saturate(ppDepth / 0.2));
 
     float3 V    = input.GetViewDir();
     float  dist = input.GetDistance();
@@ -131,7 +120,6 @@ float4 main(WaterPSInput input) : SV_TARGET
     float  seaEps  = max(0.05, dist * 0.003);
     float  seaLOD  = exp(-dist * 0.002);   // 1.0 at 0m → ~0.37 at 500m
     float3 rawN    = wtrGetNormal(input.worldPos.xz, seaEps);
-    // Flatten XZ at distance — kills horizon shimmer aliasing
     float3 waveN   = normalize(float3(rawN.x * seaLOD, rawN.y, rawN.z * seaLOD));
 
     float3 N = normalize(lerp(normalize(input.normal), waveN, 0.5 * edgeBlend));
@@ -218,8 +206,7 @@ float4 main(WaterPSInput input) : SV_TARGET
                   * reflectionStrength * 0.25 * specDistFade;
 
     // ── Shore foam — осветляет мелководные края ──────────────────────────────
-    static const float WATER_EXTINCTION_SCALE = 3.0;
-    static const float SHORE_FADE_WIDTH       = 0.5; // м — плавный вход у берега
+    static const float SHORE_FADE_WIDTH = 0.5; // м — плавный вход у берега
     float foamDepthFade = saturate(1.0 - ppDepth / max(foamThreshold, 0.001));
     float foamAmt = 0.0;
     [branch]
@@ -236,28 +223,84 @@ float4 main(WaterPSInput input) : SV_TARGET
                          * (1.0 + input.depthGradient * 2.0);
         foamAmt = saturate((foamNoise * 0.65 + wavePulse * 0.35) * edgeSharp)
                 * foamIntensity;
-        // Полупрозрачная пена — не заглушает воду полностью
         finalColor = lerp(finalColor, float3(0.94, 0.97, 1.0), foamAmt * 0.55);
     }
 
     // ── Alpha — Beer-Lambert, идентично oceanCDLOD ────────────────────────────
-    // 1 - exp(-k*x): x=0 → прозрачно; x=maxDepth → ~0.97
+    static const float WATER_EXTINCTION_SCALE = 3.0;
     float beerAlpha = 1.0 - exp(-opticalDepth / max(maxVisibleDepth, 0.001) * WATER_EXTINCTION_SCALE);
     float alpha     = saturate(beerAlpha);
     alpha *= saturate(1.0 - (dist - GetCamera().z_far * 0.7) / (GetCamera().z_far * 0.3));
     alpha *= smoothstep(0.0, 0.05, pixelUV.x) * smoothstep(1.0, 0.95, pixelUV.x)
            * smoothstep(0.0, 0.05, pixelUV.y) * smoothstep(1.0, 0.95, pixelUV.y);
     alpha  = max(alpha, saturate(ppDepth / 1.0) * 0.3);
-    // Плавный берег
     alpha *= smoothstep(0.0, SHORE_FADE_WIDTH, ppDepth);
-    // Пена поднимает alpha у берега, но без полной непрозрачности
     alpha  = max(alpha, foamAmt * foamDepthFade * 0.5);
 
-    float4 result = float4(finalColor, alpha);
+    return float4(finalColor, alpha);
+}
 
-    // ── Fog ───────────────────────────────────────────────────────────────────
-    half4 fogPart = GetFog(dist, GetCamera().position, V);
-    result.rgb    = lerp(result.rgb, fogPart.rgb, fogPart.a);
+// =============================================================================
+// MAIN PIXEL SHADER — discards dry cells, samples per-cell freeze, and blends
+// liquid-water shading with ice shading by that freeze (smooth boundary).
+// =============================================================================
+float4 main(WaterPSInput input) : SV_TARGET
+{
+#if DEBUG_MODE == 1
+    return float4(waterColor.rgb, 1.0);
+#endif
+#if DEBUG_MODE == 2
+    return float4(deepWaterColor.rgb, 1.0);
+#endif
+#if DEBUG_MODE == 3
+    return float4(extinctionColor, 1.0);
+#endif
+#if DEBUG_MODE == 4
+    return float4(normalize(input.normal) * 0.5 + 0.5, 1.0);
+#endif
+#if DEBUG_MODE == 7
+    return float4(input.uv, 0.0, 1.0);
+#endif
+#if DEBUG_MODE == 6
+    float depthVis = saturate(input.waterDepth / maxVisibleDepth);
+    return float4(depthVis, depthVis, 1.0 - depthVis, 1.0);
+#endif
 
-    return saturateMediump(result);
+    // ── Dry-cell discard (depth is written only where real water exists) ──────
+    if (input.waterDepth < 0.0)
+        discard;
+
+    float  ppDepth = (float)texture_waterFlow.SampleLevel(sampler_linear_clamp, input.uv, 0).x;
+    if (ppDepth < 0.001)
+        discard;
+    if (ppDepth < 0.1 && ppDepth < ditherPattern(input.pos.xy) * 0.15)
+        discard;
+
+    // ── Per-cell freeze: pick/blend water vs ice locally (smooth boundary) ────
+    float  freeze = SampleFreezeField(input.uv);
+    float4 surf;
+
+    [branch]
+    if (freeze >= 0.999)
+    {
+        surf = ComputeIceSurface(input, ppDepth, 1.0);          // fully frozen
+    }
+    else
+    {
+        surf = ComputeWaterSurface(input, ppDepth);             // liquid
+        [branch]
+        if (freeze > 0.001)
+        {
+            float4 ice = ComputeIceSurface(input, ppDepth, freeze);
+            surf = lerp(surf, ice, freeze);                     // boundary blend
+        }
+    }
+
+    // ── Fog (applied once on the blended result) ──────────────────────────────
+    float3 V    = input.GetViewDir();
+    float  dist = input.GetDistance();
+    half4  fogPart = GetFog(dist, GetCamera().position, V);
+    surf.rgb = lerp(surf.rgb, fogPart.rgb, fogPart.a);
+
+    return saturateMediump(surf);
 }

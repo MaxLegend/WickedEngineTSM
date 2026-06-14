@@ -1,6 +1,15 @@
 #pragma once
 #include "ShaderInterop.h"
 
+// Resolution of the per-cell FREEZE FIELD (square StructuredBuffer<float>, [0..1]).
+// Low-res on purpose: temperature varies smoothly across biomes, so a small field
+// bilinearly sampled gives smooth water<->ice boundaries while keeping the CPU cost
+// of per-cell ClimateSystem temperature lookups tiny. Shared by sim CS + render PS.
+// (Mirrored, guarded, in ShaderInterop_WaterRendering.h — keep the value in sync.)
+#ifndef WATER_FREEZE_FIELD_DIM
+#define WATER_FREEZE_FIELD_DIM 128
+#endif
+
 // Water cell data structure (GPU buffer)
 struct WaterCell
 {

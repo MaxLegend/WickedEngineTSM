@@ -10,7 +10,39 @@ PUSHCONSTANT(push, WaterSimulationPushConstants);
 // Input/Output buffers (ping-pong)
 StructuredBuffer<WaterCell> waterPrevious : register(t0);      // Previous frame state (read-only)
 StructuredBuffer<float> terrainHeights : register(t1);          // Terrain height map (read-only)
+StructuredBuffer<float> waterFreezeField : register(t2);       // Per-cell freeze [0..1] (low-res, read-only)
 RWStructuredBuffer<WaterCell> waterCurrent : register(u0);     // Current frame state (write)
+
+// ---- Per-cell freeze (frozen water does not flow) --------------------------
+// Bilinear sample of the low-res freeze field at a grid UV in [0..1].
+float SampleFreezeField(float2 uv)
+{
+    float2 p  = saturate(uv) * (float)(WATER_FREEZE_FIELD_DIM - 1);
+    int2   i0 = (int2)floor(p);
+    float2 f  = p - (float2)i0;
+    int x0 = clamp(i0.x, 0, WATER_FREEZE_FIELD_DIM - 1);
+    int z0 = clamp(i0.y, 0, WATER_FREEZE_FIELD_DIM - 1);
+    int x1 = min(x0 + 1, WATER_FREEZE_FIELD_DIM - 1);
+    int z1 = min(z0 + 1, WATER_FREEZE_FIELD_DIM - 1);
+    float a = waterFreezeField[z0 * WATER_FREEZE_FIELD_DIM + x0];
+    float b = waterFreezeField[z0 * WATER_FREEZE_FIELD_DIM + x1];
+    float c = waterFreezeField[z1 * WATER_FREEZE_FIELD_DIM + x0];
+    float d = waterFreezeField[z1 * WATER_FREEZE_FIELD_DIM + x1];
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+
+// 1 = liquid (free flow), 0 = solid ice (no outflow). Partial freeze slows flow.
+float FreezeOutflowScale(float freeze)
+{
+    return saturate(1.0 - (freeze - 0.4) / 0.4); // full flow <=0.4, locked >=0.8
+}
+
+// Grid cell -> freeze-field UV
+float2 CellFreezeUV(int x, int z)
+{
+    return float2((float)x / (float)max(push.gridWidth  - 1, 1u),
+                  (float)z / (float)max(push.gridHeight - 1, 1u));
+}
 
 // Neighbor offsets (8-connected grid: Right, Left, Down, Up + Diagonals)
 static const int2 neighborOffsets[8] = {
@@ -115,6 +147,11 @@ void main(uint3 DTid : SV_DispatchThreadID)
     float myTerrain = GetTerrainHeight(idx);
     float myLevel = myTerrain + myCell.waterHeight;
 
+    // Per-cell freeze: frozen water is locked (no outflow), so it neither "breathes"
+    // nor spreads; liquid water flowing into a cold cell accumulates and freezes there.
+    float myFreeze      = SampleFreezeField(CellFreezeUV(x, z));
+    float myFreezeScale = FreezeOutflowScale(myFreeze);
+
     // ========================================================================
     // STEP 1: CALCULATE TOTAL OUTFLOW
     // ========================================================================
@@ -181,6 +218,10 @@ void main(uint3 DTid : SV_DispatchThreadID)
             flowDirection *= scale;
         }
     }
+
+    // Frozen cells release no water (locked ice); partial freeze slows outflow.
+    totalOutflow  *= myFreezeScale;
+    flowDirection *= myFreezeScale;
 
     // ========================================================================
     // STEP 2: CALCULATE TOTAL INFLOW
@@ -251,6 +292,10 @@ void main(uint3 DTid : SV_DispatchThreadID)
                     inflowFromNeighbor *= (neighbor.waterHeight / neighborTotalOutflow);
                 }
 
+                // A frozen neighbour gives no water — gate inflow by the giver's freeze.
+                inflowFromNeighbor *= FreezeOutflowScale(
+                    SampleFreezeField(CellFreezeUV(neighborPos.x, neighborPos.y)));
+
                 totalInflow += inflowFromNeighbor;
             }
         }
@@ -274,9 +319,10 @@ void main(uint3 DTid : SV_DispatchThreadID)
     float surfaceLevel = myTerrain + newWaterHeight;
     if (newWaterHeight > push.minWaterDepth && surfaceLevel <= OCEAN_LEVEL)
     {
-        // Drain faster the deeper below sea level the surface is
+        // Drain faster the deeper below sea level the surface is.
+        // Frozen cells do not drain (locked ice) — scale by the freeze outflow factor.
         float drainDepth = OCEAN_LEVEL - surfaceLevel; // >= 0
-        float drainRate = push.gravity * push.deltaTime * (0.5f + drainDepth * 0.4f);
+        float drainRate = push.gravity * push.deltaTime * (0.5f + drainDepth * 0.4f) * myFreezeScale;
         newWaterHeight = max(0.0f, newWaterHeight - drainRate);
     }
     // ========================================================================

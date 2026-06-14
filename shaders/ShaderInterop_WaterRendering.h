@@ -3,6 +3,15 @@
 
 #include "ShaderInterop.h"
 
+// Per-cell freeze field resolution. Defined here (guarded) instead of including
+// ShaderInterop_Water.h — that header's WaterRenderParams CBUFFER shares member
+// names (deepWaterColor/waveAmplitude/waveFrequency) with WaterSurfaceParams
+// below, and two CBUFFERs with the same member names collide in HLSL. Keep the
+// value in sync with ShaderInterop_Water.h.
+#ifndef WATER_FREEZE_FIELD_DIM
+#define WATER_FREEZE_FIELD_DIM 128
+#endif
+
 // ============================================================================
 // WATER RENDERING SHADER INTEROP
 // Shared structures between C++ and HLSL for water surface rendering
@@ -42,6 +51,8 @@ CBUFFER(WaterSurfaceParams, CBSLOT_RENDERER_WATER_SURFACE)
     int terrainDepthTextureIndex;   // Bindless texture index for terrain depth
     float surfacePadding0;
     uint biomeType;
+    // NOTE: freezing is per-cell now (waterFreezeField buffer at register t2), not a
+    // global scalar — see iceSurfaceHF.hlsli / waterSimulationCS.hlsl.
 };
 // Push constants for water surface rendering
 // struct WaterSurfacePushConstants

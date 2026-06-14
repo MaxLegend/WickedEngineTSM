@@ -1,0 +1,159 @@
+#ifndef WI_ICE_SURFACE_HF
+#define WI_ICE_SURFACE_HF
+// ============================================================================
+// ICE SURFACE helper — ComputeIceSurface()
+// ----------------------------------------------------------------------------
+// Frozen-water look for the dynamic water grid, evaluated PER PIXEL and blended
+// against the liquid-water look by a per-cell `freeze` value (0..1). Included by
+// waterSurfacePS.hlsl; assumes globals.hlsli + waterSurfaceHF.hlsli + lightingHF
+// are already included (uses GetCamera/GetDynamicSkyColor/GetSunDirection/etc and
+// the WaterPSInput struct + WaterSurfaceParams CB).
+//
+// Cheap 2D world-space fields (no screen-space raymarch): deep frozen body +
+// glowing voronoi cracks + trapped bubbles + surface snow + fresnel sky.
+// Returns pre-fog (color.rgb, alpha); the caller applies fog once after blending.
+// ============================================================================
+
+// ---- palette (LINEAR space; engine tonemaps/gamma-encodes later) ----
+static const float3 ICE_DEEP  = float3(0.015, 0.060, 0.090); // dark frozen depths
+static const float3 ICE_TINT  = float3(0.30,  0.55,  0.62);  // body tint of thick ice
+static const float3 ICE_CRACK = float3(0.45,  0.85,  1.00);  // glowing crack seams
+static const float3 ICE_SNOW  = float3(0.90,  0.95,  1.00);  // surface snow patches
+
+// ---- value noise -----------------------------------------------------------
+float iceHash(float2 p)
+{
+    return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453);
+}
+float iceValueNoise(float2 p)
+{
+    float2 i = floor(p);
+    float2 f = frac(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = iceHash(i);
+    float b = iceHash(i + float2(1, 0));
+    float c = iceHash(i + float2(0, 1));
+    float d = iceHash(i + float2(1, 1));
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+float iceFbm(float2 p)
+{
+    float v = 0.0;
+    float a = 0.5;
+    [unroll]
+    for (int i = 0; i < 5; ++i) { v += a * iceValueNoise(p); p *= 1.9; a *= 0.5; }
+    return v;
+}
+// ---- voronoi F1/F2 (crisp cell-border crack edges) -------------------------
+float2 iceVoronoiF1F2(float2 x)
+{
+    float2 n = floor(x);
+    float2 f = frac(x);
+    float f1 = 8.0;
+    float f2 = 8.0;
+    [unroll]
+    for (int j = -1; j <= 1; ++j)
+    [unroll]
+    for (int i = -1; i <= 1; ++i)
+    {
+        float2 g = float2(i, j);
+        float2 o = frac(sin(float2(
+            dot(n + g, float2(127.1, 311.7)),
+            dot(n + g, float2(269.5, 183.3)))) * 43758.5453);
+        float2 r = g - f + o;
+        float d = dot(r, r);
+        if (d < f1)      { f2 = f1; f1 = d; }
+        else if (d < f2) { f2 = d; }
+    }
+    return float2(sqrt(f1), sqrt(f2));
+}
+float iceCrackEdges(float2 p, float scale, float thickness)
+{
+    p.x += sin(p.y * 0.20) * 2.0;   // crooked-seam warp
+    p.y += sin(p.x * 0.17) * 2.0;
+    float2 v = iceVoronoiF1F2(p * scale);
+    return 1.0 - smoothstep(0.0, thickness, v.y - v.x);
+}
+
+// ============================================================================
+// ComputeIceSurface — pre-fog (rgb, alpha)
+// ============================================================================
+float4 ComputeIceSurface(WaterPSInput input, float ppDepth, float freeze)
+{
+    freeze        = saturate(freeze);
+    float3 V      = input.GetViewDir();
+    float2 wxz    = input.worldPos.xz;
+
+    // subtle surface normal (near-flat; faint bump so it is not a perfect mirror)
+    float eps = 0.5;
+    float hR  = iceFbm((wxz + float2(eps, 0)) * 0.5);
+    float hL  = iceFbm((wxz - float2(eps, 0)) * 0.5);
+    float hU  = iceFbm((wxz + float2(0, eps)) * 0.5);
+    float hD  = iceFbm((wxz - float2(0, eps)) * 0.5);
+    float3 N  = normalize(float3((hL - hR) * 0.3, 1.0, (hD - hU) * 0.3));
+    N = normalize(lerp(float3(0, 1, 0), N, 0.5));
+
+    // body: deep -> tint by a slow thickness noise
+    float  bodyN = smoothstep(0.2, 0.9, iceFbm(wxz * 0.03));
+    float3 col   = lerp(ICE_DEEP, ICE_TINT, bodyN * 0.6);
+
+    // faint refraction of whatever froze under the ice (fades as freeze -> 1)
+    [branch]
+    if (GetCamera().texture_refraction_index >= 0)
+    {
+        float2 screenUV = input.pos.xy * GetCamera().internal_resolution_rcp;
+        float3 refr = bindless_textures[descriptor_index(GetCamera().texture_refraction_index)]
+                        .SampleLevel(sampler_linear_clamp, saturate(screenUV + N.xz * 0.02), 3.0).rgb;
+        col = lerp(refr * ICE_TINT + ICE_DEEP, col, saturate(0.35 + 0.65 * freeze));
+    }
+
+    // trapped air bubbles
+    float bub = pow(iceValueNoise(wxz * 1.7), 18.0)
+              + pow(iceValueNoise(wxz * 2.3 + 11.0), 18.0);
+    col += bub * 0.5 * freeze;
+
+    // cracks (two scales), brighter where the ice is thicker
+    float gth   = 0.5 + 0.5 * smoothstep(0.2, 0.8, iceFbm(wxz * 0.05));
+    float cr1   = iceCrackEdges(wxz,                     0.06, 0.05);
+    float cr2   = iceCrackEdges(wxz + float2(57.0, 13.0), 0.16, 0.05);
+    float crack = saturate(cr1 * 0.9 + cr2 * 0.55) * gth * freeze;
+    col = lerp(col, ICE_CRACK, crack * 0.85);
+
+    // fresnel sky reflection + sun glint
+    float  fres = pow(1.0 - saturate(dot(N, V)), fresnelPower) * 0.9 + 0.05;
+    float3 R    = reflect(-V, N);
+    float3 sky  = GetDynamicSkyColor(R, true, false, false);
+    [branch]
+    if (GetScene().globalprobe >= 0)
+    {
+        TextureCube<half4> cubemap = bindless_cubemaps_half4[descriptor_index(GetScene().globalprobe)];
+        half3 probeColor = cubemap.SampleLevel(sampler_linear_clamp, R, 2.0).rgb;
+        sky = lerp(sky, (float3)probeColor, 0.35);
+    }
+    col = lerp(col, sky, saturate(fres * reflectionStrength));
+
+    float3 sunDir   = (float3)GetSunDirection();
+    float3 sunColor = saturate((float3)GetSunColor());
+    float  sPow     = max(specularPower * 4.0, 128.0);
+    col += sunColor * pow(max(dot(R, sunDir), 0.0), sPow) * reflectionStrength * 0.4;
+
+    // surface snow patches (more coverage the colder it gets)
+    float snowMask = smoothstep(0.55, 0.70, iceFbm(wxz * 0.12));
+    snowMask = pow(snowMask, 0.5) * saturate(freeze * 1.2);
+    col = lerp(col, ICE_SNOW, snowMask * 0.9);
+
+    // ambient lift so shadowed ice is not pitch black
+    col *= max((float3)GetAmbient(N) + 0.25, 0.3);
+
+    // alpha: thin clear ice at onset -> near-opaque thick/snowy ice
+    float alpha = lerp(0.40, 0.96, freeze);
+    alpha = max(alpha, snowMask * 0.95);
+    alpha *= smoothstep(0.0, 0.4, ppDepth);            // shore fade
+    alpha *= smoothstep(0.0, 0.05, input.uv.x) * smoothstep(1.0, 0.95, input.uv.x)
+           * smoothstep(0.0, 0.05, input.uv.y) * smoothstep(1.0, 0.95, input.uv.y);
+    alpha = max(alpha, crack * 0.6);
+
+    return float4(col, saturate(alpha));
+}
+
+#endif // WI_ICE_SURFACE_HF

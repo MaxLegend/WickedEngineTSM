@@ -12,10 +12,14 @@
 #include "lightingHF.hlsli"
 
 
-[earlydepthstencil]
+// NOTE: no [earlydepthstencil] here. Snow now writes depth (DepthWriteMask::ALL) so it
+// occludes transparent geometry drawn afterwards. Early depth-stencil would force the
+// depth write BEFORE the shader runs, so the discard below could not suppress depth on
+// empty (no-snow) cells -> the whole snow grid would occlude the terrain underneath.
+// Late depth-stencil lets the discard run first, writing depth only on real snow.
 float4 main(SnowPSInput input) : SV_TARGET
 {
-    // Discard fragments with no snow
+    // Discard fragments with no snow (also suppresses the depth write on empty cells)
     if (input.snowDepth < 0.01)
         discard;
 
