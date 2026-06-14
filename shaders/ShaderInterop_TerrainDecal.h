@@ -41,13 +41,17 @@ CBUFFER(TerrainDecalCB, CBSLOT_TERRAIN_DECAL)
 // ============================================================================
 #ifndef __cplusplus
 
-// --- Gradient vector hash: returns float2 in [-1,1] ---
+// --- Gradient vector hash: returns a UNIT float2 ---
+// Normalizing is critical: raw hashed vectors have lengths in [0, sqrt(2)], so spots
+// inherited an uneven, blotchy amplitude (some cells barely contributed). Unit-length
+// gradients give every cell equal weight → smooth, evenly distributed decal patches.
 float2 TerrainDecal_GradVec(float2 p)
 {
     float3 p3 = frac(float3(p.xyx) * float3(443.8975f, 397.2973f, 491.1871f));
     p3 += dot(p3, p3.zyx + 31.32f);
-    float2 h = frac(float2((p3.x + p3.y) * p3.z, (p3.x + p3.z) * p3.y));
-    return h * 2.0f - 1.0f;
+    // Use the hash as an angle → exactly unit length, no division/degenerate cases.
+    float a = frac((p3.x + p3.y) * p3.z) * 6.2831853f; // [0, 2π)
+    return float2(cos(a), sin(a));
 }
 
 // --- Gradient noise: range [-0.7, +0.7], no grid-alignment artifacts ---

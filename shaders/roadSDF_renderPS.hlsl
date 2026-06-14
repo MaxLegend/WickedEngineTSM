@@ -113,7 +113,7 @@ float4 main(PixelInput input) : SV_TARGET
     // V1 stays smooth: take it from the bilinear alpha minus the exact lane term
     // (laneCount is uniform across the visible road body, so the two agree there).
     uint  laneCount = (uint)clamp(floor(sdfPacked.a * 0.1f), 1.0f, 12.0f);
-    float V1        = sdfSample.a - (float)laneCount * 10.0f;
+    float V1        = saturate(sdfSample.a - (float)laneCount * 10.0f);
 
     float roadHeight1;
     uint  roadType;

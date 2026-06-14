@@ -366,7 +366,9 @@ void main(uint3 DTid : SV_DispatchThreadID)
     // texture density stays consistent regardless of total lane count.
     // =========================================================================
     float perLaneWidth = bestLaneWidth / max((float)bestLaneCount, 1.0f);
-    float finalV1 = (-bestSignedLat) / max(bestLaneWidth, 0.001f) + 0.5f;
+    // Clamp to [0,1]: negative V causes laneCount to decode as (laneCount-1) in PS,
+    // which inflates V1 by 10 and produces bright triangular edge artifacts.
+    float finalV1 = saturate((-bestSignedLat) / max(bestLaneWidth, 0.001f) + 0.5f);
     float finalU1 = bestU_raw        / max(perLaneWidth,  0.001f);
 
     // Primary: R=roadDist, G=packedHeightType, B=U, A=V+laneCount*10 — written to THIS slice.

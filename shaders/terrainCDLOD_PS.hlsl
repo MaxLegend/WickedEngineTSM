@@ -341,31 +341,44 @@ float4 main(PixelInput input) : SV_TARGET
     // =========================================================================
 
     // =========================================================================
-    // TERRAIN DECAL OVERLAY
-    // Fix 1: noise from terrainUV — continuous at LOD morph seams
-    // Fix 2: SampleLevel(lod) — mip from camera distance, not mesh density
+    // TERRAIN DECAL OVERLAY  (noise-masked texture spots, e.g. moss patches)
+    //  - noise from terrainUV → C0-continuous across LOD morph seams
+    //  - SampleGrad with the decal's OWN UV gradients → correct mip (no VT-LOD reuse)
+    //  - fwidth-based analytic AA on the mask edge → no shimmer at distance
+    //  - unit-length FBM gradients (ShaderInterop_TerrainDecal.h) → even spot amplitude
     // =========================================================================
     [branch]
     if (layerCount > 0)
     {
         float globalSeed = float(noiseSeed) * 0.0073f;
 
-        // VT lod=0 → close → decal mip 0; lod=8 → far → decal mip 7
-        float decalMip = clamp(lod, 0.0f, 7.0f);
+        // Terrain world span: maps [0,1] terrainUV → world meters. Reused for the FBM
+        // mask and for the decal tiling UV (both must share the same continuous space).
+        float2 worldSpan = float2(terrainWorldSizeX, terrainWorldSizeZ);
+        float2 worldUV   = input.terrainUV * worldSpan;
+
+        // Screen-space gradients of the world UV (duvdx/duvdy already computed for the VT
+        // LOD). These drive SampleGrad → the decal samples its OWN correct mip instead of
+        // reusing the unrelated VT LOD, which selected a wrong mip and aliased at distance.
+        float2 worldUVdx = duvdx * worldSpan;
+        float2 worldUVdy = duvdy * worldSpan;
 
         for (uint dl = 0; dl < layerCount; dl++)
         {
             TerrainDecalLayer layer = layers[dl];
 
-            // FBM from terrainUV * terrainWorldSize — C0-continuous at LOD morph seams
-            float2 noiseCoord = input.terrainUV
-                * float2(terrainWorldSizeX, terrainWorldSizeZ)
-                * layer.noiseFrequency;
+            // FBM in world space (via terrainUV) — C0-continuous across LOD morph seams.
+            float2 noiseCoord = worldUV * layer.noiseFrequency;
+            float  noiseVal   = TerrainDecal_FBM(noiseCoord, globalSeed + layer.noiseSeedOffset, noiseOctaves);
 
-            float noiseVal = TerrainDecal_FBM(noiseCoord, globalSeed + layer.noiseSeedOffset, noiseOctaves);
+            // Analytic edge AA: never let the threshold band fall below one pixel of noise
+            // change, so spot borders stay ~1px wide at any distance (kills crawl/shimmer).
+            // Upper-clamped so distant spots don't wash out into a uniform tint at the horizon.
+            float aaWidth = clamp(max(layer.noiseEdgeSoftness, fwidth(noiseVal)),
+                                  layer.noiseEdgeSoftness, 0.35f);
             float mask = smoothstep(
-                layer.noiseThreshold - layer.noiseEdgeSoftness,
-                layer.noiseThreshold + layer.noiseEdgeSoftness,
+                layer.noiseThreshold - aaWidth,
+                layer.noiseThreshold + aaWidth,
                 noiseVal) * layer.opacity;
 
 #if DECAL_DEBUG_VISUAL == 1
@@ -380,15 +393,17 @@ float4 main(PixelInput input) : SV_TARGET
             if (mask < 0.001f)
                 continue;
 
-            float2 decalUV = input.terrainUV
-                * float2(terrainWorldSizeX, terrainWorldSizeZ)
-                / max(layer.worldTileSize, 0.01f);
+            // Decal tiling UV + its own screen-space gradients (mip via SampleGrad).
+            float  invTile = 1.0f / max(layer.worldTileSize, 0.01f);
+            float2 decalUV = worldUV   * invTile;
+            float2 decalDx = worldUVdx * invTile;
+            float2 decalDy = worldUVdy * invTile;
 
             [branch]
             if (layer.albedoDesc >= 0)
             {
                 Texture2D decalTex = bindless_textures[descriptor_index(layer.albedoDesc)];
-                half3 decalColor = (half3)decalTex.SampleLevel(sampler_linear_wrap, decalUV, decalMip).rgb;
+                half3 decalColor = (half3)decalTex.SampleGrad(sampler_linear_wrap, decalUV, decalDx, decalDy).rgb;
                 albedo.rgb = lerp(albedo.rgb, decalColor, (half)mask);
             }
 
@@ -396,7 +411,7 @@ float4 main(PixelInput input) : SV_TARGET
             if (layer.normalDesc >= 0)
             {
                 Texture2D decalNrm = bindless_textures[descriptor_index(layer.normalDesc)];
-                half2 decalN = (half2)decalNrm.SampleLevel(sampler_linear_wrap, decalUV, decalMip).rg;
+                half2 decalN = (half2)decalNrm.SampleGrad(sampler_linear_wrap, decalUV, decalDx, decalDy).rg;
                 normalSample.rg = lerp(normalSample.rg, decalN, (half)(mask * 0.5f));
             }
         }
