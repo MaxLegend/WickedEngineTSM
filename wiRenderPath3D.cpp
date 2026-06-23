@@ -2232,6 +2232,33 @@ namespace wi
 			device->RenderPassEnd(cmd);
 		}
 
+		// Clouds first: a flat-slab raymarch (PS samples scene depth to self-occlude
+		// against terrain). Drawn before snow/water/particles so all composite over it.
+		if (cloudRenderCallback)
+		{
+			device->EventBegin("Update Cloud Constants", cmd);
+			if (cloudUpdateCallback)
+			{
+				cloudUpdateCallback(cmd);
+			}
+			device->EventEnd(cmd);
+
+			device->RenderPassBegin(rp, rp_count, cmd);
+
+			Viewport vp;
+			vp.width = (float)depthBuffer_Main.GetDesc().width;
+			vp.height = (float)depthBuffer_Main.GetDesc().height;
+			vp.min_depth = 0;
+			vp.max_depth = 1;
+			device->BindViewports(1, &vp, cmd);
+
+			wi::renderer::BindCameraCB(*camera, camera_previous, camera_reflection, cmd);
+
+			cloudRenderCallback(cmd);
+
+			device->RenderPassEnd(cmd);
+		}
+
 		if (snowRenderCallback)
 		{
 			device->EventBegin("Update Snow Constants", cmd);

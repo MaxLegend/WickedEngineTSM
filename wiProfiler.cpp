@@ -654,6 +654,58 @@ namespace wi::profiler
 		drawn_this_frame = true;
 	}
 
+	void GetFrameStats(FrameStats& out)
+	{
+		out.cpuFrame = 0.f;
+		out.gpuFrame = 0.f;
+		out.cpuRanges.clear();
+		out.gpuRanges.clear();
+
+		if (!ENABLED || !initialized)
+			return;
+
+		std::scoped_lock guard(lock);
+
+		// Frame totals are read by id DIRECTLY (not via the in_use-gated loop below):
+		// cpu_frame is opened BEFORE the readback loop in BeginFrame which clears
+		// in_use, so "CPU Frame" is NOT in_use during the frame and the loop would
+		// miss it (this is the bug that made CPU Frame read 0). gpu_frame is opened
+		// after the loop so it stays in_use, but we read it the same way for symmetry.
+		if (auto it = ranges.find(cpu_frame); it != ranges.end()) out.cpuFrame = it->second.time;
+		if (auto it = ranges.find(gpu_frame); it != ranges.end()) out.gpuFrame = it->second.time;
+
+		// Aggregate per-name like DrawData does, but into fresh local maps so the
+		// persistent draw caches (time_cache_*) are left untouched.
+		wi::unordered_map<std::string, Hits> cpu;
+		wi::unordered_map<std::string, Hits> gpu;
+		for (auto& x : ranges)
+		{
+			if (!x.second.in_use)
+				continue;
+			if (x.first == cpu_frame || x.first == gpu_frame)
+				continue;
+			if (x.second.IsCPURange())
+			{
+				auto& h = cpu[x.second.name];
+				h.num_hits++;
+				h.total_time += x.second.time;
+			}
+			else
+			{
+				auto& h = gpu[x.second.name];
+				h.num_hits++;
+				h.total_time += x.second.time;
+			}
+		}
+
+		out.cpuRanges.reserve(cpu.size());
+		for (auto& x : cpu)
+			out.cpuRanges.push_back({ x.first, x.second.total_time, x.second.num_hits });
+		out.gpuRanges.reserve(gpu.size());
+		for (auto& x : gpu)
+			out.gpuRanges.push_back({ x.first, x.second.total_time, x.second.num_hits });
+	}
+
 	void SetEnabled(bool value)
 	{
 		// Don't enable/disable the profiler immediately, only on the next frame

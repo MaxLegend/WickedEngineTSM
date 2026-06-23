@@ -92,6 +92,13 @@ float4 ComputeIceSurface(float3 worldPos, float3 V, float2 screenPos, float2 edg
     freeze     = saturate(freeze);
     float2 wxz = worldPos.xz;
 
+    // ── Anti-shimmer LOD (procedural "mip") ──
+    // The bump normal, air bubbles, fine cracks and sun glint are high-frequency 2D fields with
+    // no texture mips, so they alias into shimmer once the ice is small on screen (flying away).
+    // Fade those detail terms with distance so distant ice reads as a calm sheet, not sparkle.
+    float iceDist   = length(GetCamera().position - worldPos);
+    float detailLOD = saturate(exp(-iceDist * 0.0045)); // 1 near → ~0 by ~700 m
+
     // subtle surface normal (near-flat; faint bump so it is not a perfect mirror)
     float eps = 0.5;
     float hR  = iceFbm((wxz + float2(eps, 0)) * 0.5);
@@ -99,7 +106,7 @@ float4 ComputeIceSurface(float3 worldPos, float3 V, float2 screenPos, float2 edg
     float hU  = iceFbm((wxz + float2(0, eps)) * 0.5);
     float hD  = iceFbm((wxz - float2(0, eps)) * 0.5);
     float3 N  = normalize(float3((hL - hR) * 0.3, 1.0, (hD - hU) * 0.3));
-    N = normalize(lerp(float3(0, 1, 0), N, 0.5));
+    N = normalize(lerp(float3(0, 1, 0), N, 0.5 * detailLOD)); // flatten far → no normal shimmer
 
     // body: deep -> tint by a slow thickness noise
     float  bodyN = smoothstep(0.2, 0.9, iceFbm(wxz * 0.03));
@@ -118,13 +125,14 @@ float4 ComputeIceSurface(float3 worldPos, float3 V, float2 screenPos, float2 edg
     // trapped air bubbles
     float bub = pow(iceValueNoise(wxz * 1.7), 18.0)
               + pow(iceValueNoise(wxz * 2.3 + 11.0), 18.0);
-    col += bub * 0.5 * freeze;
+    col += bub * 0.5 * freeze * detailLOD;
 
-    // cracks (two scales), brighter where the ice is thicker
+    // cracks (two scales), brighter where the ice is thicker. The fine (cr2) scale aliases most
+    // at distance → fade it with detailLOD; the coarse (cr1) seams stay visible far away.
     float gth   = 0.5 + 0.5 * smoothstep(0.2, 0.8, iceFbm(wxz * 0.05));
     float cr1   = iceCrackEdges(wxz,                     0.06, 0.05);
     float cr2   = iceCrackEdges(wxz + float2(57.0, 13.0), 0.16, 0.05);
-    float crack = saturate(cr1 * 0.9 + cr2 * 0.55) * gth * freeze;
+    float crack = saturate(cr1 * 0.9 + cr2 * 0.55 * detailLOD) * gth * freeze;
     col = lerp(col, ICE_CRACK, crack * 0.85);
 
     // fresnel sky reflection + sun glint
@@ -143,7 +151,7 @@ float4 ComputeIceSurface(float3 worldPos, float3 V, float2 screenPos, float2 edg
     float3 sunDir   = (float3)GetSunDirection();
     float3 sunColor = saturate((float3)GetSunColor());
     float  sPow     = max(specP * 4.0, 128.0);
-    col += sunColor * pow(max(dot(R, sunDir), 0.0), sPow) * reflStrength * 0.4;
+    col += sunColor * pow(max(dot(R, sunDir), 0.0), sPow) * reflStrength * 0.4 * detailLOD; // glint fades far → no sparkle aliasing
 
     // surface snow patches (more coverage the colder it gets)
     float snowMask = smoothstep(0.55, 0.70, iceFbm(wxz * 0.12));

@@ -347,6 +347,10 @@ namespace wi
 		// MODIFY - callback for rendering snow
 		std::function<void(wi::graphics::CommandList)>	snowRenderCallback;
 		std::function<void(wi::graphics::CommandList)> snowUpdateCallback;
+		// MODIFY - callback for rendering clouds (flat-slab raymarch over sky pixels).
+		// Drawn FIRST in the transparent pass so snow/water/particles composite over it.
+		std::function<void(wi::graphics::CommandList)> cloudRenderCallback;
+		std::function<void(wi::graphics::CommandList)> cloudUpdateCallback;
 		// MODIFY - callback for rendering ocean plane
 		std::function<void(wi::graphics::CommandList)> oceanRenderCallback;
 		std::function<void(wi::graphics::CommandList)> oceanUpdateCallback;

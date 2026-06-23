@@ -15,7 +15,7 @@ struct TerrainDecalLayer
 {
     int   albedoDesc;         // bindless SRV (Texture2D, RGBA)
     int   normalDesc;         // bindless SRV (-1 = no normal)
-    float worldTileSize;      // texture repeats every N world units (e.g. 8.0)
+    float tileScale;          // tile size RELATIVE to the terrain material tile (1.0 = same density as ground)
     float opacity;            // max blend [0..1]
 
     float noiseFrequency;     // 1/featureSize — e.g. 0.004 = features ~250 world units wide
@@ -47,7 +47,12 @@ CBUFFER(TerrainDecalCB, CBSLOT_TERRAIN_DECAL)
 // gradients give every cell equal weight → smooth, evenly distributed decal patches.
 float2 TerrainDecal_GradVec(float2 p)
 {
-    float3 p3 = frac(float3(p.xyx) * float3(443.8975f, 397.2973f, 491.1871f));
+    // SMALL hash constants (Dave Hoskins style). The previous large constants (443/397/491)
+    // made frac(p * C) quantize once the cell coordinate p grew large (far from origin): the
+    // product overflowed float32's fractional mantissa → blocky "hard-cut" noise that crawled
+    // with the camera at the map edges. With constants < 1, frac() stays precise at ANY p, and
+    // the only remaining magnitude (the dot/offset term below) is coordinate-INDEPENDENT.
+    float3 p3 = frac(float3(p.xyx) * float3(0.1031f, 0.1030f, 0.0973f));
     p3 += dot(p3, p3.zyx + 31.32f);
     // Use the hash as an angle → exactly unit length, no division/degenerate cases.
     float a = frac((p3.x + p3.y) * p3.z) * 6.2831853f; // [0, 2π)

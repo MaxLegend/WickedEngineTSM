@@ -17,7 +17,7 @@
 //   BakeMaskTexture for that layer with deposits of the matching mineralTypeID.
 // ============================================================================
 
-#define ORE_MAX_LAYERS 8
+#define ORE_MAX_LAYERS 12
 
 // Per-layer data packed in OreSystemCB
 struct OreOverlayLayer
@@ -39,7 +39,7 @@ struct OreOverlayLayer
     float _pad1;
 };
 // OreOverlayLayer size = 48 bytes
-// Total CB: 16 + 8*48 = 400 bytes
+// Total CB: 16 + 12*48 = 592 bytes
 
 CBUFFER(OreSystemCB, CBSLOT_ORE_OVERLAY)
 {
@@ -50,7 +50,7 @@ CBUFFER(OreSystemCB, CBSLOT_ORE_OVERLAY)
 
     OreOverlayLayer oreLayers[ORE_MAX_LAYERS];
 };
-// Total CB size: 16 + 8*32 = 272 bytes
+// Total CB size: 16 + 12*48 = 592 bytes
 
 // ============================================================================
 // Shader-side helpers  (compiled only by HLSL, not C++)

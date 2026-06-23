@@ -38,7 +38,7 @@ CBUFFER(CDLODTerrainCB, CBSLOT_CDLOD_TERRAIN)
     uint   vtMaxNonPackedLod;
     int    vtResidencyDescriptor;
     int    wetmapTexIndex;
-    float  _cbpad2;
+    int    antiTilingMode;             // anti-tiling technique cycle (TERRAIN DEBUG): 0=off, 1=macro color variation (A), 2=decal layers (B), 3=detail dual-freq blend (C), 4=A+B+C
 
     // --- Detail layer: direct DDS sampling in PS for close-up sharpness ---
     // Bypasses VT bake resolution limit (vtVirtualImageDim / vtMaterialTilingScale)
@@ -48,8 +48,8 @@ CBUFFER(CDLODTerrainCB, CBSLOT_CDLOD_TERRAIN)
     uint   vtDetailMaterialBufOffset;  // byte offset into material buffer (always 0 for base terrain)
     float  vtDetailBlendStart;         // VT LOD below which detail is fully visible (e.g. 1.5)
     float  vtDetailBlendEnd;           // VT LOD above which detail fully fades (e.g. 3.5)
-    int    terrainDiagMode;            // 0=off; 1=albedo_raw; 2=albedo_src; 3=normals; 4=ao; 5=roughness; 8-14=lighting modes
-    float  _cbpad3;
+    int    terrainDiagMode;            // 0=off; 1=albedo_raw; 2=albedo_src; 3=normals; 4=ao; 5=roughness; 6=metalness; 7=vt_lod; 8-14=lighting modes
+    float  vtLodBias;                  // virtual-texture sampling/feedback LOD bias (mips coarser; 0=off). Runtime slider.
 
 };
 

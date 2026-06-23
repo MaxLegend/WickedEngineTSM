@@ -30,17 +30,17 @@ CBUFFER(SnowSurfaceParams, CBSLOT_RENDERER_SNOW_SURFACE)
     int   snowFlowTextureIndex;    // Bindless index for snow flow map
 
     int   terrainDepthTextureIndex; // Bindless index for terrain depth
-    float cbPad0;
+    float oceanActive;             // 1 if the ocean plane exists (enables underwater snow discard)
     uint  biomeType;               // Biome type for visual tuning
-    float textureTiling;           // World units per texture tile
+    float textureTiling;           // World units per texture tile (synced to terrain material tiling)
 
     int   albedoTextureIndex;
     int   normalTextureIndex;
     int   surfaceMapTextureIndex;
     int   displacementTextureIndex;
 
-    float texPad0;
-    float texPad1;
+    float oceanLevelY;             // World Y of the sea surface — snow below it is discarded
+    float maxBrightness;           // Luminance clamp so lit snow is not blindingly white
     float cbPad1;
     float cbPad2;
 };

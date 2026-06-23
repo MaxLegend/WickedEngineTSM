@@ -148,10 +148,36 @@ half4 SampleVT_Stochastic(Texture2D<half4> atlas, float2 uv, float tilingScale, 
     return result;
 }
 
+// ============================================================================
+// Anti-tiling A: macro color variation. Multiplies the tiled albedo by two
+// low-frequency FBM fields (brightness + warm/cool hue). The repeat PATTERN
+// stays, but the large-scale uniform tint that makes the eye lock onto the
+// tiling is broken. Cheap (2 FBM evals), works at all view distances.
+// Coordinate is CENTERED world XZ → small magnitudes → stable hash precision.
+// ============================================================================
+half3 TerrainMacroTint(float2 worldXZ)
+{
+    float n1 = TerrainDecal_FBM(worldXZ * 0.0016f, 11.7f, 3); // ~600 m brightness blobs
+    float n2 = TerrainDecal_FBM(worldXZ * 0.0007f, 53.3f, 3); // ~1400 m hue drift
+    float bright = lerp(0.82f, 1.18f, n1);
+    half3 warm = half3(1.05h, 1.00h, 0.95h);
+    half3 cool = half3(0.96h, 1.00h, 1.05h);
+    return (half3)bright * lerp(cool, warm, (half)n2);
+}
+
 [earlydepthstencil]
 float4 main(PixelInput input) : SV_TARGET
 {
     float2 uv = input.terrainUV;
+
+    // Anti-tiling technique gates (TERRAIN DEBUG cycle).
+    bool atMacro  = (antiTilingMode == 1) || (antiTilingMode == 4);
+    bool atDecals = (antiTilingMode == 2) || (antiTilingMode == 4);
+    bool atDetail = (antiTilingMode == 3) || (antiTilingMode == 4);
+    // Centered world XZ: shared by detail dual-freq, macro tint and decals. Smaller
+    // magnitude than terrainUV*span ([0,~8km]) → the FBM gradient hash keeps precision
+    // far from origin (was the source of blocky "hard-cut" decal spots at the map edges).
+    float2 worldXZc = input.worldPos.xz;
 
     float wetness = 0.0f;
     if (wetmapTexIndex >= 0)
@@ -166,13 +192,21 @@ float4 main(PixelInput input) : SV_TARGET
     float2 scaledDx = duvdx * vtVirtualImageDim;
     float2 scaledDy = duvdy * vtVirtualImageDim;
     float maxD = max(dot(scaledDx, scaledDx), dot(scaledDy, scaledDy));
-    float lod = clamp(0.5f * log2(max(maxD, 1e-8f)), 0.0f,
-                      (float)(vtMaxNonPackedLod + SVT_PACKED_MIP_COUNT));
+    float maxLod = (float)(vtMaxNonPackedLod + SVT_PACKED_MIP_COUNT);
+    float lod = clamp(0.5f * log2(max(maxD, 1e-8f)), 0.0f, maxLod);
 
-    // VT feedback — request the needed mip at the true terrain UV
+    // VT sampling/feedback LOD bias (vtLodBias, CB — live TERRAIN DEBUG slider) — request &
+    // sample mips COARSER than the derivative-ideal LOD. The near field otherwise pins LOD0
+    // virtual tiles across the whole 8 km map (TERRAIN DEBUG mode 7 = almost all blue), thrashing
+    // the resident tile pool. Biasing up cuts resident fine-tile demand ~4× per +1. The detail
+    // layer below is driven by the UNBIASED `lod`, so close-up sharpness is preserved and the bias
+    // is hidden up close — only mid/far VT gets softer. 0 = disable.
+    float vtLod = clamp(lod + vtLodBias, 0.0f, maxLod);
+
+    // VT feedback — request the (biased) mip at the true terrain UV
     if (vtResidencyDescriptor >= 0)
     {
-        uint reqMip = (uint)lod;
+        uint reqMip = (uint)vtLod;
         uint2 fbSize = uint2(feedbackMapSize);
         uint2 fbPx   = min(uint2(saturate(uv) * feedbackMapSize), fbSize - 1u);
         InterlockedMin(g_feedbackMap[fbPx], reqMip);
@@ -189,15 +223,15 @@ float4 main(PixelInput input) : SV_TARGET
         // that are only seamless in their standard orientation.
         if (vtMaterialTilingScale > 0.5f)
         {
-            albedo       = SampleVT_Stochastic(vtAlbedo,  uv, vtMaterialTilingScale, lod);
-            normalSample = SampleVT_Stochastic(vtNormal,  uv, vtMaterialTilingScale, lod);
-            surfaceSamp  = SampleVT_Stochastic(vtSurface, uv, vtMaterialTilingScale, lod);
+            albedo       = SampleVT_Stochastic(vtAlbedo,  uv, vtMaterialTilingScale, vtLod);
+            normalSample = SampleVT_Stochastic(vtNormal,  uv, vtMaterialTilingScale, vtLod);
+            surfaceSamp  = SampleVT_Stochastic(vtSurface, uv, vtMaterialTilingScale, vtLod);
         }
         else
         {
-            albedo       = SampleVT(vtAlbedo,  uv, lod);
-            normalSample = SampleVT(vtNormal,  uv, lod);
-            surfaceSamp  = SampleVT(vtSurface, uv, lod);
+            albedo       = SampleVT(vtAlbedo,  uv, vtLod);
+            normalSample = SampleVT(vtNormal,  uv, vtLod);
+            surfaceSamp  = SampleVT(vtSurface, uv, vtLod);
         }
     }
     else
@@ -209,6 +243,33 @@ float4 main(PixelInput input) : SV_TARGET
 
     // 0=VT atlas, 1=detail BASECOLORMAP dominant, 2=procedural gray
     uint diagAlbedoSrc = (vtResidencyDescriptor >= 0) ? 0u : 2u;
+
+    // -------------------------------------------------------------------------
+    // Tangent basis (TBN) — STABLE world-axis construction.
+    //
+    // terrainUV maps LINEARLY to world XZ (VS: terrainUV = (worldXZ - min)/size),
+    // so the tangent frame is simply the world X/Z axes projected onto the surface.
+    //
+    // The previous version reconstructed T/B from screen-space derivatives of
+    // terrainUV via 1/det(d(terrainUV)). Over this 8 km terrain terrainUV spans
+    // [0,1] across ~8066 m, so up close d(terrainUV)/d(pixel) ≈ 1e-6 and
+    // det ≈ 1e-12 — far below float32 precision. The tangent DIRECTION then became
+    // numerical noise that changed every frame → the normal-mapped surface flickered
+    // ("black bands" up close; gone in diag mode 12 / geometric normal; GSAA could not
+    // fix it because the noise is temporal, not spatial). World-axis projection has no
+    // such precision dependency and reproduces the prior handedness (T≈+worldX, B≈−worldZ).
+    // -------------------------------------------------------------------------
+    float3 N = normalize(input.normal);
+    // Robust world-axis tangent: project +worldX onto the surface. If N is nearly
+    // parallel to worldX (near-vertical X-facing cliffs) that projection collapses to
+    // ~0 and normalize() returns NaN — a single NaN pixel then poisons its 2x2 quad via
+    // the GSAA ddx/ddy(surf.N) below and spreads through TAA → black terrain. Fall back
+    // to +worldZ as the reference there so T stays well-defined for ANY slope. For all
+    // normal/flat terrain (|N.x|<0.99) refAxis is still +worldX, so T≈+worldX, B≈−worldZ —
+    // bit-identical to before (handedness + normal-map orientation unchanged).
+    float3 refAxis = (abs(N.x) < 0.99) ? float3(1.0, 0.0, 0.0) : float3(0.0, 0.0, 1.0);
+    float3 T = normalize(refAxis - N * dot(N, refAxis));
+    float3 B = normalize(cross(N, T));                      // ≈ −worldZ — matches prior basis
 
     // =========================================================================
     // DETAIL LAYER — bypass VT for close-up full-res DDS sampling
@@ -236,6 +297,17 @@ float4 main(PixelInput input) : SV_TARGET
             float2 matUV = float2(uv.x, 1.0f - uv.y) * vtMaterialTilingScale;
             float2 matDx = ddx(matUV);
             float2 matDy = ddy(matUV);
+
+            // Anti-tiling C: detail dual-frequency blend. Sample each material a 2nd time at
+            // a different (non-integer-ratio) scale and lerp by a low-freq mask, so the obvious
+            // base repeat is dissolved up close. Computed once; only the dominant material's
+            // color sample is doubled (guarded by atDetail), so cost stays bounded.
+            const float kDetailFreq2 = 0.41f;          // non-harmonic ratio → no re-aligned period
+            float2 matUV2 = matUV * kDetailFreq2;
+            float2 matDx2 = matDx * kDetailFreq2;
+            float2 matDy2 = matDy * kDetailFreq2;
+            half   detailMixT = (half)(0.25f + 0.5f *
+                TerrainDecal_FBM(worldXZc * 0.03f, 7.0f, 3)); // ~33 m blend mask, range [0.25,0.75]
 
             // Surface weights: layers 0-3 primary + layers 4-7 variants.
             // Layout matches VT CS: sw[sj] → material_lookup_index = biome*8 + sj
@@ -277,7 +349,14 @@ float4 main(PixelInput input) : SV_TARGET
             float bw[4] = { wb0, wb1, wb2, wb3 };
 
             half3 detail_color  = 0;
-            half2 detail_normal = half2(0.5h, 0.5h);
+            // MUST start at 0 (a weight accumulator, like detail_color), NOT 0.5. It is summed
+            // as detail_normal += w*n then divided by accum_normal below. Seeding it with the
+            // 0.5 "flat encoded normal" added a spurious +0.5/Σw bias, pushing the decoded RG
+            // toward ~1.0 → tsNormal.xy ≈ +1 → the shading normal was yanked hard toward a fixed
+            // world direction. With the sun high (~midday) NdotL on that tilted normal collapses,
+            // so the near field (where the detail layer is active) read pitch-black ("night"
+            // terrain) while the far field — VT normal only, no detail — stayed correctly lit.
+            half2 detail_normal = half2(0.0h, 0.0h);
             half  accum_color   = 0;
             half  accum_normal  = 0;
 
@@ -304,6 +383,12 @@ float4 main(PixelInput input) : SV_TARGET
                         Texture2D colTex = bindless_textures[
                             descriptor_index(mat.textures[BASECOLORMAP].texture_descriptor)];
                         half3 c = colTex.SampleGrad(sampler_linear_wrap, matUV, matDx, matDy).rgb;
+                        [branch]
+                        if (atDetail)
+                        {
+                            half3 c2 = colTex.SampleGrad(sampler_linear_wrap, matUV2, matDx2, matDy2).rgb;
+                            c = lerp(c, c2, detailMixT);
+                        }
                         detail_color = mad(w, c, detail_color);
                         accum_color += w;
                     }
@@ -340,35 +425,43 @@ float4 main(PixelInput input) : SV_TARGET
     // END DETAIL LAYER
     // =========================================================================
 
+    // Anti-tiling A: macro color variation over the (now combined) base albedo.
+    [branch]
+    if (atMacro)
+        albedo.rgb *= TerrainMacroTint(worldXZc);
+
     // =========================================================================
     // TERRAIN DECAL OVERLAY  (noise-masked texture spots, e.g. moss patches)
-    //  - noise from terrainUV → C0-continuous across LOD morph seams
+    //  - noise from CENTERED world XZ → C0-continuous across LOD seams + stable hash precision
     //  - SampleGrad with the decal's OWN UV gradients → correct mip (no VT-LOD reuse)
     //  - fwidth-based analytic AA on the mask edge → no shimmer at distance
-    //  - unit-length FBM gradients (ShaderInterop_TerrainDecal.h) → even spot amplitude
+    //  - tiling LINKED to material tile (tileScale × materialWorldTile) → scales with the ground
     // =========================================================================
     [branch]
-    if (layerCount > 0)
+    if (layerCount > 0 && atDecals)
     {
         float globalSeed = float(noiseSeed) * 0.0073f;
 
-        // Terrain world span: maps [0,1] terrainUV → world meters. Reused for the FBM
-        // mask and for the decal tiling UV (both must share the same continuous space).
+        // Terrain world span maps [0,1] terrainUV → world meters; (worldUVdx,worldUVdy) is the
+        // screen-space gradient of world XZ. We drive both the FBM mask and the decal tiling UV
+        // from CENTERED world XZ (worldXZc) instead of terrainUV*span: worldXZc is small and
+        // symmetric (±half-extent) so the FBM gradient hash keeps float32 precision at the map
+        // edges — fixes the blocky "hard-cut" spots that shifted with the camera far from origin.
         float2 worldSpan = float2(terrainWorldSizeX, terrainWorldSizeZ);
-        float2 worldUV   = input.terrainUV * worldSpan;
-
-        // Screen-space gradients of the world UV (duvdx/duvdy already computed for the VT
-        // LOD). These drive SampleGrad → the decal samples its OWN correct mip instead of
-        // reusing the unrelated VT LOD, which selected a wrong mip and aliased at distance.
-        float2 worldUVdx = duvdx * worldSpan;
+        float2 worldUVdx = duvdx * worldSpan; // == d(worldXZ)/dscreen (worldXZ = terrainUV*span + const)
         float2 worldUVdy = duvdy * worldSpan;
+
+        // Task 3: decal tiling is now LINKED to the terrain material tiling (like the snow PS),
+        // so it follows the MATERIAL TILING slider live. materialWorldTile = world meters per
+        // material repeat; each layer's tileScale is a multiple of it (1.0 = same as ground).
+        float materialWorldTile = terrainWorldSizeX / max(vtMaterialTilingScale, 1.0f);
 
         for (uint dl = 0; dl < layerCount; dl++)
         {
             TerrainDecalLayer layer = layers[dl];
 
-            // FBM in world space (via terrainUV) — C0-continuous across LOD morph seams.
-            float2 noiseCoord = worldUV * layer.noiseFrequency;
+            // FBM in centered world space — C0-continuous across LOD morph seams.
+            float2 noiseCoord = worldXZc * layer.noiseFrequency;
             float  noiseVal   = TerrainDecal_FBM(noiseCoord, globalSeed + layer.noiseSeedOffset, noiseOctaves);
 
             // Analytic edge AA: never let the threshold band fall below one pixel of noise
@@ -394,8 +487,9 @@ float4 main(PixelInput input) : SV_TARGET
                 continue;
 
             // Decal tiling UV + its own screen-space gradients (mip via SampleGrad).
-            float  invTile = 1.0f / max(layer.worldTileSize, 0.01f);
-            float2 decalUV = worldUV   * invTile;
+            // tileScale is relative to the material tile (task 3), so decals scale with the ground.
+            float  invTile = 1.0f / max(materialWorldTile * layer.tileScale, 0.01f);
+            float2 decalUV = worldXZc  * invTile;
             float2 decalDx = worldUVdx * invTile;
             float2 decalDy = worldUVdy * invTile;
 
@@ -522,30 +616,26 @@ float4 main(PixelInput input) : SV_TARGET
     // END ORE OVERLAY
     // =========================================================================
 
-    // Decode tangent-space normal from BC5 (RG only)
+    // Decode tangent-space normal from BC5 (RG only). TBN basis (N,T,B) was built
+    // up front (before the detail layer) and shared with the parallax mapping.
     float3 tsNormal = normalize(float3(
         float(normalSample.r) * 2.0 - 1.0,
         float(normalSample.g) * 2.0 - 1.0,
         1.0));
 
-    float3 N = normalize(input.normal);
-
-    // Build TBN from UV-space derivatives — correct for any projection/LOD
-    float3 dp_dx  = ddx_fine(input.worldPos);
-    float3 dp_dy  = ddy_fine(input.worldPos);
-    float2 duv_dx = ddx_fine(input.terrainUV);
-    float2 duv_dy = ddy_fine(input.terrainUV);
-    float  det    = duv_dx.x * duv_dy.y - duv_dx.y * duv_dy.x;
-    float  invDet = rcp(abs(det) + 1e-7);
-    float3 T = normalize(invDet * ( duv_dy.y * dp_dx - duv_dx.y * dp_dy));
-    float3 B = normalize(invDet * (-duv_dy.x * dp_dx + duv_dx.x * dp_dy));
-    // Gram-Schmidt orthogonalize against vertex normal
-    T = normalize(T - N * dot(T, N));
-    B = normalize(B - N * dot(B, N));
-    [flatten]
-    if (dot(cross(T, B), N) < 0.0) B = -B;
-
     float3 worldN = normalize(tsNormal.x * T + tsNormal.y * B + tsNormal.z * N);
+
+    // Hemisphere clamp: never let the normal-mapped bump tilt worldN below the geometric
+    // surface horizon. On steep slopes the tangent-space normal can push worldN under the
+    // face plane (dot(worldN, N) < 0); with the sun high (midday) NdotL then flips negative,
+    // saturates to 0 and the slope reads pitch-black ("night" terrain) while objects beside
+    // it stay lit. Re-project any below-horizon normal back onto the geometric tangent plane
+    // — the bump direction is preserved but the surface can never face away from its own
+    // geometry. No-op on flat ground and on bumps that stay above the horizon.
+    float NdotGeom = dot(worldN, N);
+    [flatten]
+    if (NdotGeom < 0.0)
+        worldN = normalize(worldN - N * NdotGeom);
 
     // =========================================================================
     // TERRAIN DIAGNOSTIC VISUALIZATION
@@ -555,6 +645,9 @@ float4 main(PixelInput input) : SV_TARGET
     // Mode  3 NORMALS     — world-space normal as RGB
     // Mode  4 AO          — GREEN=1.0 (correct), RED=0.0 (occlusion black — suspect)
     // Mode  5 ROUGHNESS   — RED=rough, BLUE=smooth
+    // Mode  6 METALNESS   — grayscale: WHITE=metallic(1), BLACK=dielectric(0); terrain expected ~black
+    // Mode  7 VT_LOD      — virtual-texture LOD heatmap (BLUE=lod0 close, GREEN=mid, RED=far);
+    //                       flicker/oscillation of these colors up close = LOD popping → mip shimmer
     // Mode  8 LIGHTING_ALL   — white albedo + all lighting
     // Mode  9 AMBIENT_ONLY   — white albedo + indirect/ambient only
     // Mode 10 DIRECT_ONLY    — white albedo + direct lights only
@@ -564,7 +657,7 @@ float4 main(PixelInput input) : SV_TARGET
     // Mode 14 NO_AMBIENT     — real textures + direct light only
     // =========================================================================
     [branch]
-    if (terrainDiagMode >= 1 && terrainDiagMode <= 5)
+    if (terrainDiagMode >= 1 && terrainDiagMode <= 7)
     {
         if (terrainDiagMode == 1)
             return float4(albedo.rgb, 1.0h);
@@ -590,6 +683,25 @@ float4 main(PixelInput input) : SV_TARGET
         {
             float rough = float(surfaceSamp.g); // G=roughness in VT bake layout
             return float4(rough, 0.0, 1.0 - rough, 1.0); // RED=rough, BLUE=smooth
+        }
+
+        if (terrainDiagMode == 6)
+        {
+            float metal = float(surfaceSamp.b); // B=metalness in VT bake layout
+            return float4(metal, metal, metal, 1.0); // WHITE=metallic, BLACK=dielectric
+        }
+
+        if (terrainDiagMode == 7)
+        {
+            // VT LOD heatmap — visualizes the BIASED `vtLod` actually requested/sampled
+            // (vtLod = clamp(lod + vtLodBias, ...)), so the live VT LOD BIAS slider shifts
+            // the heatmap in real time. (Was unbiased `lod` → slider had no visible effect.)
+            float maxLod = (float)(vtMaxNonPackedLod + SVT_PACKED_MIP_COUNT);
+            float t = saturate(vtLod / max(maxLod, 1.0f));
+            float3 c = (t < 0.5f)
+                ? lerp(float3(0, 0, 1), float3(0, 1, 0), t * 2.0f)        // blue→green (close→mid)
+                : lerp(float3(0, 1, 0), float3(1, 0, 0), (t - 0.5f) * 2.0f); // green→red (mid→far)
+            return float4(c, 1.0);
         }
 
         return float4(1, 0, 1, 1); // magenta: unknown mode id
@@ -635,6 +747,23 @@ float4 main(PixelInput input) : SV_TARGET
     surf.N         = normalize(lerp(surf.N, input.normal, wetness * 0.5f));
     surf.roughness = lerp(surf.roughness, 0.02f, wetness);
     surf.albedo    = lerp(surf.albedo, dot(surf.albedo, 0.33) * 0.3f, wetness * 0.6f);
+
+    // =========================================================================
+    // GEOMETRIC SPECULAR ANTI-ALIASING (Kaplanyan/Tokuyoshi NDF filtering)
+    // Converts sub-pixel shading-normal variance into extra roughness to suppress
+    // genuine specular shimmer from normal-map minification at mid distance. (The
+    // close-up "black band" flicker was a separate bug — unstable TBN from
+    // near-degenerate terrainUV derivatives — now fixed by the world-axis TBN above.)
+    // Roughness-only: never softens the normal, so surface detail is preserved.
+    // =========================================================================
+    {
+        float3 dNdx     = ddx_fine((float3)surf.N);
+        float3 dNdy     = ddy_fine((float3)surf.N);
+        float  variance = dot(dNdx, dNdx) + dot(dNdy, dNdy);
+        float  rough2   = (float)surf.roughness * (float)surf.roughness;
+        float  kernel   = min(0.5f * variance, 0.18f);     // max added roughness²
+        surf.roughness  = (half)sqrt(saturate(rough2 + kernel));
+    }
 
     surf.update(); // computes NdotV, R, F
 

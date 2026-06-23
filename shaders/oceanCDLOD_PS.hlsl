@@ -347,7 +347,10 @@ float4 main(OceanPixelInput input) : SV_TARGET
 
     float4 result = float4(finalColor, alpha);
 
-    // ── Sea ice — freeze locally at oceanFreezePoint (e.g. -20°C), smooth boundary ──
+    // ── Sea ice — drifting floes (NOT a solid sheet) ──
+    // Freeze locally at oceanFreezePoint, then break the cover into FLOES via a slow large-scale
+    // noise mask so open-water "leads" remain between ice patches — unlike the dynamic-water ice
+    // (lakes), which freezes solid. Colder water (freeze→1) grows the coverage toward a closed sheet.
     [branch]
     if (oceanTempFieldValid != 0)
     {
@@ -356,10 +359,22 @@ float4 main(OceanPixelInput input) : SV_TARGET
         [branch]
         if (freeze > 0.001)
         {
-            float4 ice = ComputeIceSurface(input.worldPos, V, input.pos.xy, input.uv,
-                                           pixelDepth, freeze,
-                                           oceanFresnelPower, oceanReflectionStrength, oceanSpecularPower);
-            result = lerp(result, ice, freeze);
+            // Two-scale, slowly-advected floe mask: large slabs + ragged edges.
+            float2 fc       = input.worldPos.xz;
+            float  drift    = oceanTime * 0.01;
+            float  floeN    = fbm(fc * 0.012 + drift, 4) * 0.7
+                            + fbm(fc * 0.045 - drift, 3) * 0.3;
+            // Threshold drops as it gets colder → more/closing ice; soft ragged floe edges.
+            float  floeMask = smoothstep(0.40, 0.60, floeN + freeze * 0.30);
+            float  effFreeze = freeze * floeMask;
+            [branch]
+            if (effFreeze > 0.001)
+            {
+                float4 ice = ComputeIceSurface(input.worldPos, V, input.pos.xy, input.uv,
+                                               pixelDepth, effFreeze,
+                                               oceanFresnelPower, oceanReflectionStrength, oceanSpecularPower);
+                result = lerp(result, ice, effFreeze);
+            }
         }
     }
 

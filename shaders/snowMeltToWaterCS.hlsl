@@ -26,7 +26,9 @@ void main(uint3 DTid : SV_DispatchThreadID)
     if (cellTemp <= 0.0f)
         return;
 
-    const float tempFactor = cellTemp / 10.0f;
+    // Same linear melt curve as snowSimulationCS (base 0.1 at 0 C, +1 per 10 C) so the snow
+    // removed by the simulation matches the water fed here.
+    const float tempFactor = 0.1f + cellTemp / 10.0f;
     const float melt = min(snow.snowHeight, push.meltRate * push.deltaTime * tempFactor);
 
     if (melt <= 0.0f)

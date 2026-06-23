@@ -64,15 +64,15 @@ struct SnowParams
     int    snowHeightTextureIndex;
     int    snowFlowTextureIndex;
     int    terrainDepthTextureIndex;
-    float  cbPad0;
+    float  oceanActive;
     uint   biomeType;
     float  textureTiling;
     int    albedoTextureIndex;
     int    normalTextureIndex;
     int    surfaceMapTextureIndex;
     int    displacementTextureIndex;
-    float  texPad0;
-    float  texPad1;
+    float  oceanLevelY;
+    float  maxBrightness;
 };
 
 static const SnowParams snow = {
@@ -89,15 +89,15 @@ static const SnowParams snow = {
     snowHeightTextureIndex,
     snowFlowTextureIndex,
     terrainDepthTextureIndex,
-    cbPad0,
+    oceanActive,
     biomeType,
     textureTiling,
     albedoTextureIndex,
     normalTextureIndex,
     surfaceMapTextureIndex,
     displacementTextureIndex,
-    texPad0,
-    texPad1
+    oceanLevelY,
+    maxBrightness
 };
 
 // ============================================================================
