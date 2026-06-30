@@ -4,6 +4,8 @@
 #include "wiHelper.h"
 #include "wiTextureHelper.h"
 #include "wiProfiler.h"
+#include "wiBacklog.h"
+#include <string>
 
 using namespace wi::graphics;
 using namespace wi::enums;
@@ -1034,6 +1036,57 @@ namespace wi
 
 			device->RenderPassEnd(cmd);
 
+			// ───────────────────────────────────────────────────────────────────
+			// CUSTOM CDLOD TERRAIN DEPTH-PREPASS  (terrain / [later] snow)
+			// The CDLOD terrain is drawn fully custom in the MAIN color pass (after the opaque
+			// scene), so it was ABSENT from this Z-prepass. Every screen-space effect computed
+			// next from rtLinearDepth (HBAO/SSAO/MSAO, SSR, SSGI, VXGI) then treated the terrain
+			// pixels as "background" → it integrated occlusion/GI against the building silhouette
+			// over far depth, producing black AO bands exactly where the cast shadow meets the
+			// ground. Injecting terrain depth HERE — before the compute-effects list that derives
+			// rtLinearDepth — makes all of them correct. Depth-only; LoadOp::LOAD keeps the opaque
+			// prepass depth, and the terrain is GREATER-tested so standard objects still occlude it.
+			//
+			// The per-frame CDLOD node buffer must be uploaded BEFORE this draw (and before the
+			// main terrain draw), so the prepare callback is invoked here, in the prepass command
+			// list, instead of in the later main-pass list (its old slot now only runs as a
+			// fallback when the prepass callback is not registered).
+			if (cdlodTerrainPrepassCallback)
+			{
+				if (cdlodTerrainPrepareCallback)
+				{
+					cdlodTerrainPrepareCallback(cmd); // wetmap sim + UploadCDLODBuffers (outside renderpass)
+				}
+
+				RenderPassImage rp_terrainZ[] = {
+					RenderPassImage::DepthStencil(
+						&depthBuffer_Main,
+						RenderPassImage::LoadOp::LOAD,
+						RenderPassImage::StoreOp::STORE,
+						ResourceState::DEPTHSTENCIL,
+						ResourceState::DEPTHSTENCIL,
+						ResourceState::DEPTHSTENCIL
+					),
+				};
+				device->RenderPassBegin(rp_terrainZ, arraysize(rp_terrainZ), cmd);
+
+				Rect scissor_tz = GetScissorInternalResolution();
+				device->BindScissorRects(1, &scissor_tz, cmd);
+
+				Viewport vp_tz;
+				vp_tz.width = (float)depthBuffer_Main.GetDesc().width;
+				vp_tz.height = (float)depthBuffer_Main.GetDesc().height;
+				vp_tz.min_depth = 0;
+				vp_tz.max_depth = 1;
+				device->BindViewports(1, &vp_tz, cmd);
+
+				device->EventBegin("CDLOD Terrain Z-prepass", cmd);
+				cdlodTerrainPrepassCallback(cmd);
+				device->EventEnd(cmd);
+
+				device->RenderPassEnd(cmd);
+			}
+
 		});
 
 		// Main camera compute effects:
@@ -1255,17 +1308,10 @@ namespace wi
 		}
 
 
-		// MODIFY
-		if (getShadowsEnabled() && cdlodTerrainShadowCallback)
-		{
-			cmd = device->BeginCommandList();
-			wi::jobsystem::Execute(ctx, [this, cmd](wi::jobsystem::JobArgs args) {
-				wi::renderer::BindCommonResources(cmd);
-				wi::renderer::BindCameraCB(*camera, camera_previous, camera_reflection, cmd);
-				cdlodTerrainShadowCallback(cmd);
-			});
-		}
-		// MODIFY
+		// MODIFY: terrain shadow casting moved INTO wi::renderer::DrawShadowmaps (per directional
+		// cascade, via SetCDLODTerrainShadowCallback). The old block here ran in its own command list
+		// AFTER the shadow pass with the MAIN camera bound and no shadow render target, so it could
+		// never write the cascades — removed.
 		if (wi::renderer::GetVXGIEnabled() && getSceneUpdateEnabled())
 		{
 			cmd = device->BeginCommandList();
@@ -1620,7 +1666,10 @@ namespace wi
 				ResourceState::DEPTHSTENCIL
 			);
 
-			if (cdlodTerrainPrepareCallback)
+			// Fallback only: when the depth-prepass callback is active the CDLOD buffers are
+			// already uploaded earlier (in the Z-prepass command list), so don't upload twice
+			// (would double-step the wetmap sim). Upload here only if the prepass path is off.
+			if (cdlodTerrainPrepareCallback && !cdlodTerrainPrepassCallback)
 			{
 				cdlodTerrainPrepareCallback(cmd);
 			}
@@ -1865,6 +1914,24 @@ namespace wi
 
 		if (getAOEnabled())
 		{
+			// [AO DIAG] Trace the active AO mode once per change. NOTE: all of these read
+			// rtLinearDepth, which Visibility_Prepare reconstructs from the primitiveID buffer —
+			// so the custom CDLOD terrain (no primitiveID) is NOT represented in the AO input;
+			// terrain pixels get the building silhouette halo, not real ground occlusion.
+			{
+				static int s_lastAOMode = -999;
+				const int aoMode = (int)getAO();
+				if (aoMode != s_lastAOMode)
+				{
+					s_lastAOMode = aoMode;
+					const char* aoNames[] = { "DISABLED", "SSAO", "HBAO", "MSAO", "RTAO" };
+					const char* nm = (aoMode >= 0 && aoMode <= 4) ? aoNames[aoMode] : "?";
+					wi::backlog::post(std::string("[RenderPath3D::RenderAO] mode=") + nm +
+						" power=" + std::to_string(getAOPower()) +
+						" range=" + std::to_string(getAORange()) +
+						" -> rtAO (input rtLinearDepth is primitiveID-derived; custom terrain NOT included)");
+				}
+			}
 			switch (getAO())
 			{
 			case AO_SSAO:

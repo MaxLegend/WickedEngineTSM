@@ -2,6 +2,12 @@
 // citizens_cS.hlsl - Compute shader for citizen position animation
 // Moves citizen instances along their cached road paths each frame
 // =============================================================================
+// [LEGACY / CONSERVED] Used ONLY by the population/flow backend (FlowManager +
+// CitizensGPU::UpdateGPU). The new INDIVIDUAL backend (AgentManager) evaluates each
+// agent's position on CPU and uploads final instances via UpdateInstancesDirect, so
+// this compute shader is NOT dispatched when SOCREP_CITIZENS_INDIVIDUAL=1. The vertex/
+// pixel shaders (citizens_vS/pS) are shared by both backends. See CLAUDE_CITIZENS.md.
+// =============================================================================
 
 #include "globals.hlsli"
 #include "ShaderInterop_Citizens.h"

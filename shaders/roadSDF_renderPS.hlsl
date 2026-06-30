@@ -228,22 +228,25 @@ float4 main(PixelInput input) : SV_TARGET
     float3x3 TBN = float3x3(T, B, N_geom);
 
     // =========================================================================
-    // 6b. JUNCTION BLEND (jb) — Plan B
+    // 6b. JUNCTION BLEND (jb) — DIRECTIONAL SDF patch
     //
-    // The per-segment UV (U1 = arc-length, V1 = lateral) is C0 only WITHIN one road, so
-    // at real junctions (3+ roads) the nearest-segment assignment flips between texels and
-    // the UV swirls. The CS bakes a disk (jb 0..1) around every graph node of degree >= 3
-    // into outputSDF2.R — driven by topology, so degree-2 end-to-end joins stay untouched.
-    //
-    // Inside the disk (jb→1) we: crossfade asphalt to a continuous WORLD-space UV (kills the
-    // swirl), drop lane markings, force flat asphalt zoning. (Ground / slice-0 only.)
+    // The per-segment UV (U1 = arc-length, V1 = lateral) is C0 only WITHIN one road, so at
+    // real junctions (3+ roads) the nearest-segment assignment flips between texels and the
+    // UV swirls. The CS bakes a disk (jb 0..1) around every junction node into outputSDF2.R,
+    // plus a ROAD-ALIGNED coordinate (G = along-road m, B = across-road m) anchored at the
+    // node. Inside the disk we crossfade asphalt to a tiling driven by THAT coordinate, so
+    // the grain runs ALONG the road through the crossing (a directional patch, not a planar
+    // world-space stamp), drop lane markings, and force flat asphalt zoning. (Slice-0 only.)
     // =========================================================================
-    float jb = 0.0f;
+    float  jb     = 0.0f;
+    float2 jUV    = float2(0.0f, 0.0f); // road-aligned junction coordinate (along, across) in metres
     [branch]
     if (junctionTexIdx >= 0 && sliceIdx == 0)
     {
         Texture2D<float4> junctionTex = bindless_textures[descriptor_index(junctionTexIdx)];
-        jb = saturate(junctionTex.SampleLevel(sampler_linear_clamp, saturate(sdfUV), 0).r);
+        float4 js = junctionTex.SampleLevel(sampler_linear_clamp, saturate(sdfUV), 0);
+        jb  = saturate(js.r);
+        jUV = js.gb;
     }
 
     // =========================================================================
@@ -333,11 +336,15 @@ float4 main(PixelInput input) : SV_TARGET
         // Per-type buffer path: separate texture per road type
         Texture2D<float4> albedoTex = bindless_textures[descriptor_index(perTypeAlbedoIdx)];
         float3 sampled = albedoTex.Sample(sampler_objectshader, float4(roadUV1, 0, 0)).rgb;
-        // Junction disk: blend to continuous world-space asphalt (no UV swirl there).
+        // Junction disk: crossfade to a DIRECTIONAL patch — asphalt tiled by the baked
+        // road-aligned coordinate (jUV = along/across in metres) so the grain runs ALONG the
+        // road through the crossing instead of swirling. jUV is smooth within an arm (no frac),
+        // so plain Sample mips cleanly; only the thin medial seam between arms blurs slightly.
         [branch]
         if (jb > 0.01f)
         {
-            float3 ws = albedoTex.Sample(sampler_objectshader, float4(worldPos.xz * texScale * 0.3f, 0, 0)).rgb;
+            float2 dirUV = jUV * texScale * 0.3f; // same density as the old crossfade, road-aligned
+            float3 ws = albedoTex.Sample(sampler_objectshader, float4(dirUV, 0, 0)).rgb;
             sampled   = lerp(sampled, ws, jb);
         }
         albedo = sampled                                  * asphaltMask
@@ -349,12 +356,13 @@ float4 main(PixelInput input) : SV_TARGET
         // Fallback: BASECOLORMAP loaded by ApplyRoadTextures() — used when per-type buffer isn't ready yet
         float3 sampled = (float3)material.textures[BASECOLORMAP].Sample(
             sampler_objectshader, float4(roadUV1, 0, 0)).rgb;
-        // Junction disk: blend to continuous world-space asphalt (no UV swirl there).
+        // Junction disk: crossfade to the DIRECTIONAL patch (road-aligned jUV tiling).
         [branch]
         if (jb > 0.01f)
         {
+            float2 dirUV = jUV * texScale;
             float3 ws = (float3)material.textures[BASECOLORMAP].Sample(
-                sampler_objectshader, float4(worldPos.xz * texScale, 0, 0)).rgb;
+                sampler_objectshader, float4(dirUV, 0, 0)).rgb;
             sampled   = lerp(sampled, ws, jb);
         }
         albedo = sampled                                  * asphaltMask
@@ -563,10 +571,10 @@ float4 main(PixelInput input) : SV_TARGET
     if (debugMode == ROAD_DEBUG_UV_LANE_TILE)
     {
         // Show the EFFECTIVE per-lane UV: inside the junction disk (jb) the swirling
-        // per-segment tile is replaced by the continuous world-space tile actually used
-        // for asphalt — so a clean junction reads as a clean grid here too.
+        // per-segment tile is replaced by the DIRECTIONAL road-aligned tile (jUV) actually
+        // used for asphalt — so a clean junction reads as a clean grid aligned to the road.
         float2 tile = (jb > 0.5f)
-                    ? frac(worldPos.xz * texScale)
+                    ? frac(jUV * texScale)
                     : float2(frac(V1 * (float)laneCount), frac(U1 * texScale));
         return saturateMediump(float4(tile.x, tile.y, jb, roadMask)); // B = junction blend
     }

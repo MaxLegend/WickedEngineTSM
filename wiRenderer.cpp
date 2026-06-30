@@ -5392,6 +5392,13 @@ void UpdateRenderData(
 	void SetCustomTerrainGPUCallback(CustomTerrainGPUCallback callback)
 	{
 		s_customTerrainGPUCallback = callback;
+	}
+
+	static CDLODTerrainShadowCallback s_cdlodTerrainShadowCallback = nullptr;
+
+	void SetCDLODTerrainShadowCallback(CDLODTerrainShadowCallback callback)
+	{
+		s_cdlodTerrainShadowCallback = callback;
 	}// MODIFY
 void UpdateRenderDataAsync(
 	const Visibility& vis,
@@ -6806,6 +6813,38 @@ void DrawShadowmaps(
 			//	RenderMeshes(vis, renderQueue, RENDERPASS_SHADOW, FILTER_OPAQUE, cmd, 0, cascade_count); // ORIGINAL
 				RenderMeshes(vis, renderQueue, RENDERPASS_SHADOW, FILTER_OPAQUE, cmd, DRAWSCENE_TESSELLATION, cascade_count);
 				RenderMeshes(vis, renderQueue_transparent, RENDERPASS_SHADOW, FILTER_TRANSPARENT | FILTER_WATER, cmd, 0, cascade_count);
+			}
+
+			// MODIFY: cast the custom CDLOD terrain into every directional cascade. The terrain is
+			// drawn fully outside the ECS (no ObjectComponent), so RenderMeshes above never includes
+			// it — without this, sculpted hills cast no shadow. One depth-only draw per cascade: bind
+			// that cascade's matrix as camera[0] (the terrain shadow VS reads GetCamera().view_projection)
+			// with the MAIN-camera eye in .position so the CDLOD morph matches the visible terrain mesh,
+			// plus that cascade's single viewport/scissor. Runs inside the active shadow-atlas render pass.
+			if (s_cdlodTerrainShadowCallback)
+			{
+				for (uint32_t cascade = 0; cascade < cascade_count; ++cascade)
+				{
+					CameraCB tcb;
+					tcb.init();
+					XMStoreFloat4x4(&tcb.cameras[0].view_projection, shcams[cascade].view_projection);
+					tcb.cameras[0].position = vis.camera->Eye;
+					tcb.cameras[0].output_index = 0;
+					tcb.cameras[0].options = SHADERCAMERA_OPTION_ORTHO;
+					device->BindDynamicConstantBuffer(tcb, CBSLOT_RENDERER_CAMERA, cmd);
+
+					Viewport vp;
+					vp.top_left_x = float(shadow_rect.x + cascade * shadow_rect.w);
+					vp.top_left_y = float(shadow_rect.y);
+					vp.width  = float(shadow_rect.w);
+					vp.height = float(shadow_rect.h);
+					device->BindViewports(1, &vp, cmd);
+					Rect scissor;
+					scissor.from_viewport(vp);
+					device->BindScissorRects(1, &scissor, cmd);
+
+					s_cdlodTerrainShadowCallback(cmd);
+				}
 			}
 
 			if (!vis.visibleHairs.empty())

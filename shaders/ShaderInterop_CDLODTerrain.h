@@ -51,6 +51,17 @@ CBUFFER(CDLODTerrainCB, CBSLOT_CDLOD_TERRAIN)
     int    terrainDiagMode;            // 0=off; 1=albedo_raw; 2=albedo_src; 3=normals; 4=ao; 5=roughness; 6=metalness; 7=vt_lod; 8-14=lighting modes
     float  vtLodBias;                  // virtual-texture sampling/feedback LOD bias (mips coarser; 0=off). Runtime slider.
 
+    // --- Parallax Occlusion Mapping (detail layer) ---
+    float  terrainParallaxScale;       // POM depth scale in material-UV-tile units (0 = disabled). Runtime slider.
+    uint   terrainParallaxLayers;      // POM raymarch step count (e.g. 24); clamped in shader.
+
+    // Cast-shadow lift: fraction of the BLOCKED directional sun added back into the sun's
+    // cast shadow on the ground (0 = true-black cast shadow, 1 = cast shadow fully relit).
+    // Compensates the missing VXGI/bounce fill on non-voxelized terrain so ground cast
+    // shadows stay PALER than a building's self-shadowed wall. Runtime slider.
+    float  terrainCastShadowLift;
+    float  _padParallax;
+
 };
 
 #endif // WI_SHADERINTEROP_CDLOD_TERRAIN_H

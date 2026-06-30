@@ -358,6 +358,7 @@ namespace wi
 		std::function<void(wi::graphics::CommandList)> cdlodTerrainRenderCallback;
 		std::function<void(wi::graphics::CommandList)> cdlodTerrainShadowCallback;
 		std::function<void(wi::graphics::CommandList)> cdlodTerrainPrepareCallback; // buffer uploads before RenderPass
+		std::function<void(wi::graphics::CommandList)> cdlodTerrainPrepassCallback; // depth-only into depthBuffer_Main, in the Z-prepass (so AO/SSGI/SSR/VXGI see the terrain)
 
 		// MODIFY - Terrain decal overlay rendering callbacks
 		std::function<void(wi::graphics::CommandList)> terrainDecalPrepareCallback;  // PrepareFrame + UpdateMasks

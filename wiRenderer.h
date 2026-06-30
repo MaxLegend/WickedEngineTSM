@@ -109,6 +109,13 @@ namespace wi::renderer
 	// MODIFY
 	using CustomTerrainGPUCallback = std::function<void(graphics::CommandList)>;
 	void SetCustomTerrainGPUCallback(CustomTerrainGPUCallback callback);
+	// Custom CDLOD terrain shadow caster. Invoked from inside DrawShadowmaps ONCE PER
+	// directional cascade, with that cascade's matrix bound as the camera CB (cameras[0])
+	// and its single viewport/scissor set, inside the shadow-atlas render pass. The terrain
+	// is drawn fully custom (no ObjectComponent) so it is invisible to RenderMeshes — this
+	// lets sculpted hills cast real cascade shadows. The callback must draw depth-only.
+	using CDLODTerrainShadowCallback = std::function<void(graphics::CommandList)>;
+	void SetCDLODTerrainShadowCallback(CDLODTerrainShadowCallback callback);
 	// MODIFY
 	bool LoadShader(
 		wi::graphics::ShaderStage stage,

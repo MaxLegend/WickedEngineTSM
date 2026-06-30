@@ -236,6 +236,11 @@ CloudPSOut main(CloudVSOut input)
     // never crushed to black under heavy darkening.
     scatter *= lerp(1.0, 0.85, skyDarkening);
 
+    // Global brightness scale: lowers the cloud's contribution to the HDR scene
+    // (and therefore to bloom / auto-exposure) without changing how it occludes the
+    // sky (alpha stays). Driven by clouds.json "brightness".
+    scatter *= cloudBrightness;
+
     output.color = float4(scatter, alpha); // premultiplied
     return output;
 }

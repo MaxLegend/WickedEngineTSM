@@ -196,9 +196,36 @@ albedo = pow(max(albedo, 0.001), 2.2);
 
     float NdotL = saturate(dot(N, sunDir));
 
+    // ── Cascade shadow (so buildings/trees cast real shadows onto snow) ──
+    // Snow does its own forward lighting and previously never sampled the shadow map, so it was
+    // ALWAYS fully lit — cast shadows simply did not appear on snow. Sample the directional cascade
+    // manually, exactly like waterSurfacePS. shadowTerm modulates only the SUN (direct) terms;
+    // ambient + fresnel rim stay unshadowed so shadowed snow is skylit, not black.
+    float snowShadow = 1.0;
+    [loop]
+    for (uint lightIdx = directional_lights().first_item();
+              lightIdx < directional_lights().end_item(); ++lightIdx)
+    {
+        ShaderEntity light = load_entity(lightIdx);
+        if (!light.IsCastingShadow()) continue;
+        [loop]
+        for (min16uint cascade = 0; cascade < light.GetShadowCascadeCount(); ++cascade)
+        {
+            const float4x4 casc_proj = load_entitymatrix(light.GetMatrixIndex() + cascade);
+            float3 spos = mul(casc_proj, float4(input.worldPos, 1.0)).xyz;
+            float3 suv  = clipspace_to_uv(spos);
+            if (is_saturated(suv))
+            {
+                snowShadow = (float)shadow_2D(light, spos.z, suv.xy, cascade, uint2(input.pos.xy)).x;
+                break;
+            }
+        }
+        break;
+    }
+
     // Diffuse — reduced wrap lighting to avoid self-illumination in shadow
     // Original (NdotL * 0.7 + 0.3) gave 30% brightness even in full shadow
-    float3 diffuse = baseColor * sunColor * (NdotL * 0.35) * ao;
+    float3 diffuse = baseColor * sunColor * (NdotL * 0.35) * ao * snowShadow;
 
     // Ambient from environment — reduced contribution to match waterSurfacePS approach
     // GetAmbient() already includes flat ambient (GetAmbientColor), so no extra offset needed
@@ -208,7 +235,7 @@ albedo = pow(max(albedo, 0.001), 2.2);
     float3 H       = normalize(sunDir + V);
     float  NdotH   = saturate(dot(N, H));
     float  specPow = max(2.0, (1.0 - roughness) * snow.specularPower);
-    float3 specular = sunColor * pow(NdotH, specPow) * (1.0 - roughness) * (1.0 - metalness) * 0.15;
+    float3 specular = sunColor * pow(NdotH, specPow) * (1.0 - roughness) * (1.0 - metalness) * 0.15 * snowShadow;
 
     // Fresnel rim brightening — reduced to avoid polygon-edge glow / overexposure
     float fresnel = pow(1.0 - saturate(dot(N, V)), snow.fresnelPower);

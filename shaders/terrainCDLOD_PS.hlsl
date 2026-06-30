@@ -149,6 +149,54 @@ half4 SampleVT_Stochastic(Texture2D<half4> atlas, float2 uv, float tilingScale, 
 }
 
 // ============================================================================
+// PARALLAX OCCLUSION MAPPING (terrain detail layer)
+// Pipeline stage: Pixel Shader. Raymarches the DOMINANT material's displacement
+// map along the tangent-space view ray and returns a UV offset that shifts ALL
+// detail samples, faking geometric depth without tessellation. Only the dominant
+// (highest-weight) material is marched — blended neighbours ride the same offset,
+// so cost stays bounded regardless of how many materials overlap in the pixel.
+// disp map convention: white = high surface (height in [0,1]); depth = 1 - height.
+// ============================================================================
+float2 TerrainPOM(Texture2D dispTex, float2 baseUV, float2 dx, float2 dy,
+                  float3 viewTS, float heightScale, uint maxLayers)
+{
+    // Step count scales with grazing angle: head-on (|NdotV|→1) needs few steps,
+    // grazing (→0) needs many to avoid stair-stepping. viewTS.z == NdotV.
+    float nz        = max(abs(viewTS.z), 1e-3f);
+    float layersMin = max(4.0f, (float)maxLayers * 0.25f);
+    float numLayers = lerp((float)maxLayers, layersMin, saturate(nz));
+    float layerDepth = 1.0f / numLayers;
+
+    // Total UV travel from surface (depth 0) to depth 1 along the view ray.
+    float2 P       = (viewTS.xy / nz) * heightScale;
+    float2 deltaUV = P / numLayers;
+
+    float  curDepth = 0.0f;
+    float2 curUV    = baseUV;
+    float  curH     = 1.0f - dispTex.SampleGrad(sampler_linear_wrap, curUV, dx, dy).r;
+
+    // Steep-parallax march: walk the ray until it sinks below the heightfield.
+    // Fixed upper bound (compiler-friendly); curDepth>=curH is the real exit.
+    [loop]
+    for (uint i = 0; i < 64u; ++i)
+    {
+        if (curDepth >= curH) break;
+        curUV    -= deltaUV;
+        curH      = 1.0f - dispTex.SampleGrad(sampler_linear_wrap, curUV, dx, dy).r;
+        curDepth += layerDepth;
+    }
+
+    // Occlusion interpolation between the last two steps → smooth intersection.
+    float2 prevUV  = curUV + deltaUV;
+    float  afterD  = curH - curDepth;
+    float  beforeD = (1.0f - dispTex.SampleGrad(sampler_linear_wrap, prevUV, dx, dy).r)
+                     - curDepth + layerDepth;
+    float  w       = afterD / max(afterD - beforeD, 1e-5f);
+    float2 finalUV = lerp(curUV, prevUV, saturate(w));
+    return finalUV - baseUV;
+}
+
+// ============================================================================
 // Anti-tiling A: macro color variation. Multiplies the tiled albedo by two
 // low-frequency FBM fields (brightness + warm/cool hue). The repeat PATTERN
 // stays, but the large-scale uniform tint that makes the eye lock onto the
@@ -347,6 +395,47 @@ float4 main(PixelInput input) : SV_TARGET
             }
 
             float bw[4] = { wb0, wb1, wb2, wb3 };
+
+            // -----------------------------------------------------------------
+            // Parallax Occlusion Mapping: offset the detail UVs by the DOMINANT
+            // material's displacement depth. Runs once per pixel (single march),
+            // faded out with the detail layer so it never pops at the far seam.
+            // -----------------------------------------------------------------
+            [branch]
+            if (terrainParallaxScale > 0.0001f)
+            {
+                // Dominant (biome × surface) material = the one carrying the depth.
+                float bestW = 0.0f; uint bestMat = 0u; bool haveBest = false;
+                [unroll] for (uint pbi = 0; pbi < 4; ++pbi)
+                {
+                    [branch] if (bw[pbi] < 0.002f) continue;
+                    [unroll] for (uint psj = 0; psj < 8; ++psj)
+                    {
+                        float pw = bw[pbi] * sw[psj];
+                        if (pw > bestW) { bestW = pw; bestMat = pbi * 8u + psj; haveBest = true; }
+                    }
+                }
+
+                [branch]
+                if (haveBest)
+                {
+                    uint pmIdx = matBuf.Load(vtDetailMaterialBufOffset + bestMat * 4u);
+                    ShaderMaterial pmat = load_material(pmIdx);
+                    [branch]
+                    if (pmat.textures[DISPLACEMENTMAP].IsValid())
+                    {
+                        Texture2D pdisp = bindless_textures[
+                            descriptor_index(pmat.textures[DISPLACEMENTMAP].texture_descriptor)];
+                        float3 Vw  = normalize(GetCamera().position - input.worldPos);
+                        float3 Vts = float3(dot(Vw, T), dot(Vw, B), dot(Vw, N));
+                        float  pScale = terrainParallaxScale * detailFade; // fade with detail
+                        float2 pOff = TerrainPOM(pdisp, matUV, matDx, matDy,
+                                                 Vts, pScale, terrainParallaxLayers);
+                        matUV  += pOff;
+                        matUV2  = matUV * kDetailFreq2; // keep dual-freq sample aligned
+                    }
+                }
+            }
 
             half3 detail_color  = 0;
             // MUST start at 0 (a weight accumulator, like detail_color), NOT 0.5. It is summed
@@ -767,19 +856,95 @@ float4 main(PixelInput input) : SV_TARGET
 
     surf.update(); // computes NdotV, R, F
 
-    // SSAO — multiply texture AO by screen-space AO before lighting
+    // Screen-space AO — FLOORED for terrain.
+    // rtLinearDepth (what SSAO/HBAO/MSAO/RTAO read) is reconstructed from the primitiveID
+    // visibility buffer in Visibility_Prepare (wiRenderer.cpp), which does NOT contain the custom
+    // CDLOD terrain (no primitiveID). So the AO sampled at terrain pixels is the building's
+    // SILHOUETTE HALO over "background", not real ground occlusion — and at full strength (HBAO
+    // worst) it crushes the ground's ambient to pitch black inside the cast shadow, far darker than
+    // the building's own (AO≈1) self-shadow. The depth-prepass cannot fix this (it feeds the
+    // hardware depth, not the primitiveID-derived rtLinearDepth). Floor it so this bogus AO can only
+    // softly dim the ground, never blacken it → the (bright) ground stays lighter than the grey wall
+    // in shadow, as it physically should. kTerrainAOFloor=1.0 fully disables it; 0.75 keeps a soft
+    // contact darkening. Texture/baked AO (surfaceSamp.r, valid for terrain) is unaffected.
     [branch]
     if (camera.texture_ao_index >= 0)
     {
-        surf.occlusion *= bindless_textures_half4[descriptor_index(camera.texture_ao_index)]
+        const half kTerrainAOFloor = 0.75h;
+        half screenAO = bindless_textures_half4[descriptor_index(camera.texture_ao_index)]
             .SampleLevel(sampler_linear_clamp, surf.screenUV, 0).r;
+        surf.occlusion *= max(screenAO, kTerrainAOFloor);
     }
 
+    // Sky ambient (skylight fill). Captured BEFORE TiledLighting so it can be restored as a
+    // floor afterwards. Root cause of "pitch-black cast shadows on terrain while the building's
+    // own self-shadow stays much lighter": with VXGI enabled, the opaque path in TiledLighting
+    // (shadingHF.hlsli) REPLACES indirect.diffuse outright with the screen-space VXGI diffuse
+    // buffer — and unlike Surfel GI there is NO cell-validity guard on it. For this terrain that
+    // buffer is ~0: the CDLOD terrain is drawn fully custom while its ECS mesh is SetRenderable
+    // (false), so it is never voxelized → the cone trace finds no injected radiance at the ground.
+    // That left every cascade-shadowed terrain pixel with near-zero ambient → black, whereas
+    // voxelized buildings keep their VXGI fill (hence the asymmetry the user saw). It also explains
+    // why the AO slider did nothing here: AO only SCALES ambient in ApplyLighting, but ambient was
+    // being REPLACED by ~0, not scaled.
+    half3 skyAmbient = GetAmbient(surf.N);
+
     Lighting lighting;
-    lighting.create(0, 0, GetAmbient(surf.N), 0);
+    lighting.create(0, 0, skyAmbient, 0);
 
     // Full tiled lighting: directional + point + spot lights, environment probes
     TiledLighting(surf, lighting, GetFlatTileIndex(surf.pixel));
+
+    // Sky-ambient floor: VXGI/GI may only ADD bounce to the terrain, never darken it below the
+    // open-sky skylight. max() is a no-op when VXGI is off (indirect.diffuse already == skyAmbient)
+    // and where VXGI legitimately returns more bounce; it only rescues the occluded/non-voxelized
+    // case. AO/SSAO is still applied to this floor in ApplyLighting, so the AO slider works again.
+    lighting.indirect.diffuse = max(lighting.indirect.diffuse, skyAmbient);
+
+    // =========================================================================
+    // CAST-SHADOW LIFT — make the sun's cast shadow on the ground PALER than a
+    // building's self-shadow (artistic + physical fix).
+    // TiledLighting already multiplied the sun by the cascade shadow, so a pixel
+    // inside a building's cast shadow keeps ONLY skyAmbient. A building's own
+    // shaded wall, however, also receives VXGI/SSGI/probe bounce (it is voxelized;
+    // the CDLOD terrain is not) → the wall reads lighter than the ground shadow,
+    // which looks wrong (real cast shadows are softer, lit by sky + bounce).
+    // Re-sample the directional cascade ourselves (mirrors snowSurfacePS) and add
+    // back a configurable fraction of the BLOCKED sun ONLY where the pixel is in
+    // shadow (shadowTerm<1) and faces the sun. Lit ground (shadowTerm==1) is
+    // untouched, so highlights never wash out; the building is never touched.
+    // =========================================================================
+    [branch]
+    if (terrainCastShadowLift > 0.001f)
+    {
+        half NdotL = (half)saturate(dot(surf.N, (float3)GetSunDirection()));
+        [branch]
+        if (NdotL > 0.0h)
+        {
+            // Manual directional cascade shadow: 1 = fully lit, 0 = fully shadowed.
+            float shadowTerm = 1.0;
+            [loop]
+            for (uint li = directional_lights().first_item(); li < directional_lights().end_item(); ++li)
+            {
+                ShaderEntity light = load_entity(li);
+                if (!light.IsCastingShadow()) continue;
+                [loop]
+                for (min16uint c = 0; c < light.GetShadowCascadeCount(); ++c)
+                {
+                    float3 spos = mul(load_entitymatrix(light.GetMatrixIndex() + c), float4(surf.P, 1.0)).xyz;
+                    float3 suv  = clipspace_to_uv(spos);
+                    if (is_saturated(suv))
+                    {
+                        shadowTerm = (float)shadow_2D(light, spos.z, suv.xy, c, surf.pixel).x;
+                        break;
+                    }
+                }
+                break;
+            }
+            // Add back the blocked sun fraction as fill (sun-tinted, like bounce would be).
+            lighting.direct.diffuse += GetSunColor() * NdotL * (half)((1.0f - shadowTerm) * terrainCastShadowLift);
+        }
+    }
 
     // Diagnostic: zero lighting components for isolation modes
     [branch] if (terrainDiagMode == 9)

@@ -56,7 +56,7 @@ CBUFFER(CloudRenderParams, CBSLOT_RENDERER_CLOUDS)
     float  skyDarkening;        // 0..1 overcast dimming (matches scene lighting)
     float  lightStepCount;      // steps toward the sun for cheap self-shadow
     float  ambientStrength;     // sky ambient contribution
-    float  cloudPad0;
+    float  cloudBrightness;     // final scatter scale — lowers how much clouds add to HDR (bloom/exposure)
 };
 
 #endif // SHADERINTEROP_CLOUDS_H

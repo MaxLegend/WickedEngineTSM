@@ -110,12 +110,14 @@ float4 CalculateSegmentSDF(float2 worldXZ,
                            float startY,   float endY,
                            float ctrl1Y,   float ctrl2Y,
                            float halfWidth, float curveStrength,
-                           out float longitudinalExt)
+                           out float longitudinalExt,
+                           out float2 tangentXZ)
 {
     float minDist;
     float bestT;
     float signedLateral = 0.0f;
     longitudinalExt = 0.0f;
+    tangentXZ = float2(1, 0); // unit road direction at the closest point (for junction blend)
 
     if (curveStrength < 0.01f)
     {
@@ -129,6 +131,7 @@ float4 CalculateSegmentSDF(float2 worldXZ,
         segDir           = (segLen > 0.001f) ? segDir / segLen : float2(1, 0);
         float2 perpDir   = float2(-segDir.y, segDir.x);
         signedLateral    = dot(worldXZ - closestPt, perpDir);
+        tangentXZ        = segDir;
     }
     else
     {
@@ -171,6 +174,7 @@ float4 CalculateSegmentSDF(float2 worldXZ,
 
         float2 toP    = worldXZ - closestPt;
         signedLateral = dot(toP, perpDir);
+        tangentXZ     = tanDir;
 
         // End-cap region: bestT clamped to a true segment endpoint → the longitudinal
         // component of toP would otherwise be discarded (U pins to a constant, V fans out
@@ -253,6 +257,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
     uint  bestLaneCount = 1u;
     float bestLaneWidth = 3.0f;   // total road width for best master segment
     float bestType      = 0.0f;
+    float2 bestTangent  = float2(1, 0); // road direction of the attribute-owning segment (junction blend)
 
     for (uint i = 0; i < push.segmentCount; ++i)
     {
@@ -295,11 +300,12 @@ void main(uint3 DTid : SV_DispatchThreadID)
             float halfWidth = data2.x * 0.5f;  // total road half-width
             float laneWidth = data2.x;          // total road width stored in data2.x for master
 
-            float segLongExt;
+            float  segLongExt;
+            float2 segTangent;
             float4 result = CalculateSegmentSDF(
                 worldXZ, startXZ, endXZ, ctrl1XZ, ctrl2XZ,
                 startY, endY, ctrl1Y, ctrl2Y,
-                halfWidth, curveStrength, segLongExt
+                halfWidth, curveStrength, segLongExt, segTangent
             );
 
             float segDist   = result.x;
@@ -352,6 +358,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
                 bestLaneCount = lnCount;
                 bestLaneWidth = laneWidth;
                 bestType      = roadType;
+                bestTangent   = segTangent;
             }
         }
 
@@ -381,12 +388,16 @@ void main(uint3 DTid : SV_DispatchThreadID)
     );
 
     // =========================================================================
-    // Junction blend field (outputSDF2.R) — 0..1 disk around each real junction node
-    // (degree >= 3, from the road graph). Inside the disk the per-segment UV is
-    // incoherent (the swirl), so the PS crossfades asphalt to a continuous world-space
-    // UV and drops lane markings there. Driven by GRAPH TOPOLOGY, not road proximity,
-    // so degree-2 end-to-end joins / continuations are left untouched. Slice-0 only.
-    //   R = jb (junction blend 0..1)
+    // Junction blend field (outputSDF2) — DIRECTIONAL patch baked in the SDF.
+    //
+    // A 0..1 disk around each real junction node (degree >= 3, from the road graph) marks
+    // where the per-segment UV is incoherent (the swirl). Instead of a planar world-space
+    // crossfade ("spots"), we also bake a ROAD-ALIGNED coordinate: the nearest road's
+    // tangent (bestTangent) defines along/across axes, anchored at the nearest junction
+    // node, so the PS can texture the disk with asphalt whose grain runs ALONG the road —
+    // a directional patch through the crossing, with no CPU geometry. Anchoring at the node
+    // (not absolute worldXZ) keeps the coordinate stable so it never amplifies into a swirl.
+    //   R = jb (0..1) ; G = along-road metres ; B = across-road metres
     // Gated by bestMinDist < kMaxJunctionReach so off-road texels skip the node loop.
     // =========================================================================
     if (slice == 0u)
@@ -396,9 +407,11 @@ void main(uint3 DTid : SV_DispatchThreadID)
         const float kJunctionFeatherMul = 0.80f; // feathered fade band (× maxRoadWidth)
         // → jb=1 within (1-0.5)*W of the node, fading to 0 at 1.0*W (W = widest road).
 
-        float jb = 0.0f;
+        float  jb         = 0.0f;
+        float2 nearNodeXZ = worldXZ;  // anchor of the road-aligned coordinate (nearest junction)
         if (bestMinDist < kMaxJunctionReach)
         {
+            float bestNodeDist = 1e9f;
             for (uint n = 0u; n < push.nodeCount; ++n)
             {
                 RoadNodeData nd = nodeBuffer[n];
@@ -408,8 +421,16 @@ void main(uint3 DTid : SV_DispatchThreadID)
                 float  feath  = max(maxW * kJunctionFeatherMul, 0.5f);
                 float  dNode  = distance(worldXZ, nodeXZ);
                 jb = max(jb, 1.0f - smoothstep(R - feath, R, dNode));
+                if (dNode < bestNodeDist) { bestNodeDist = dNode; nearNodeXZ = nodeXZ; }
             }
         }
-        outputSDF2[texelId] = float4(jb, 0.0f, 0.0f, 0.0f);
+
+        // Road-aligned local coordinate at the nearest junction (along = bestTangent).
+        float2 dir   = bestTangent;
+        float2 perp  = float2(-dir.y, dir.x);
+        float2 rel   = worldXZ - nearNodeXZ;
+        float  along = dot(rel, dir);
+        float  acrs  = dot(rel, perp);
+        outputSDF2[texelId] = float4(jb, along, acrs, 0.0f);
     }
 }

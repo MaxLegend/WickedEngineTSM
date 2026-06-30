@@ -168,6 +168,12 @@ float4 main(PSInput psin) : SV_TARGET
 	if (col.a < 0.002f)
 		discard;
 
+	// Keep the overlay from "contributing to lighting": clamping the color to LDR
+	// (<=1) stops bright primitives / additive rims from feeding the HDR bloom &
+	// auto-exposure. Enable contributeLighting to let them bloom again.
+	if (push.contributeLighting == 0u)
+		col.rgb = saturate(col.rgb);
+
 	// premultiply for both ALPHA (src=ONE, dst=INV_SRC_ALPHA) and ADDITIVE (src=ONE, dst=ONE)
 	col.rgb *= col.a;
 	return col;

@@ -28,8 +28,8 @@
 // Push constants — 16 bytes (limit 48)
 struct SocVizPushConstants
 {
-	float time;          // seconds, wraps at 3600
-	float globalOpacity; // master fade for the whole overlay
-	uint  padA;
+	float time;               // seconds, wraps at 3600
+	float globalOpacity;      // master fade for the whole overlay
+	uint  contributeLighting; // 0 = clamp output to LDR (no bloom/exposure contribution); 1 = full HDR
 	uint  padB;
 };

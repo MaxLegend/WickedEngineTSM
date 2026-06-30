@@ -48,6 +48,78 @@ struct CitizensRenderPushConstants
     int instanceOffset;       // added to SV_InstanceID (per-type draw base; API-portable)
 };
 
+// =============================================================================
+// GPU citizen SIMULATION (individual backend, SOCREP_CITIZENS_GPU_SIM=1).
+// One persistent AgentGPU per citizen lives on the GPU; three compute passes per
+// frame advance/evaluate/cull/compact, and rendering is one DrawInstancedIndirect
+// per visual type. Scales to millions (paths are shared, so the path buffer stays
+// small). See CLAUDE_CITIZENS.md §0.
+// =============================================================================
+
+#define CITIZEN_VISUAL_TYPE_COUNT 8   // must match VISUAL_TYPE_COUNT (CitizensGPU.h)
+
+// AgentGPU.flags bits
+#define CITIZEN_AGENT_ACTIVE 1u   // participates in the sim (has a path to walk)
+#define CITIZEN_AGENT_GOING  2u   // current path heads TO the destination (staffing-present test)
+#define CITIZEN_AGENT_LOOP   4u   // wander/test walker: frac() progress, always visible (never "arrives")
+
+// Persistent per-agent GPU state (64 bytes). CPU writes only on decision changes.
+struct AgentGPU
+{
+    uint  pathNodeOffset;   // into the path-node buffer
+    uint  pathNodeCount;    // tessellated node count for this agent's path
+    float pathTotalLength;  // meters
+    float progress;         // 0..1 along the path (advanced + clamped/wrapped by the sim)
+    // -----
+    float speed;            // m/s
+    float lateralOffset;    // sideways offset from the path centerline
+    uint  visualType;       // 0..4 model/category
+    uint  flags;            // CITIZEN_AGENT_*
+    // -----
+    int   workplaceIndex;   // -1 = none; else index into the workplace-present counter buffer
+    float posX, posY, posZ; // world position (written by sim; used for LOD + scatter)
+    // -----
+    float heading;          // yaw radians (written by sim)
+    uint  seed;             // stable variation seed
+    float pad0, pad1;       // pad to 64 bytes
+};
+
+// Indirect draw args per visual type (matches D3D12 DrawInstanced indirect layout).
+struct CitizenDrawArgs
+{
+    uint vertexCountPerInstance;
+    uint instanceCount;
+    uint startVertexLocation;
+    uint startInstanceLocation;
+};
+
+// Push constants for the sim pass (max 48 bytes = 12 x 4).
+struct CitizensGpuSimPushConstants
+{
+    uint  agentCount;
+    float deltaTime;
+    float timeScale;
+    float heightOffset;
+    float camX, camY, camZ;   // camera eye (LOD distance origin)
+    float lodFarDist;         // render-cull distance (0 = no cull)
+    uint  workplaceCount;     // bounds for the staffing counter
+    float pad0, pad1;
+};
+
+// Push constants for the scatter pass.
+struct CitizensScatterPushConstants
+{
+    uint agentCount;
+    uint pad0, pad1, pad2;
+};
+
+// Push constants for the indirect render path (VS adds the GPU-computed per-type base).
+struct CitizensGpuRenderPushConstants
+{
+    int  albedoTextureIndex;  // bindless SRV index, or -1 for palette fallback
+    uint visualType;          // VS reads g_typeBase[visualType] for the instance base
+};
+
 #ifndef __cplusplus
 // HLSL helpers
 inline float3 PathNodePos(PathNodeGPU n) { return float3(n.posX, n.posY, n.posZ); }
