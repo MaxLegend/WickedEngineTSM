@@ -4,14 +4,16 @@
 // every pixel and composites the result over the scene. Coverage comes from
 // the compute-baked weather map; vertical shape + edge erosion are done here.
 //
-// OCCLUSION: the PS writes the cloud SLAB-ENTRY depth to SV_Depth and the PSO
-// depth-tests it (reversed-Z GREATER_EQUAL, no write) against depthBuffer_Main —
-// the only depth that contains the custom CDLOD terrain (the resolved
-// texture_depth copy is baked BEFORE the terrain pass, so it can't be used). A
-// cloud is therefore drawn only where its entry is nearer than the scene, so a
-// mountain in front correctly hides clouds behind it, while clouds in front of
-// terrain (seen from above the layer) still cover it. Output is premultiplied
-// (ONE / INV_SRC_ALPHA).
+// OCCLUSION (depth + height, camera-stable): the cloud march is CLAMPED to the scene
+// surface instead of discarded by a distance/height test. The PS samples the scene depth
+// (texture_depth = depthBuffer_Copy, which carries the custom CDLOD terrain via the
+// terrain Z-prepass + TerrainDepth_Patch), reconstructs the terrain distance, and marches
+// the slab only over the segment that is IN FRONT of the terrain (t1 = min(t1, sceneDist)).
+// Because the slab lives in a FIXED altitude band [cloudBottom, +thickness], the cloud deck
+// stays put on the mountain: a peak above the deck pokes out of the cloud sea (from above),
+// the band shrouds the mid-slopes, terrain below is clear — and the cloud line no longer
+// slides with the camera (that was the flaw of a nearer-AND-higher discard). Sky pixels
+// leave the full slab. Output is premultiplied (ONE / INV_SRC_ALPHA); no SV_Depth / HW test.
 // ============================================================================
 
 #include "globals.hlsli"
@@ -25,8 +27,7 @@ struct CloudVSOut
 
 struct CloudPSOut
 {
-    float4 color : SV_TARGET;
-    float  depth : SV_DEPTH;   // cloud slab-entry depth, tested vs depthBuffer_Main
+    float4 color : SV_TARGET;  // premultiplied; terrain occlusion is done in-shader (no SV_Depth)
 };
 
 // --- cheap hash-based value noise (matches cloudWeatherCS) ------------------
@@ -104,7 +105,6 @@ CloudPSOut main(CloudVSOut input)
 {
     CloudPSOut output;
     output.color = float4(0, 0, 0, 0);
-    output.depth = 0.0;          // far (reversed-Z) — fails the test if we ever leak
 
     // Skip entirely if clouds are effectively absent.
     if (coverage < 0.005)
@@ -140,13 +140,20 @@ CloudPSOut main(CloudVSOut input)
     if (t1 <= 0.0 || t0 >= t1)
         discard;
 
-    // Cloud slab-entry depth in reversed-Z NDC, for the hardware depth test against
-    // depthBuffer_Main (the only depth holding the CDLOD terrain). Clouds whose entry
-    // is behind the scene geometry are rejected by the GREATER_EQUAL test.
+    // Clamp the cloud march to the terrain surface so the cloud only accumulates IN FRONT
+    // of the scene (see header). texture_depth carries the CDLOD terrain here (Z-prepass +
+    // TerrainDepth_Patch). This keeps the cloud deck at its fixed altitude band on the
+    // mountain, so the visible cloud line is stable as the camera moves up/down.
     {
-        float3 entryPos = ro + rd * t0;
-        float4 clipPos  = mul(GetCamera().view_projection, float4(entryPos, 1.0));
-        output.depth = saturate(clipPos.z / clipPos.w);
+        float sceneDepth = texture_depth.SampleLevel(sampler_point_clamp, input.uv, 0);
+        if (sceneDepth > 0.0) // reversed-Z: >0 = real geometry (terrain/opaque), 0 = sky
+        {
+            float3 scenePos  = reconstruct_position(input.uv, sceneDepth);
+            float  sceneDist = distance(ro, scenePos);
+            t1 = min(t1, sceneDist);   // never draw cloud behind the terrain surface
+            if (t0 >= t1)              // terrain fully in front of the slab -> no cloud here
+                discard;
+        }
     }
 
     int steps = max(stepCount, 8);

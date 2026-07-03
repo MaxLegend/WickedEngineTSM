@@ -1689,7 +1689,6 @@ struct alignas(16) TerrainVirtualTexturePush
 	int blendmap_texture;
 	uint blendmap_layers;
 	int output_texture;
-	float base_resolution_rcp;
 };
 struct VirtualTextureResidencyUpdateCB
 {

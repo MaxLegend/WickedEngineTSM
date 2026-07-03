@@ -1,8 +1,8 @@
 // ============================================================================
 // CLOUD VERTEX SHADER  (pipeline stage: VERTEX)
 // Emits a single fullscreen triangle at the far plane (reversed-Z: z=0). The PS
-// raymarches the cloud slab for every sky pixel. Depth test EQUAL-far masks the
-// pass to sky-only pixels (geometry depth != 0 -> early-z rejects).
+// raymarches the cloud slab for every pixel and does its own height-aware terrain
+// occlusion by sampling the scene depth (no hardware depth test on this pass).
 // ============================================================================
 
 #include "globals.hlsli"

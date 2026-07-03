@@ -122,7 +122,6 @@ static const uint IndirectDispatchArgsAlignment = 4u;
 #define CBSLOT_CDLOD_TERRAIN				    7
 #define CBSLOT_RENDERER_OCEAN_SURFACE           8
 #define CBSLOT_TERRAIN_DECAL                    9
-//#define CBSLOT_TERRAIN_DECAL_MASK               10
 #define CBSLOT_ORE_OVERLAY                      10
 #define CBSLOT_RENDERER_CLOUDS                  11
 
