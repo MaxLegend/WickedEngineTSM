@@ -83,40 +83,11 @@ struct RoadSDFPushConstants
     float2 worldOrigin;       // 8  — world-space XZ origin of chunk
     float2 worldScale;        // 8  — world-space XZ size of chunk
     uint   segmentCount;      // 4  — number of road segments
-    float  sminK;             // 4  — smooth-min radius (unused after refactor, kept for compat)
-    float  edgeSharpness;     // 4  — edge AA sharpness
     // Dirty-region partial update: packed texel coords — (x & 0xFFFF) | (z << 16)
     uint   dirtyRectMin;      // 4  — min corner of dirty rect (texel space)
     uint   dirtyRectMax;      // 4  — max corner of dirty rect (texel space, inclusive)
     uint   nodeCount;         // 4  — junction node count (degree>=3) for the junction blend
 };
-// Total: 48 bytes (max)
-
-// =============================================================================
-// Constant Buffer (for extended parameters)
-// =============================================================================
-
-#ifdef __cplusplus
-struct alignas(16) RoadSDFCB
-#else
-CBUFFER(RoadSDFCB, CBSLOT_ROADSDF)
-#endif
-{
-    float4 roadSDF_chunkBounds;
-    float4 roadSDF_debugColor;
-    float2 roadSDF_resolution;
-    float2 roadSDF_worldSize;
-    float  roadSDF_roadThickness;
-    float  roadSDF_textureScale;
-    float  roadSDF_sidewalkWidth;
-    float  roadSDF_curbHeight;
-    float4 roadSDF_asphaltColor;
-    float4 roadSDF_dirtColor;
-    float4 roadSDF_markingColor;
-    float  roadSDF_curbColor;
-    float  roadSDF_sidewalkColor;
-    float  roadSDF_wearAmount;
-    float  roadSDF_padding;  // bindless SRV index of the SDF texture (-1 = none)
-};
+// Total: 40 bytes (max 48)
 
 #endif // SHADERINTEROP_ROADSDF_H

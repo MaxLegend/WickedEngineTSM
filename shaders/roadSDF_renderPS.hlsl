@@ -677,7 +677,7 @@ float4 main(PixelInput input) : SV_TARGET
     // the cascade shadow, so a shadowed road keeps only skyAmbient → near-black next to the soft-grey
     // terrain beside it. Re-sample the directional cascade and add back a fraction of the BLOCKED sun
     // only where in shadow (shadowTerm<1) and facing the sun. Added AFTER kRoadDirectScale so the fill
-    // is not attenuated. (Constant for now; can be driven by terrain_cast_shadow_lift via RoadSDFCB.)
+    // is not attenuated. (Constant for now; could be driven by a GraphicsConfig value if needed.)
     const float kRoadCastShadowLift = 0.35f; // fraction of the BLOCKED sun added back as fill
     {
         half NdotL = (half)saturate(dot(surface.N, (float3)GetSunDirection()));
