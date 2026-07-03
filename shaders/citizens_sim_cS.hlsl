@@ -36,18 +36,29 @@ void main(uint3 dtid : SV_DispatchThreadID)
         return;
     }
 
-    const bool loop = (a.flags & CITIZEN_AGENT_LOOP) != 0u;
+    const bool loop     = (a.flags & CITIZEN_AGENT_LOOP)     != 0u;
+    const bool pingpong = (a.flags & CITIZEN_AGENT_PINGPONG) != 0u;
+    const bool cyclic   = loop || pingpong; // never "arrives", always visible
 
-    // --- Advance progress (clamp at arrival; wander/test walkers loop with frac) ---
+    // --- Advance progress. Test walkers frac-loop (teleport to start on wrap); leisure
+    //     wanderers ping-pong: a.progress runs 0..2 (0..1 out, 1..2 back) then wraps, so the
+    //     agent walks to the far/dead-end node and TURNS AROUND instead of teleporting home.
+    //     Commuters clamp at 1 (strict arrival). ---
     if (a.pathNodeCount >= 2u && a.pathTotalLength > 0.01f)
     {
         float d = (a.speed * push.deltaTime * push.timeScale) / a.pathTotalLength;
         a.progress += d;
-        a.progress = loop ? frac(a.progress) : min(a.progress, 1.0f);
+        if (pingpong)   a.progress = frac(a.progress * 0.5f) * 2.0f; // phase in [0,2)
+        else if (loop)  a.progress = frac(a.progress);
+        else            a.progress = min(a.progress, 1.0f);
     }
 
+    // Reflect the ping-pong phase onto [0,1] path progress; the return leg walks backward.
+    bool returning = pingpong && (a.progress > 1.0f);
+    float pathProgress = returning ? (2.0f - a.progress) : a.progress;
+
     // --- Evaluate position + direction along the tessellated (linear) path ---
-    float  targetDist = a.progress * a.pathTotalLength;
+    float  targetDist = pathProgress * a.pathTotalLength;
     uint   off = a.pathNodeOffset;
     uint   cnt = a.pathNodeCount;
     float3 pos = PathNodePos(g_pathNodes[off]);
@@ -69,6 +80,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
         }
     }
 
+    if (returning) dir = -dir; // walking back → face the way we came
+
     float3 right = normalize(float3(-dir.z, 0.0f, dir.x));
     pos += right * a.lateralOffset;
     pos.y += push.heightOffset;
@@ -76,14 +89,15 @@ void main(uint3 dtid : SV_DispatchThreadID)
     a.posX = pos.x; a.posY = pos.y; a.posZ = pos.z;
     a.heading = atan2(dir.x, dir.z);
 
-    // --- Staffing: present at the workplace when GOING and arrived (progress == 1) ---
-    const bool arrived = (!loop) && (a.progress >= 0.999f);
+    // --- Staffing: present at the workplace when GOING and arrived (progress == 1). Cyclic
+    //     agents (test walkers / leisure wanderers) never arrive and never staff anything. ---
+    const bool arrived = (!cyclic) && (a.progress >= 0.999f);
     const bool going   = (a.flags & CITIZEN_AGENT_GOING) != 0u;
     if (arrived && going && a.workplaceIndex >= 0 && (uint)a.workplaceIndex < push.workplaceCount)
         InterlockedAdd(g_workplacePresent[a.workplaceIndex], 1u);
 
-    // --- Visibility: walking (looping agents always) + within LOD distance ---
-    bool visible = loop || (a.progress < 0.999f);
+    // --- Visibility: cyclic agents always; commuters until they arrive; then LOD distance ---
+    bool visible = cyclic || (a.progress < 0.999f);
     if (visible && push.lodFarDist > 0.0f)
     {
         float dx = pos.x - push.camX;

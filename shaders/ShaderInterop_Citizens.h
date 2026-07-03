@@ -59,9 +59,11 @@ struct CitizensRenderPushConstants
 #define CITIZEN_VISUAL_TYPE_COUNT 8   // must match VISUAL_TYPE_COUNT (CitizensGPU.h)
 
 // AgentGPU.flags bits
-#define CITIZEN_AGENT_ACTIVE 1u   // participates in the sim (has a path to walk)
-#define CITIZEN_AGENT_GOING  2u   // current path heads TO the destination (staffing-present test)
-#define CITIZEN_AGENT_LOOP   4u   // wander/test walker: frac() progress, always visible (never "arrives")
+#define CITIZEN_AGENT_ACTIVE   1u   // participates in the sim (has a path to walk)
+#define CITIZEN_AGENT_GOING    2u   // current path heads TO the destination (staffing-present test)
+#define CITIZEN_AGENT_LOOP     4u   // test walker: frac() progress, teleports to start on wrap, always visible
+#define CITIZEN_AGENT_PINGPONG 8u   // leisure wander: walks out to the far node then TURNS AROUND and walks
+                                    // back (reflected progress, heading flips), always visible, never "arrives"
 
 // Persistent per-agent GPU state (64 bytes). CPU writes only on decision changes.
 struct AgentGPU

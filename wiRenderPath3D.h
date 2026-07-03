@@ -131,6 +131,7 @@ namespace wi
 		wi::graphics::Texture depthBuffer_Reflection_resolved; // used for reflection, single sample
 		wi::graphics::Texture rtLinearDepth; // linear depth result + mipchain (max filter)
 		wi::graphics::Texture reprojectedDepth; // prev frame depth reprojected into current, and downsampled for meshlet occlusion culling
+		wi::graphics::Texture terrainDepthSnapshot; // depthBuffer_Main copy so the compute-queue visibility pipeline can see the custom CDLOD terrain (see TerrainDepth_Snapshot/TerrainDepth_Patch)
 
 		wi::graphics::Texture debugUAV; // debug UAV can be used by some shaders...
 		wi::renderer::TiledLightResources tiledLightResources;

@@ -141,6 +141,10 @@ bool DDGI_DEBUG_ENABLED = false;
 uint32_t DDGI_RAYCOUNT = 256u;
 float DDGI_BLEND_SPEED = 0.1f;
 float GI_BOOST = 1.0f;
+// Multiplier on the INDIRECT (ambient + GI) diffuse for ECS objects only (buildings/vehicles),
+// applied in objectHF.hlsli before ApplyLighting. <1 darkens polygons that receive no direct
+// sun → stronger object self-shadow. 1 = unchanged. Terrain has its own path (unaffected).
+float OBJECT_AMBIENT_SCALE = 1.0f;
 bool MESH_SHADER_ALLOWED = false;
 bool MESHLET_OCCLUSION_CULLING = false;
 std::atomic<size_t> SHADER_ERRORS{ 0 };
@@ -1154,6 +1158,8 @@ void LoadShaders()
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_VISIBILITY_RESOLVE_MSAA], "visibility_resolveCS_MSAA.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_VISIBILITY_SKY], "visibility_skyCS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_VISIBILITY_VELOCITY], "visibility_velocityCS.cso"); });
+	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_TERRAIN_DEPTH_SNAPSHOT], "terrainDepthSnapshotCS.cso"); });
+	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_TERRAIN_DEPTH_PATCH], "terrainDepthPatchCS.cso"); });
 
 	if (device->CheckCapability(GraphicsDeviceCapability::RAYTRACING))
 	{
@@ -4246,7 +4252,9 @@ void UpdatePerFrameData(
 		frameCB.vxgi.clipmaps[i].voxelSize = scene.vxgi.clipmaps[i].voxelsize;
 	}
 
-	frameCB.giboost_packed = wi::math::pack_half2(GetGIBoost(), 0);
+	// .x = GI boost (global), .y = per-object indirect-diffuse scale (object self-shadow strength,
+	// read by objectHF via GetObjectAmbientScale()). Reuses the previously-unused .y half slot.
+	frameCB.giboost_packed = wi::math::pack_half2(GetGIBoost(), GetObjectAmbientScale());
 
 	if (scene.weather.rain_amount > 0)
 	{
@@ -11907,6 +11915,113 @@ void Visibility_Velocity(
 	device->EventEnd(cmd);
 }
 
+void TerrainDepth_Snapshot(
+	const Texture& depthbuffer_main,
+	const Texture& output_snapshot,
+	CommandList cmd
+)
+{
+	device->EventBegin("TerrainDepth_Snapshot", cmd);
+	auto range = wi::profiler::BeginRangeGPU("TerrainDepth_Snapshot", cmd);
+
+	BindCommonResources(cmd);
+
+	// Same-queue round trip: depthBuffer_Main goes DEPTHSTENCIL -> SHADER_RESOURCE_COMPUTE ->
+	// DEPTHSTENCIL entirely within this call, on whatever queue the caller's cmd belongs to
+	// (the graphics queue, right after the terrain Z-prepass). No other queue ever needs to
+	// know this happened.
+	device->Barrier(GPUBarrier::Image(&depthbuffer_main, ResourceState::DEPTHSTENCIL, ResourceState::SHADER_RESOURCE_COMPUTE), cmd);
+	device->Barrier(GPUBarrier::Image(&output_snapshot, output_snapshot.desc.layout, ResourceState::UNORDERED_ACCESS), cmd);
+
+	device->BindResource(&depthbuffer_main, 0, cmd);
+	device->BindComputeShader(&shaders[CSTYPE_TERRAIN_DEPTH_SNAPSHOT], cmd);
+	device->BindUAV(&output_snapshot, 0, cmd);
+	device->Dispatch(
+		(depthbuffer_main.desc.width + 7u) / 8u,
+		(depthbuffer_main.desc.height + 7u) / 8u,
+		1,
+		cmd
+	);
+
+	device->Barrier(GPUBarrier::Image(&output_snapshot, ResourceState::UNORDERED_ACCESS, output_snapshot.desc.layout), cmd);
+	device->Barrier(GPUBarrier::Image(&depthbuffer_main, ResourceState::SHADER_RESOURCE_COMPUTE, ResourceState::DEPTHSTENCIL), cmd);
+
+	wi::profiler::EndRange(range);
+	device->EventEnd(cmd);
+}
+
+void TerrainDepth_Patch(
+	const VisibilityResources& res,
+	const Texture& terrain_depth_snapshot,
+	CommandList cmd
+)
+{
+	device->EventBegin("TerrainDepth_Patch", cmd);
+	auto range = wi::profiler::BeginRangeGPU("TerrainDepth_Patch", cmd);
+
+	BindCommonResources(cmd);
+
+	device->BindResource(&terrain_depth_snapshot, 0, cmd);
+
+	GPUResource unbind;
+
+	if (res.depthbuffer)
+	{
+		device->BindUAV(res.depthbuffer, 3, cmd, 0);
+		device->BindUAV(res.depthbuffer, 4, cmd, 1);
+		device->BindUAV(res.depthbuffer, 5, cmd, 2);
+		device->BindUAV(res.depthbuffer, 6, cmd, 3);
+		device->BindUAV(res.depthbuffer, 7, cmd, 4);
+		device->Barrier(GPUBarrier::Image(res.depthbuffer, res.depthbuffer->desc.layout, ResourceState::UNORDERED_ACCESS), cmd);
+	}
+	else
+	{
+		device->BindUAV(&unbind, 3, cmd);
+		device->BindUAV(&unbind, 4, cmd);
+		device->BindUAV(&unbind, 5, cmd);
+		device->BindUAV(&unbind, 6, cmd);
+		device->BindUAV(&unbind, 7, cmd);
+	}
+
+	if (res.lineardepth)
+	{
+		device->BindUAV(res.lineardepth, 8, cmd, 0);
+		device->BindUAV(res.lineardepth, 9, cmd, 1);
+		device->BindUAV(res.lineardepth, 10, cmd, 2);
+		device->BindUAV(res.lineardepth, 11, cmd, 3);
+		device->BindUAV(res.lineardepth, 12, cmd, 4);
+		device->Barrier(GPUBarrier::Image(res.lineardepth, res.lineardepth->desc.layout, ResourceState::UNORDERED_ACCESS), cmd);
+	}
+	else
+	{
+		device->BindUAV(&unbind, 8, cmd);
+		device->BindUAV(&unbind, 9, cmd);
+		device->BindUAV(&unbind, 10, cmd);
+		device->BindUAV(&unbind, 11, cmd);
+		device->BindUAV(&unbind, 12, cmd);
+	}
+
+	device->BindComputeShader(&shaders[CSTYPE_TERRAIN_DEPTH_PATCH], cmd);
+	device->Dispatch(
+		(terrain_depth_snapshot.desc.width + 7u) / 8u,
+		(terrain_depth_snapshot.desc.height + 7u) / 8u,
+		1,
+		cmd
+	);
+
+	if (res.depthbuffer)
+	{
+		device->Barrier(GPUBarrier::Image(res.depthbuffer, ResourceState::UNORDERED_ACCESS, res.depthbuffer->desc.layout), cmd);
+	}
+	if (res.lineardepth)
+	{
+		device->Barrier(GPUBarrier::Image(res.lineardepth, ResourceState::UNORDERED_ACCESS, res.lineardepth->desc.layout), cmd);
+	}
+
+	wi::profiler::EndRange(range);
+	device->EventEnd(cmd);
+}
+
 void CreateSurfelGIResources(SurfelGIResources& res, XMUINT2 resolution)
 {
 	TextureDesc desc;
@@ -19261,6 +19376,14 @@ void SetGIBoost(float value)
 float GetGIBoost()
 {
 	return GI_BOOST;
+}
+void SetObjectAmbientScale(float value)
+{
+	OBJECT_AMBIENT_SCALE = value;
+}
+float GetObjectAmbientScale()
+{
+	return OBJECT_AMBIENT_SCALE;
 }
 void SetMeshShaderAllowed(bool value)
 {

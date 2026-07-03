@@ -394,6 +394,12 @@ namespace wi::enums
 		CSTYPE_TERRAIN_VIRTUALTEXTURE_UPDATE_NORMALMAP,
 		CSTYPE_TERRAIN_VIRTUALTEXTURE_UPDATE_SURFACEMAP,
 		CSTYPE_TERRAIN_VIRTUALTEXTURE_UPDATE_EMISSIVEMAP,
+		// Custom CDLOD terrain is drawn outside the primitiveID visibility system, so it never
+		// contributes to rtLinearDepth/depthBuffer_Copy (Visibility_Prepare only decodes
+		// primitiveID). These two passes patch it in from depthBuffer_Main (which the terrain's
+		// own Z-prepass callback already writes correctly), so AO/SSR/SSGI see real terrain depth.
+		CSTYPE_TERRAIN_DEPTH_SNAPSHOT,
+		CSTYPE_TERRAIN_DEPTH_PATCH,
 		CSTYPE_MESHLET_PREPARE,
 		CSTYPE_IMPOSTOR_PREPARE,
 		CSTYPE_VIRTUALTEXTURE_TILEREQUESTS,

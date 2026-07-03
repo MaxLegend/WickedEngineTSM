@@ -3,7 +3,12 @@
 
 #ifdef TRANSPARENT
 #define TRANSPARENT_SHADOWMAP_SECONDARY_DEPTH_CHECK
-#else
+#elif !defined(DISABLE_CONTACT_SHADOW)
+// DISABLE_CONTACT_SHADOW: opt-out for shaders whose geometry never enters the Z-prepass /
+// primitiveID visibility buffer (e.g. roadSDF_renderPS). Screen-space contact shadows ray-march
+// the prepass depth buffer; a surface missing from it reads whatever is behind/under it there,
+// producing halo/inverted-shadow artifacts at nearby occluder silhouettes once contact shadows
+// are enabled. Cascade shadow receiving (TiledLighting's shadow_2D path) is unaffected.
 #define SHADOW_MASK_ENABLED
 #endif // TRANSPARENT
 
@@ -1056,6 +1061,19 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 		color.a = 1;
 	}
 #endif // WATER
+
+	// Object self-shadow: scale down the INDIRECT (ambient + GI bounce + SSGI) diffuse so polygons
+	// receiving no direct sun read darker (stronger self-shadow on buildings/vehicles). Only the
+	// indirect term is touched, so directly-lit faces are essentially unchanged while shaded faces —
+	// lit purely by indirect — darken by this factor. Skipped during envprobe capture so the baked
+	// environment isn't double-darkened. Terrain uses its own PS and is unaffected.
+#ifndef ENVMAPRENDERING
+	{
+		const half objAmbScale = GetObjectAmbientScale();
+		lighting.indirect.diffuse *= objAmbScale;
+		surface.ssgi             *= objAmbScale;
+	}
+#endif // ENVMAPRENDERING
 
 	ApplyLighting(surface, lighting, color);
 

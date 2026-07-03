@@ -20,6 +20,15 @@
 //   TRANSMISSIONMAP(7) = (reserved)
 // =============================================================================
 
+// The road's custom-shader PSO only registers RENDERPASS_MAIN (RoadSDFRenderer::Initialize) — it
+// never draws into the Z-prepass / primitiveID visibility buffer (same gap already worked around
+// below for SSAO/SSGI: "rtLinearDepth lacks it"). Screen-space contact shadows ray-march that same
+// prepass depth, so once "Contact Shadows" is enabled (GraphicsConfig::contact_shadows) the road
+// inherited a depth-mismatch artifact from objectHF.hlsli's SHADOW_MASK_ENABLED: bright/dark halo
+// rings exactly at nearby object silhouettes (cars/buildings/bridge pillars), looking like inverted
+// self-shadowing. Cascade shadow receiving (section 9's TiledLighting + manual lift) doesn't depend
+// on the prepass and is unaffected — only the screen-space contact term is opted out here.
+#define DISABLE_CONTACT_SHADOW
 #define OBJECTSHADER_LAYOUT_COMMON
 #include "objectHF.hlsli"
 #include "ShaderInterop_RoadSDF.h"
@@ -629,22 +638,81 @@ float4 main(PixelInput input) : SV_TARGET
 
     float2 ScreenCoord = surface.screenUV;
 
-    // SSAO — multiply texture AO by screen-space AO, same as standard objectHF pipeline
+    // SSAO — multiply texture AO by screen-space AO, same as standard objectHF pipeline.
+    // FLOORED like terrainCDLOD_PS: the road is a custom-shader object NOT in the primitiveID
+    // visibility buffer, so rtLinearDepth (what SSAO/HBAO read) lacks it → the sampled AO is the
+    // building-silhouette halo over "background", not real ground occlusion. At full strength it
+    // crushes the road's ambient to black inside a cast shadow. Floor it so the bogus AO can only
+    // softly dim, never blacken. Texture/baked AO (surface map .r, applied above) is unaffected.
     [branch]
     if (camera.texture_ao_index >= 0)
     {
-        surface.occlusion *= bindless_textures_half4[descriptor_index(camera.texture_ao_index)].SampleLevel(sampler_linear_clamp, ScreenCoord, 0).r;
+        const half kRoadAOFloor = 0.75h;
+        half screenAO = bindless_textures_half4[descriptor_index(camera.texture_ao_index)]
+                        .SampleLevel(sampler_linear_clamp, ScreenCoord, 0).r;
+        surface.occlusion *= max(screenAO, kRoadAOFloor);
     }
 
+    // Sky ambient (skylight fill) — captured BEFORE TiledLighting so it can be restored as a floor
+    // afterwards (mirrors terrainCDLOD_PS). With VXGI enabled, TiledLighting REPLACES indirect.diffuse
+    // with the screen-space VXGI buffer, which is ~0 for shadowed/under-building ground → black road.
+    half3 skyAmbient = GetAmbient(N_surface);
+
     Lighting lighting;
-    lighting.create(0, 0, GetAmbient(N_surface), 0);
+    lighting.create(0, 0, skyAmbient, 0);
 
     TiledLighting(surface, lighting, GetFlatTileIndex(surface.pixel));
+
+    // Sky-ambient floor: VXGI/GI may only ADD bounce, never darken below the open-sky skylight.
+    // No-op when VXGI is off (indirect.diffuse already == skyAmbient); rescues the occluded case.
+    lighting.indirect.diffuse = max(lighting.indirect.diffuse, skyAmbient);
 
     // Roads sit on top of terrain and catch too much direct light — attenuate slightly
     static const half kRoadDirectScale = 0.6h;
     lighting.direct.diffuse  *= kRoadDirectScale;
     lighting.direct.specular *= kRoadDirectScale;
+
+    // CAST-SHADOW LIFT — make the terrain's cast shadow (and the terrain self-shadow the road sits
+    // ~0.08 m on top of) PALER, matching terrainCDLOD_PS. TiledLighting already multiplied the sun by
+    // the cascade shadow, so a shadowed road keeps only skyAmbient → near-black next to the soft-grey
+    // terrain beside it. Re-sample the directional cascade and add back a fraction of the BLOCKED sun
+    // only where in shadow (shadowTerm<1) and facing the sun. Added AFTER kRoadDirectScale so the fill
+    // is not attenuated. (Constant for now; can be driven by terrain_cast_shadow_lift via RoadSDFCB.)
+    const float kRoadCastShadowLift = 0.35f; // fraction of the BLOCKED sun added back as fill
+    {
+        half NdotL = (half)saturate(dot(surface.N, (float3)GetSunDirection()));
+        [branch]
+        if (NdotL > 0.0h)
+        {
+            // Manual directional cascade shadow: 1 = fully lit, 0 = fully shadowed.
+            float shadowTerm = 1.0f;
+            [loop]
+            for (uint li = directional_lights().first_item(); li < directional_lights().end_item(); ++li)
+            {
+                ShaderEntity light = load_entity(li);
+                if (!light.IsCastingShadow()) continue;
+                [loop]
+                for (min16uint c = 0; c < light.GetShadowCascadeCount(); ++c)
+                {
+                    float3 spos = mul(load_entitymatrix(light.GetMatrixIndex() + c), float4(surface.P, 1.0)).xyz;
+                    float3 suv  = clipspace_to_uv(spos);
+                    if (is_saturated(suv))
+                    {
+                        shadowTerm = (float)shadow_2D(light, spos.z, suv.xy, c, surface.pixel).x;
+                        break;
+                    }
+                }
+                break;
+            }
+            // Add back a fraction of the BLOCKED sun as fill. Scaled by kRoadDirectScale so the fill
+            // is a fraction of the SAME (attenuated) sun the LIT road receives — otherwise the raw
+            // GetSunColor() fill (full strength, and possibly > TiledLighting's sun) overshoots the
+            // 0.6×-attenuated lit road and a cast shadow renders BRIGHTER than its surroundings
+            // (the "spotlight under the car"). With this, a shadowed pixel is always darker than lit.
+            lighting.direct.diffuse += GetSunColor() * NdotL
+                                     * (half)((1.0f - shadowTerm) * kRoadCastShadowLift) * kRoadDirectScale;
+        }
+    }
 
     // SSR — screen-space reflections into indirect specular
     [branch]

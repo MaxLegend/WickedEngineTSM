@@ -58,6 +58,7 @@ namespace wi
 		depthBuffer_Reflection = {};
 		rtLinearDepth = {};
 		reprojectedDepth = {};
+		terrainDepthSnapshot = {};
 
 		debugUAV = {};
 		tiledLightResources = {};
@@ -247,7 +248,11 @@ namespace wi
 			desc.sample_count = getMSAASampleCount();
 			desc.layout = ResourceState::DEPTHSTENCIL;
 			desc.format = wi::renderer::format_depthbuffer_main;
-			desc.bind_flags = BindFlag::DEPTH_STENCIL;
+			// SHADER_RESOURCE added for TerrainDepth_Snapshot (reads the depth plane once per
+			// frame, same-queue, right after the terrain Z-prepass — see wiRenderPath3D.cpp's
+			// Z-prepass job). format_depthbuffer_main already supports this combo elsewhere in
+			// this file (e.g. CameraComponent::RenderToTexture::depthstencil).
+			desc.bind_flags = BindFlag::DEPTH_STENCIL | BindFlag::SHADER_RESOURCE;
 			device->CreateTexture(&desc, nullptr, &depthBuffer_Main);
 			device->SetName(&depthBuffer_Main, "depthBuffer_Main");
 
@@ -293,6 +298,20 @@ namespace wi
 				subresource_index = device->CreateSubresource(&rtLinearDepth, SubresourceType::UAV, 0, 1, i, 1);
 				assert(subresource_index == i);
 			}
+		}
+		{
+			// See TerrainDepth_Snapshot/TerrainDepth_Patch: a plain readable/writable copy of
+			// depthBuffer_Main's depth plane, single mip (the patch pass derives its own 5-mip
+			// downsample from this when writing into depthBuffer_Copy/rtLinearDepth).
+			TextureDesc desc;
+			desc.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS;
+			desc.format = Format::R32_FLOAT;
+			desc.width = internalResolution.x;
+			desc.height = internalResolution.y;
+			desc.mip_levels = 1;
+			desc.layout = ResourceState::SHADER_RESOURCE_COMPUTE;
+			device->CreateTexture(&desc, nullptr, &terrainDepthSnapshot);
+			device->SetName(&terrainDepthSnapshot, "terrainDepthSnapshot");
 		}
 
 		// Other resources:
@@ -1085,6 +1104,16 @@ namespace wi
 				device->EventEnd(cmd);
 
 				device->RenderPassEnd(cmd);
+
+				// Snapshot depthBuffer_Main (now carrying correct terrain depth) into a plain
+				// readable texture for the compute-queue visibility pipeline — see
+				// TerrainDepth_Snapshot. Same-queue only; MSAA depthBuffer_Main would need a
+				// Texture2DMS read the snapshot shader doesn't do, so skip cleanly rather than
+				// misread it (this project doesn't use MSAA; guard kept for engine reuse).
+				if (terrainDepthSnapshot.IsValid() && depthBuffer_Main.desc.sample_count <= 1)
+				{
+					wi::renderer::TerrainDepth_Snapshot(depthBuffer_Main, terrainDepthSnapshot, cmd);
+				}
 			}
 
 		});
@@ -1121,6 +1150,17 @@ namespace wi
 				rtPrimitiveID_render,
 				cmd
 			);
+
+			// Patch in the custom CDLOD terrain's depth (see TerrainDepth_Patch) before anything
+			// downstream reads rtLinearDepth/depthBuffer_Copy — RenderAO right below is the whole
+			// reason this exists, but SSR/SSGI/VXGI_Resolve read the same textures and benefit too.
+			// Gated on cdlodTerrainPrepassCallback, same as the snapshot dispatch above: without
+			// it terrainDepthSnapshot is never written this frame (or any frame) and reading it
+			// here would patch real depth with stale/uninitialized data.
+			if (cdlodTerrainPrepassCallback && terrainDepthSnapshot.IsValid() && depthBuffer_Main.desc.sample_count <= 1)
+			{
+				wi::renderer::TerrainDepth_Patch(visibilityResources, terrainDepthSnapshot, cmd);
+			}
 
 			wi::renderer::ComputeTiledLightCulling(
 				tiledLightResources,

@@ -463,6 +463,24 @@ namespace wi::renderer
 		wi::graphics::CommandList cmd
 	);
 
+	// Custom CDLOD terrain depth participation (see terrainDepthSnapshotCS.hlsl /
+	// terrainDepthPatchCS.hlsl for the full rationale). The terrain is drawn outside the
+	// primitiveID visibility system, so Visibility_Prepare's depth/lineardepth resolve never
+	// sees it; these two passes patch it back in from the terrain's own (correct) hardware
+	// depth-prepass write. Snapshot runs on the GRAPHICS queue right after the terrain
+	// Z-prepass (same-queue depthBuffer_Main round-trip, no new cross-queue dependency on it);
+	// Patch runs on the COMPUTE queue right after Visibility_Prepare, before RenderAO/SSR/SSGI.
+	void TerrainDepth_Snapshot(
+		const wi::graphics::Texture& depthbuffer_main,
+		const wi::graphics::Texture& output_snapshot,
+		wi::graphics::CommandList cmd
+	);
+	void TerrainDepth_Patch(
+		const VisibilityResources& res,
+		const wi::graphics::Texture& terrain_depth_snapshot,
+		wi::graphics::CommandList cmd
+	);
+
 	// Surfel GI: diffuse GI with ray tracing from surfels
 	struct SurfelGIResources
 	{
@@ -1212,6 +1230,10 @@ namespace wi::renderer
 	float GetDDGIBlendSpeed();
 	void SetGIBoost(float value);
 	float GetGIBoost();
+	// Per-object indirect (ambient/GI) diffuse multiplier — buildings/vehicles only. <1 darkens
+	// non-direct-lit polygons (stronger object self-shadow). Pushed into FrameCB each frame.
+	void SetObjectAmbientScale(float value);
+	float GetObjectAmbientScale();
 	void SetMeshShaderAllowed(bool value);
 	bool IsMeshShaderAllowed();
 	void SetMeshletOcclusionCullingEnabled(bool value);

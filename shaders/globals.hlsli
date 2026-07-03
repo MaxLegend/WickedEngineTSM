@@ -920,6 +920,8 @@ inline half GetCapsuleShadowFade() { return f16tof32(GetFrame().capsuleshadow_fa
 inline half GetCapsuleShadowAngle() { return f16tof32(GetFrame().capsuleshadow_fade_angle >> 16u); }
 inline bool IsStaticSky() { return GetScene().globalenvmap >= 0; }
 inline half GetGIBoost() { return unpack_half2(GetFrame().giboost_packed).x; }
+// .y half of giboost_packed = per-object indirect-diffuse multiplier (object self-shadow strength).
+inline half GetObjectAmbientScale() { return unpack_half2(GetFrame().giboost_packed).y; }
 
 // Indirect debug drawing functionality, useable from any shader:
 inline void draw_line(float3 a, float3 b, float4 color = 1)

@@ -9,10 +9,15 @@
 // eye in GetCamera().position, so the morph here matches the visible terrain mesh and the
 // cast silhouette aligns (no peter-panning / self-shadow gaps).
 //
-// Position math is a 1:1 copy of terrainCDLOD_PrepassVS (which mirrors the MAIN VS):
-// SAME morph, SAME bounds-clip, SAME mul(view_projection, pos) order. The previous version
-// multiplied in the OPPOSITE order (mul(pos, view_projection)) — that transposes the
-// projection and produces garbage, which is why terrain shadows never worked.
+// Position math mirrors terrainCDLOD_PrepassVS (same morph + mul(view_projection, pos) order).
+// IMPORTANT: unlike the prepass/main VS this does NOT bounds-clip edge verts. The shadow PSO uses
+// depth_clip_enable=FALSE (engine RSTYPE_SHADOW convention) so TALL terrain whose peak sits above
+// the cascade's light-space near plane still casts (the cascade Z is fit to the ECS scene AABB,
+// which excludes the non-renderable terrain — a clipped peak produced a camera-following square
+// with hard edges over heightmap-mountain shadows). With depth clipping off, the old
+// "return (0,0,-1,1)" boundary trick would CLAMP (not clip) → stretched triangles, so it is
+// removed; out-of-terrain edge verts just sample the clamped edge height (an invisible map-edge
+// skirt for shadows).
 
 StructuredBuffer<CDLODNodeData> g_nodeBuffer : register(t0);
 Texture2D<float>                g_heightmap  : register(t1);
@@ -49,16 +54,8 @@ float4 main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) : SV_P
                      saturate((dist - node.morphStart) /
                      max(node.morphEnd - node.morphStart, 0.001)));
 
-    float2 morphedXZ  = MorphVertex(gridUV, worldXZ, node.nodeSize, morphK);
-    float2 terrainMax = terrainWorldMin + float2(terrainWorldSizeX, terrainWorldSizeZ);
-    if (any(morphedXZ < terrainWorldMin) || any(morphedXZ > terrainMax))
-    {
-        // Boundary node: clip the degenerate vertex (reversed-Z near-plane clip) so edge
-        // nodes don't stretch triangles across the cascade. Matches the prepass/main VS.
-        return float4(0.0, 0.0, -1.0, 1.0);
-    }
-
-    float  worldY   = SampleHeight(morphedXZ);
+    float2 morphedXZ = MorphVertex(gridUV, worldXZ, node.nodeSize, morphK);
+    float  worldY    = SampleHeight(morphedXZ);
     float3 finalPos = float3(morphedXZ.x, worldY, morphedXZ.y);
 
     // SAME multiply order as terrainCDLOD_VS / terrainCDLOD_PrepassVS — mul(view_projection, pos).
