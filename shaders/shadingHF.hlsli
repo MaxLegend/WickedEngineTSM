@@ -7,6 +7,7 @@
 #include "ShaderInterop_SurfelGI.h"
 #include "ShaderInterop_DDGI.h"
 #include "capsuleShadowHF.hlsli"
+#include "rsivHF.hlsli"
 
 inline void LightMapping(in int lightmap, in float2 ATLAS, inout Lighting lighting, inout Surface surface)
 {
@@ -100,6 +101,14 @@ inline void ForwardLighting(inout Surface surface, inout Lighting lighting)
 #ifndef DISABLE_VOXELGI
 	VoxelGI(surface, lighting);
 #endif //DISABLE_VOXELGI
+
+	[branch]
+	if (!surface.IsGIApplied() && rsiv_enabled())
+	{
+		// RSIV (socrep): relightable static irradiance volume — cheap indirect diffuse, no per-frame BVH.
+		lighting.indirect.diffuse = rsiv_sample_irradiance(surface.P, surface.N);
+		surface.SetGIApplied(true);
+	}
 
 	[branch]
 	if (!surface.IsGIApplied() && GetScene().ddgi.probe_buffer >= 0)
@@ -377,6 +386,14 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 		lighting.indirect.specular = vxgi_specular.rgb * surface.F + lighting.indirect.specular * (1 - vxgi_specular.a);
 	}
 #endif // TRANSPARENT
+
+	[branch]
+	if (!surface.IsGIApplied() && rsiv_enabled())
+	{
+		// RSIV (socrep): relightable static irradiance volume (mutually exclusive with DDGI below).
+		lighting.indirect.diffuse = rsiv_sample_irradiance(surface.P, surface.N);
+		surface.SetGIApplied(true);
+	}
 
 	[branch]
 	if (GetScene().ddgi.probe_buffer >= 0)

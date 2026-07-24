@@ -13,6 +13,11 @@ void main(uint3 DTid : SV_DispatchThreadID)
 
     RWTexture2D<float4> wetmap = bindless_rwtextures[descriptor_index(wetmapRW)];
     float prev = wetmap[DTid.xy].x; // r-channel = wetness [0,1]
+    // Sanitize: an uninitialized/garbage half-float texel can be NaN/Inf, which the drying
+    // multiply (prev * pow(..)) would propagate forever and show as bright/dark speckles in
+    // the PS. Anything outside [0,1] (NaN and Inf both fail this test) is reset so a bad
+    // texel self-heals on the very next update instead of persisting.
+    if (!(prev >= 0.0f && prev <= 1.0f)) prev = 0.0f;
 
     // Reconstruct world XZ from terrain UV
     float2 uv      = (DTid.xy + 0.5f) / float2(wetmapResolution);

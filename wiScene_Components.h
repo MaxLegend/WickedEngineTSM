@@ -1168,6 +1168,7 @@ namespace wi::scene
 			NOT_VISIBLE_IN_REFLECTIONS = 1 << 9,
 			WETMAP_ENABLED = 1 << 10,
 			DISABLE_FRUSTUM_CULLING = 1 << 11, // MODIFY
+			RAYTRACED_WHEN_HIDDEN = 1 << 12,   // keep in the TLAS (RTAO/RT reflections/RT shadows) even when not raster-renderable
 		};
 		uint32_t _flags = RENDERABLE | CAST_SHADOW;
 
@@ -1225,6 +1226,12 @@ namespace wi::scene
 		constexpr void SetWetmapEnabled(bool value) { if (value) { _flags |= WETMAP_ENABLED; } else { _flags &= ~WETMAP_ENABLED; } }
 		// MODIFY
 		constexpr void SetDisableFrustumCulling(bool value) { if (value) { _flags |= DISABLE_FRUSTUM_CULLING; } else { _flags &= ~DISABLE_FRUSTUM_CULLING; } }
+		// Keep this object in the raytracing acceleration structure (RTAO / RT reflections / RT
+		// shadows) even when it is not raster-renderable. For custom-drawn geometry whose ECS mesh
+		// is SetRenderable(false) because a bespoke pass draws it (e.g. the CDLOD terrain / snow),
+		// but whose BLAS should still occlude/appear in ray-traced effects. Without this,
+		// RunObjectUpdateSystem forces the object's TLAS instance mask to 0 (never hit by any ray).
+		constexpr void SetRaytracedWhenHidden(bool value) { if (value) { _flags |= RAYTRACED_WHEN_HIDDEN; } else { _flags &= ~RAYTRACED_WHEN_HIDDEN; } }
 
 		constexpr bool IsRenderable() const { return (_flags & RENDERABLE) && (GetTransparency() < 0.99f); }
 		constexpr bool IsCastingShadow() const { return _flags & CAST_SHADOW; }
@@ -1236,6 +1243,7 @@ namespace wi::scene
 		constexpr bool IsNotVisibleInMainCamera() const { return _flags & NOT_VISIBLE_IN_MAIN_CAMERA; }
 		constexpr bool IsNotVisibleInReflections() const { return _flags & NOT_VISIBLE_IN_REFLECTIONS; }
 		constexpr bool IsWetmapEnabled() const { return _flags & WETMAP_ENABLED; }
+		constexpr bool IsRaytracedWhenHidden() const { return _flags & RAYTRACED_WHEN_HIDDEN; }
 
 		// Disable frustum culling for this object - it will ALWAYS be rendered regardless of camera frustum
 		// Useful for skyboxes, global water planes, and other always-visible objects

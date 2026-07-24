@@ -59,6 +59,28 @@ struct alignas(16) ShaderScene
 	};
 	DDGI ddgi;
 
+	// RSIV — Relightable Static Irradiance Volume (socrep): a fixed grid of probes whose
+	// per-probe incident radiance is stored as L1 spherical harmonics (4 coeffs x RGB) across
+	// 4 volume textures. Baked occlusion/transfer is relit analytically every frame from the
+	// current sun+sky (no per-frame BVH / rays). Sampled in shadingHF as a sibling to DDGI.
+	struct alignas(16) RSIV
+	{
+		uint3 grid_dimensions;
+		float intensity;			// master multiplier; <= 0 disables sampling
+
+		float3 grid_min;			// world position of probe (0,0,0)
+		float sky_intensity;		// reserved knob for relight (kept for CB stability)
+
+		float3 cell_size;			// world spacing between adjacent probes
+		float pad0;
+
+		float3 cell_size_rcp;		// 1 / cell_size (world -> probe-index space)
+		float pad1;
+
+		int4 irradiance_texture;	// 4 bindless SRV indices, one Texture3D per L1 SH coefficient (-1 = none)
+	};
+	RSIV rsiv;
+
 	ShaderTerrain terrain;
 
 	ShaderVoxelGrid voxelgrid;

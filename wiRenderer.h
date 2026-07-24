@@ -38,6 +38,13 @@ namespace wi::renderer
 	constexpr uint8_t raytracing_inclusion_mask_shadow = 1 << 0;
 	constexpr uint8_t raytracing_inclusion_mask_reflection = 1 << 1;
 
+	// Detailed AO-pipeline diagnostic logging (CPU-side): which passes run, resource
+	// validity/dims/mips, dispatch sizes, and the terrain depth prepass/snapshot/patch
+	// gating. Throttled (~once/sec per pass) + fires on state changes. Toggle from the
+	// AO debug panel. Default OFF (the HBAO blank / mip-corruption hunt is resolved);
+	// flip on only when re-diagnosing the AO pipeline.
+	inline bool g_aoDebugLog = false;
+
 	constexpr uint32_t CombineStencilrefs(wi::enums::STENCILREF engineStencilRef, uint8_t userStencilRef)
 	{
 		return (userStencilRef << 4) | static_cast<uint8_t>(engineStencilRef);
@@ -110,12 +117,46 @@ namespace wi::renderer
 	using CustomTerrainGPUCallback = std::function<void(graphics::CommandList)>;
 	void SetCustomTerrainGPUCallback(CustomTerrainGPUCallback callback);
 	// Custom CDLOD terrain shadow caster. Invoked from inside DrawShadowmaps ONCE PER
-	// directional cascade, with that cascade's matrix bound as the camera CB (cameras[0])
-	// and its single viewport/scissor set, inside the shadow-atlas render pass. The terrain
-	// is drawn fully custom (no ObjectComponent) so it is invisible to RenderMeshes — this
-	// lets sculpted hills cast real cascade shadows. The callback must draw depth-only.
-	using CDLODTerrainShadowCallback = std::function<void(graphics::CommandList)>;
+	// directional cascade (cascadeIndex passed), with that cascade's matrix bound as the
+	// camera CB (cameras[0]) and its single viewport/scissor set, inside the shadow-atlas
+	// render pass. The terrain is drawn fully custom (no ObjectComponent) so it is invisible
+	// to RenderMeshes — this lets sculpted hills cast real cascade shadows. Depth-only.
+	using CDLODTerrainShadowCallback = std::function<void(graphics::CommandList, uint32_t cascadeIndex)>;
 	void SetCDLODTerrainShadowCallback(CDLODTerrainShadowCallback callback);
+	// Invoked once per frame BEFORE the shadow-atlas render pass begins, with the EXACT
+	// per-cascade frustums of the shadow-casting directional light (computed by the same
+	// CreateDirLightShadowCams call the draw path uses). Lets the game cull its shadow node
+	// set per cascade and upload the compacted lists — buffer updates are illegal inside the
+	// render pass, hence the separate hook. NOTE: supports a single shadow-casting
+	// directional light (this project's sun); with several, only the first is prepared.
+	using CDLODTerrainShadowPrepareCallback = std::function<void(graphics::CommandList, const wi::primitive::Frustum* cascadeFrustums, uint32_t cascadeCount)>;
+	void SetCDLODTerrainShadowPrepareCallback(CDLODTerrainShadowPrepareCallback callback);
+
+	// RSIV — Relightable Static Irradiance Volume (socrep). Shader-facing parameters for the
+	// game-owned probe volume. Published by the game once its 4 SH-coefficient volume textures
+	// exist (descriptor indices are stable across the frame); copied into ShaderScene::rsiv every
+	// frame by the scene update so ALL object/terrain/water/transparent shaders sample it uniformly.
+	struct RSIVParams
+	{
+		bool enabled = false;
+		XMUINT3 grid_dimensions = XMUINT3(0, 0, 0);
+		XMFLOAT3 grid_min = XMFLOAT3(0, 0, 0);
+		XMFLOAT3 cell_size = XMFLOAT3(1, 1, 1);
+		float intensity = 1.0f;
+		int irradiance_texture[4] = { -1, -1, -1, -1 }; // bindless SRV descriptor indices (one Texture3D per L1 coeff)
+	};
+	void SetRSIVParams(const RSIVParams& params);
+	const RSIVParams& GetRSIVParams();
+	// Config-driven "requested" flag (mutually exclusive with DDGI/VXGI/…). The game mirrors this
+	// into the active volume via RadianceVolumeSystem::SetEnabled.
+	void SetRSIVEnabled(bool value);
+	bool GetRSIVEnabled();
+	// Per-frame GPU work for the volume (bake on geometry-dirty + cheap analytic relight). Invoked
+	// by RenderPath3D in the async-prepare command list, where DDGI would run — after the
+	// acceleration structure update, before opaque shading.
+	using RSIVUpdateCallback = std::function<void(graphics::CommandList)>;
+	void SetRSIVUpdateCallback(RSIVUpdateCallback callback);
+	void ProcessRSIVUpdate(graphics::CommandList cmd); // invoked by RenderPath3D
 	// MODIFY
 	bool LoadShader(
 		wi::graphics::ShaderStage stage,
@@ -569,7 +610,8 @@ namespace wi::renderer
 		const wi::graphics::Texture& lineardepth,
 		const wi::graphics::Texture& output,
 		wi::graphics::CommandList cmd,
-		float power = 1.0f
+		float power = 1.0f,
+		float range = 1.0f
 		);
 	struct MSAOResources
 	{

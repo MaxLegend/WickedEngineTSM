@@ -638,19 +638,17 @@ float4 main(PixelInput input) : SV_TARGET
 
     float2 ScreenCoord = surface.screenUV;
 
-    // SSAO — multiply texture AO by screen-space AO, same as standard objectHF pipeline.
-    // FLOORED like terrainCDLOD_PS: the road is a custom-shader object NOT in the primitiveID
-    // visibility buffer, so rtLinearDepth (what SSAO/HBAO read) lacks it → the sampled AO is the
-    // building-silhouette halo over "background", not real ground occlusion. At full strength it
-    // crushes the road's ambient to black inside a cast shadow. Floor it so the bogus AO can only
-    // softly dim, never blacken. Texture/baked AO (surface map .r, applied above) is unaffected.
+    // SSAO — multiply texture AO by screen-space AO, same as the standard objectHF pipeline, at
+    // FULL strength. The road sits flush on the terrain, whose depth is injected into all mips of
+    // rtLinearDepth by the terrain Z-prepass + TerrainDepth_Patch BEFORE RenderAO, so the AO sampled
+    // at road pixels is genuine ground occlusion — the old kRoadAOFloor clamp (from when the terrain
+    // was absent from rtLinearDepth) is no longer needed. Texture/baked AO (surface map .r) stacks.
     [branch]
     if (camera.texture_ao_index >= 0)
     {
-        const half kRoadAOFloor = 0.75h;
         half screenAO = bindless_textures_half4[descriptor_index(camera.texture_ao_index)]
                         .SampleLevel(sampler_linear_clamp, ScreenCoord, 0).r;
-        surface.occlusion *= max(screenAO, kRoadAOFloor);
+        surface.occlusion *= screenAO;
     }
 
     // Sky ambient (skylight fill) — captured BEFORE TiledLighting so it can be restored as a floor

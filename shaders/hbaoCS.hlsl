@@ -48,14 +48,24 @@ void IntegrateDirection(inout float ao, float2 P, float tanT, int threadId, int 
 	float sinH = TanToSin(tanH);
 	float sinT = TanToSin(tanT);
 	
+	// AO radius cutoff. The stock ABSOLUTE constant DEPTH_FIX=0.4 (≈0.63 m²) only ever accepts
+	// sub-metre features — in this km-scale world (terrain 4000 m, large z_far) every HBAO tap
+	// is metres apart in view space, so d2 >> 0.4, all taps rejected, pass outputs zero AO
+	// (== AO off). A depth²-scaled radius fixes the blank but grows without bound at distance,
+	// so the 320-tap kernel then integrates far MOUNTAIN silhouettes into the horizon → broad
+	// one-sided/"inverted" shading instead of local creases. Correct answer: a FIXED world-space
+	// radius (hbao_range, metres, driven by the AO RANGE slider ×10). d2 is view-space squared
+	// distance ≈ world² for this reconstruction, so compare against hbao_range². Keeps HBAO on
+	// LOCAL crease/contact geometry at any view distance; far background stays outside the radius.
+	const float radius2 = hbao_range * hbao_range;
 	for (int sampleId = 0; sampleId < NUM_STEPS; ++sampleId)
 	{
 		float2 S = cache[threadId + sampleId * deltaX + deltaX];
 		float2 V = S - P;
 		float tanS = Tangent(V);
 		float d2 = dot(V, V);
-		
-		if ((d2 < DEPTH_FIX) && (tanS > tanH))
+
+		if ((d2 < radius2) && (tanS > tanH))
 		{
 			// Accumulate AO between the horizon and the sample
 			float sinS = TanToSin(tanS);

@@ -24,10 +24,72 @@ static const uint2 block_offsets[16] =
 
 float ComputeMaterialLOD(float2 texDim, float resolution_rcp)
 {
-    // LOD per DDS repetition, not total coverage.
-    // WRAP sampler reuses same mip data for each repetition,
-    // so tiling scale only affects UV, not per-repetition texel density.
-    return max(0.0f, log2(max(texDim.x, texDim.y) * resolution_rcp));
+    // LOD per DDS repetition, not total coverage: one repetition of the wrapped material
+    // spans only (1 repetition / vtMaterialTilingScale) of the output tile's texels, so the
+    // minification ratio must fold that in — resolution_rcp alone is texels-per-WHOLE-terrain,
+    // not texels-per-repetition. Without this factor the bake picks a far-too-sharp source mip
+    // at any residency LOD below the finest, effectively point-sampling one repetition instead
+    // of averaging the many that actually land on each output texel (aliased, not blurred).
+    return max(0.0f, log2(max(texDim.x, texDim.y) * vtMaterialTilingScale * resolution_rcp));
+}
+
+// Normal-map bump detail reads as surface texture through SHADING (diffuse/specular variance
+// from the perturbed normal), which survives distance far better than raw albedo color variance
+// does — the eye keeps picking up shading detail long after color has blurred to a flat tone.
+// Bake the normal map noticeably sharper than the color map at the same residency LOD so shading
+// detail doesn't die at the same distance the color blur becomes acceptable. Does not change the
+// world-space tile size/frequency (would break the distance/scale cue) — only which source mip
+// gets sampled for THIS map at a given LOD.
+static const float NORMAL_LOD_SHARPEN_BIAS = 2.0f;
+float ComputeNormalMaterialLOD(float2 texDim, float resolution_rcp)
+{
+    return max(0.0f, ComputeMaterialLOD(texDim, resolution_rcp) - NORMAL_LOD_SHARPEN_BIAS);
+}
+
+// ===== TRIPLANAR PROJECTION (VT bake) ================================================
+// The legacy path projects every material top-down (uv2), which stretches texels on steep
+// slopes. Triplanar projects along the 3 world axes and blends by the geometric normal.
+// World Y + slope come from the CDLOD heightmap (CB.heightmapIndex), identical mapping to
+// terrainCDLOD_VS::SampleHeight so the bake matches the rendered surface.
+
+// World Y at a terrain-UV point (uv is [0,1] across the whole terrain, no y-flip).
+float TP_SampleHeightUV(float2 terrainUV)
+{
+    Texture2D heightTex = bindless_textures[descriptor_index(heightmapIndex)];
+    float h = heightTex.SampleLevel(sampler_linear_clamp, saturate(terrainUV), 0).r;
+    return lerp(heightMin, heightMax, h);
+}
+
+// Geometric (macro) normal via heightmap finite differences — mirrors the VS normal so the
+// triplanar weights follow the same slope the geometry is rendered with.
+float3 TP_GeoNormal(float2 terrainUV)
+{
+    float s = xzScale;                                   // 1 heightmap texel in world units
+    float2 duv = float2(s / terrainWorldSizeX, s / terrainWorldSizeZ);
+    float hL = TP_SampleHeightUV(terrainUV - float2(duv.x, 0));
+    float hR = TP_SampleHeightUV(terrainUV + float2(duv.x, 0));
+    float hD = TP_SampleHeightUV(terrainUV - float2(0, duv.y));
+    float hU = TP_SampleHeightUV(terrainUV + float2(0, duv.y));
+    return normalize(float3(hL - hR, 2.0 * s, hD - hU));
+}
+
+// Per-axis blend weights from the geometric normal (normalized to sum 1).
+float3 TP_BlendWeights(float3 n, float sharpness)
+{
+    float3 b = pow(abs(n), sharpness);
+    return b / (b.x + b.y + b.z + 1e-5f);
+}
+
+// Triplanar sample: blends the 3 world-axis projections, skipping near-zero-weight axes.
+// Flat ground → blend≈(0,1,0) → only the Y (top-down) projection runs → bit-identical to the
+// planar path (uvY == legacy uv2) at the same cost.
+half4 TP_Sample(Texture2D tex, float2 uvX, float2 uvY, float2 uvZ, float3 blend, float lod)
+{
+    half4 c = 0;
+    [branch] if (blend.y > 0.001f) c += blend.y * tex.SampleLevel(sampler_linear_wrap, uvY, lod);
+    [branch] if (blend.x > 0.001f) c += blend.x * tex.SampleLevel(sampler_linear_wrap, uvX, lod);
+    [branch] if (blend.z > 0.001f) c += blend.z * tex.SampleLevel(sampler_linear_wrap, uvZ, lod);
+    return c;
 }
 
 [numthreads(8, 8, 1)]
@@ -71,6 +133,23 @@ void main(uint3 DTid : SV_DispatchThreadID)
 		// Material UV: tile the DDS vtMaterialTilingScale times across the terrain.
 		// uv is in [0..1] terrain space, uv2 drives DDS wrap sampling directly.
 		const float2 uv2 = float2(uv.x, 1 - uv.y) * vtMaterialTilingScale;
+
+		// ===== TRIPLANAR SETUP (per texel) =====
+		// uvY == legacy uv2 (top-down). uvX/uvZ add the vertical (world-Y) projections; the
+		// vertical tiling density matches the horizontal (vtMaterialTilingScale/terrainWorldSizeX
+		// repeats per meter) so texels stay uniform on any slope. The DDS y-flip in uv2 only
+		// reorients the texture, not the surface, so flat ground stays exactly as before.
+		float3 tp_blend = float3(0, 1, 0);   // default = pure top-down (planar)
+		float2 uvX = uv2, uvZ = uv2;
+		if (vtTriplanarEnabled != 0 && heightmapIndex >= 0)
+		{
+			float3 geoN = TP_GeoNormal(uv);
+			tp_blend = TP_BlendWeights(geoN, max(vtTriplanarSharpness, 1.0f));
+			float worldY = TP_SampleHeightUV(uv);
+			float vCoord = worldY * (vtMaterialTilingScale / terrainWorldSizeX);
+			uvX = float2(uv2.y, vCoord);     // X-facing slopes: (worldZ, worldY)
+			uvZ = float2(uv2.x, vCoord);     // Z-facing slopes: (worldX, worldY)
+		}
 
 		half4 total_color = 0;
 
@@ -159,6 +238,21 @@ void main(uint3 DTid : SV_DispatchThreadID)
 			weight_polar
 		};
 
+		// ===== СПЕЦИАЛЬНЫЕ МАТЕРИАЛЫ (гравий/голая земля/песок, слои 12-14) =====
+		// Не участвуют в процедурной генерации биомов — только кисть (PaintMaterialInArea)
+		// или явный вызов из игрового кода. Не аддитивны поверх грид-блендинга: занимают
+		// свою долю веса (partition of unity), поэтому цвет 32-материальной сетки масштабируется
+		// на (1 - specialWeightSum) ДО того, как слои 12-14 добавятся ниже в "спец-материалы".
+		float special_weight_sum = 0.0f;
+		if (push.blendmap_layers >= 15)
+		{
+			float w_gravel = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, 12), 0).r;
+			float w_dirt   = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, 13), 0).r;
+			float w_sand   = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, 14), 0).r;
+			special_weight_sum = saturate(w_gravel + w_dirt + w_sand);
+		}
+		const float grid_scale = 1.0f - special_weight_sum;
+
 		// ===== СМЕШИВАНИЕ: 4 биома × 8 типов поверхности = 32 комбинации =====
 		for (uint biome_idx = 0; biome_idx < 4; ++biome_idx)
 		{
@@ -189,7 +283,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 					float2 dim = 0;
 					tex.GetDimensions(dim.x, dim.y);
 					float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
-					half4 baseColorMap = tex.SampleLevel(sampler_linear_wrap, uv2, lod);
+					half4 baseColorMap = TP_Sample(tex, uvX, uv2, uvZ, tp_blend, lod);
 					baseColor *= baseColorMap;
 				}
 				total_color += weight * baseColor;
@@ -203,8 +297,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 					Texture2D tex = bindless_textures[descriptor_index(material.textures[NORMALMAP].texture_descriptor)];
 					float2 dim = 0;
 					tex.GetDimensions(dim.x, dim.y);
-					float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
-					normalMap = tex.SampleLevel(sampler_linear_wrap, uv2, lod).rg;
+					float lod = ComputeNormalMaterialLOD(dim, push.resolution_rcp);
+					normalMap = TP_Sample(tex, uvX, uv2, uvZ, tp_blend, lod).rg;
 				}
 				total_color.rg += weight * normalMap;
 #endif // UPDATE_NORMALMAP
@@ -218,7 +312,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 					float2 dim = 0;
 					tex.GetDimensions(dim.x, dim.y);
 					float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
-					half4 surfaceMap = tex.SampleLevel(sampler_linear_wrap, uv2, lod);
+					half4 surfaceMap = TP_Sample(tex, uvX, uv2, uvZ, tp_blend, lod);
 					surface *= surfaceMap;
 				}
 				total_color += weight * surface;
@@ -233,7 +327,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 					float2 dim = 0;
 					tex.GetDimensions(dim.x, dim.y);
 					float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
-					half4 emissiveMap = tex.SampleLevel(sampler_linear_wrap, uv2, lod);
+					half4 emissiveMap = TP_Sample(tex, uvX, uv2, uvZ, tp_blend, lod);
 					emissiveColor.rgb = emissiveMap.rgb * emissiveMap.a;
 					emissiveColor.a = emissiveMap.a;
 				}
@@ -242,7 +336,12 @@ void main(uint3 DTid : SV_DispatchThreadID)
 			} // surface_idx
 		} // biome_idx
 
-		// ===== СПЛАЙН-МАТЕРИАЛЫ (слои 12+) =====
+		// Scale the 32-material grid contribution down so the special layers below (which
+		// use their own absolute weight, not renormalized against the grid) properly REPLACE
+		// rather than ADD to the grid color — grid_scale + special_weight_sum == 1.
+		total_color *= grid_scale;
+
+		// ===== СПЛАЙН-МАТЕРИАЛЫ / СПЕЦ-МАТЕРИАЛЫ (слои 12+, здесь ровно 12-14) =====
 		for (int spline_index = 12; spline_index < push.blendmap_layers; ++spline_index)
 		{
 			float weight = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, spline_index), 0).r;
@@ -263,7 +362,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 				float2 dim = 0;
 				tex.GetDimensions(dim.x, dim.y);
 				float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
-				half4 baseColorMap = tex.SampleLevel(sampler_linear_wrap, uv2, lod);
+				half4 baseColorMap = TP_Sample(tex, uvX, uv2, uvZ, tp_blend, lod);
 				baseColor *= baseColorMap;
 			}
 			total_color += weight * baseColor;
@@ -277,8 +376,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 				Texture2D tex = bindless_textures[descriptor_index(material.textures[NORMALMAP].texture_descriptor)];
 				float2 dim = 0;
 				tex.GetDimensions(dim.x, dim.y);
-				float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
-				normalMap = tex.SampleLevel(sampler_linear_wrap, uv2, lod).rg;
+				float lod = ComputeNormalMaterialLOD(dim, push.resolution_rcp);
+				normalMap = TP_Sample(tex, uvX, uv2, uvZ, tp_blend, lod).rg;
 			}
 			total_color.rg += weight * normalMap;
 #endif // UPDATE_NORMALMAP
@@ -292,7 +391,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 				float2 dim = 0;
 				tex.GetDimensions(dim.x, dim.y);
 				float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
-				half4 surfaceMap = tex.SampleLevel(sampler_linear_wrap, uv2, lod);
+				half4 surfaceMap = TP_Sample(tex, uvX, uv2, uvZ, tp_blend, lod);
 				surface *= surfaceMap;
 			}
 			total_color += weight * surface;
@@ -307,7 +406,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 				float2 dim = 0;
 				tex.GetDimensions(dim.x, dim.y);
 				float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
-				half4 emissiveMap = tex.SampleLevel(sampler_linear_wrap, uv2, lod);
+				half4 emissiveMap = TP_Sample(tex, uvX, uv2, uvZ, tp_blend, lod);
 				emissiveColor.rgb = emissiveMap.rgb * emissiveMap.a;
 				emissiveColor.a = emissiveMap.a;
 			}

@@ -22,17 +22,27 @@ struct PixelInput
     float3 normal    : NORMAL;
 };
 
-// Full virtual texture sampling — mirrors ShaderTextureSlot::SampleVirtual
-half4 SampleVT(Texture2D<half4> atlas, float2 uv, float virtual_lod)
+// Resolved VT atlas coordinates — SHARED across the 3 atlas maps (albedo/normal/surface).
+// All three atlases are 16384² with identical residency indexing (see CreateVirtualTextures),
+// so the residency Loads + tile mapping are atlas-INDEPENDENT: only the final SampleLevel differs.
+// Resolving ONCE and sampling all 3 atlases removes 2/3 of the residency Loads vs. the old
+// per-atlas SampleVT (perf: this PS is the terrain color-pass bottleneck).
+struct VTCoord
 {
+    float2 uv0;     // normalized atlas UV, detailed mip
+    float2 uv1;     // normalized atlas UV, coarser mip
+    half   fracLod; // lerp weight  value0 -> value1
+};
+
+// Mirrors ShaderTextureSlot::SampleVirtual coordinate math. atlas_dim_rcp is passed in (equal for
+// all 3 atlases) so we never call GetDimensions per-atlas.
+VTCoord ResolveVT(float2 uv, float virtual_lod, float2 atlas_dim_rcp)
+{
+    VTCoord o;
     virtual_lod = max(0, virtual_lod);
 
     Texture2D<uint4> residency_map =
         bindless_textures_uint4[descriptor_index(vtResidencyDescriptor)];
-
-    float2 atlas_dim;
-    atlas.GetDimensions(atlas_dim.x, atlas_dim.y);
-    const float2 atlas_dim_rcp = rcp(atlas_dim);
 
     const uint max_nonpacked_lod = vtMaxNonPackedLod;
     virtual_lod = min(virtual_lod, max_nonpacked_lod + SVT_PACKED_MIP_COUNT);
@@ -48,7 +58,6 @@ half4 SampleVT(Texture2D<half4> atlas, float2 uv, float virtual_lod)
         : virtual_lod;
 
     // Mip - more detailed
-    half4 value0;
     {
         uint lod0 = uint(clamped_lod);
         const uint packed_mip_idx = packed_mips ? uint(virtual_lod - max_nonpacked_lod - 1) : 0u;
@@ -59,11 +68,10 @@ half4 SampleVT(Texture2D<half4> atlas, float2 uv, float virtual_lod)
         float2 virtual_pixel  = uv * virtual_lod_dim;
         float2 virtual_tile_pixel = fmod(virtual_pixel, SVT_TILE_SIZE);
         float2 atlas_tile_pixel   = tile_pixel_upperleft + 0.5 + virtual_tile_pixel;
-        value0 = atlas.SampleLevel(sampler_linear_clamp, atlas_tile_pixel * atlas_dim_rcp, 0);
+        o.uv0 = atlas_tile_pixel * atlas_dim_rcp;
     }
 
     // Mip - less detailed
-    half4 value1;
     {
         uint lod1 = uint(clamped_lod + 1);
         bool packed1 = lod1 > max_nonpacked_lod;
@@ -77,10 +85,19 @@ half4 SampleVT(Texture2D<half4> atlas, float2 uv, float virtual_lod)
         float2 virtual_pixel1  = uv * virtual_lod_dim1;
         float2 virtual_tile_pixel1 = fmod(virtual_pixel1, SVT_TILE_SIZE);
         float2 atlas_tile_pixel1   = tile_pixel_upperleft1 + 0.5 + virtual_tile_pixel1;
-        value1 = atlas.SampleLevel(sampler_linear_clamp, atlas_tile_pixel1 * atlas_dim_rcp, 0);
+        o.uv1 = atlas_tile_pixel1 * atlas_dim_rcp;
     }
 
-    return lerp(value0, value1, (half)frac(clamped_lod));
+    o.fracLod = (half)frac(clamped_lod);
+    return o;
+}
+
+// Sample ONE atlas at pre-resolved coordinates (2 taps + mip lerp). Cheap — no residency work.
+half4 SampleVTAtlas(Texture2D<half4> atlas, VTCoord c)
+{
+    half4 value0 = atlas.SampleLevel(sampler_linear_clamp, c.uv0, 0);
+    half4 value1 = atlas.SampleLevel(sampler_linear_clamp, c.uv1, 0);
+    return lerp(value0, value1, c.fracLod);
 }
 
 // ============================================================================
@@ -99,11 +116,13 @@ float2 GetTileOffset(int2 tileIdx)
     return float2(float(h & 0xFFFFu), float(h >> 16u)) * (1.0f / 65536.0f);
 }
 
-// Bilinear 4-cell stochastic VT sample. C0-continuous at tile edges because
-// both pixels on either side of any boundary share the same dominant cell
-// (and its offset). [branch] skips cells with negligible bilinear weight,
-// so interior pixels cost ~1 SampleVT call and edge pixels cost ~2.
-half4 SampleVT_Stochastic(Texture2D<half4> atlas, float2 uv, float tilingScale, float lod)
+// Bilinear 4-cell stochastic VT sample of ALL 3 atlases at once. C0-continuous at tile edges
+// because both pixels on either side of any boundary share the same dominant cell (and its
+// offset). [branch] skips cells with negligible bilinear weight, so interior pixels cost ~1 cell
+// and edge pixels ~2. Each cell's atlas coordinates are resolved ONCE (ResolveVT) and reused for
+// the 3 atlases → residency Loads cut ~2/3 vs. calling the old SampleVT 3× per cell.
+void SampleVT_Stochastic3(float2 uv, float tilingScale, float lod, float2 atlas_dim_rcp,
+                          out half4 outAlbedo, out half4 outNormal, out half4 outSurface)
 {
     float2 matCell  = uv * tilingScale;
     int2   tileBase = int2(floor(matCell));
@@ -115,37 +134,47 @@ half4 SampleVT_Stochastic(Texture2D<half4> atlas, float2 uv, float tilingScale, 
     float w11 = f.x           * f.y;
 
     const float kMinW = 0.005f;
-    half4 result = (half4)0;
+    outAlbedo = (half4)0; outNormal = (half4)0; outSurface = (half4)0;
 
     // Cell (0,0) — dominant on interior pixels; always processed
     {
         float2 off = GetTileOffset(tileBase);
         float2 sUV = (float2(tileBase) + frac(f + off)) / tilingScale;
-        result += (half)w00 * SampleVT(atlas, sUV, lod);
+        VTCoord c  = ResolveVT(sUV, lod, atlas_dim_rcp);
+        outAlbedo  += (half)w00 * SampleVTAtlas(vtAlbedo,  c);
+        outNormal  += (half)w00 * SampleVTAtlas(vtNormal,  c);
+        outSurface += (half)w00 * SampleVTAtlas(vtSurface, c);
     }
     [branch] if (w10 > kMinW)
     {
         int2   idx = tileBase + int2(1, 0);
         float2 off = GetTileOffset(idx);
         float2 sUV = (float2(idx) + frac(f - float2(1.0f, 0.0f) + off)) / tilingScale;
-        result += (half)w10 * SampleVT(atlas, sUV, lod);
+        VTCoord c  = ResolveVT(sUV, lod, atlas_dim_rcp);
+        outAlbedo  += (half)w10 * SampleVTAtlas(vtAlbedo,  c);
+        outNormal  += (half)w10 * SampleVTAtlas(vtNormal,  c);
+        outSurface += (half)w10 * SampleVTAtlas(vtSurface, c);
     }
     [branch] if (w01 > kMinW)
     {
         int2   idx = tileBase + int2(0, 1);
         float2 off = GetTileOffset(idx);
         float2 sUV = (float2(idx) + frac(f - float2(0.0f, 1.0f) + off)) / tilingScale;
-        result += (half)w01 * SampleVT(atlas, sUV, lod);
+        VTCoord c  = ResolveVT(sUV, lod, atlas_dim_rcp);
+        outAlbedo  += (half)w01 * SampleVTAtlas(vtAlbedo,  c);
+        outNormal  += (half)w01 * SampleVTAtlas(vtNormal,  c);
+        outSurface += (half)w01 * SampleVTAtlas(vtSurface, c);
     }
     [branch] if (w11 > kMinW)
     {
         int2   idx = tileBase + int2(1, 1);
         float2 off = GetTileOffset(idx);
         float2 sUV = (float2(idx) + frac(f - float2(1.0f, 1.0f) + off)) / tilingScale;
-        result += (half)w11 * SampleVT(atlas, sUV, lod);
+        VTCoord c  = ResolveVT(sUV, lod, atlas_dim_rcp);
+        outAlbedo  += (half)w11 * SampleVTAtlas(vtAlbedo,  c);
+        outNormal  += (half)w11 * SampleVTAtlas(vtNormal,  c);
+        outSurface += (half)w11 * SampleVTAtlas(vtSurface, c);
     }
-
-    return result;
 }
 
 // ============================================================================
@@ -213,6 +242,40 @@ half3 TerrainMacroTint(float2 worldXZ)
     return (half3)bright * lerp(cool, warm, (half)n2);
 }
 
+// ===== TRIPLANAR DETAIL SAMPLING =====================================================
+// The close-up detail layer sampled every material top-down (matUV), which stretches texels
+// into vertical streaks on cliffs. This projects each material along the 3 world axes and
+// blends by the geometric normal — SAME mapping the VT bake uses (triFreq =
+// vtMaterialTilingScale/terrainWorldSizeX), so VT (far) and detail (near) stay seamless.
+// uvY == the legacy top-down matUV, so flat ground is bit-identical at the same cost
+// (blend≈(0,1,0) → only the Y sample runs). Each projection carries its OWN ddx/ddy for
+// correct SampleGrad mips.
+struct DetailTriProj
+{
+    float2 uvY, dxY, dyY;   // top-down  (== legacy matUV)
+    float2 uvX, dxX, dyX;   // X-plane   (world Z,Y)
+    float2 uvZ, dxZ, dyZ;   // Z-plane   (world X,Y)
+    float3 blend;           // per-axis weights (sum 1)
+};
+
+half3 DetailTriColor(Texture2D tex, DetailTriProj p)
+{
+    half3 c = 0;
+    [branch] if (p.blend.y > 0.001f) c += (half3)(p.blend.y * tex.SampleGrad(sampler_linear_wrap, p.uvY, p.dxY, p.dyY).rgb);
+    [branch] if (p.blend.x > 0.001f) c += (half3)(p.blend.x * tex.SampleGrad(sampler_linear_wrap, p.uvX, p.dxX, p.dyX).rgb);
+    [branch] if (p.blend.z > 0.001f) c += (half3)(p.blend.z * tex.SampleGrad(sampler_linear_wrap, p.uvZ, p.dxZ, p.dyZ).rgb);
+    return c;
+}
+
+half2 DetailTriNormal(Texture2D tex, DetailTriProj p)
+{
+    half2 n = 0;
+    [branch] if (p.blend.y > 0.001f) n += (half2)(p.blend.y * tex.SampleGrad(sampler_linear_wrap, p.uvY, p.dxY, p.dyY).rg);
+    [branch] if (p.blend.x > 0.001f) n += (half2)(p.blend.x * tex.SampleGrad(sampler_linear_wrap, p.uvX, p.dxX, p.dyX).rg);
+    [branch] if (p.blend.z > 0.001f) n += (half2)(p.blend.z * tex.SampleGrad(sampler_linear_wrap, p.uvZ, p.dxZ, p.dyZ).rg);
+    return n;
+}
+
 [earlydepthstencil]
 float4 main(PixelInput input) : SV_TARGET
 {
@@ -251,6 +314,14 @@ float4 main(PixelInput input) : SV_TARGET
     // is hidden up close — only mid/far VT gets softer. 0 = disable.
     float vtLod = clamp(lod + vtLodBias, 0.0f, maxLod);
 
+    // Debug hard override (TERRAIN DEBUG "VT FORCED LOD" slider): pins the VT sampling AND
+    // feedback-request LOD to a fixed value everywhere, bypassing both the derivative-driven
+    // auto `lod` and `vtLodBias`. Overriding `vtLod` itself (used below by both the feedback
+    // request and every atlas resolve/sample) is enough — one knob, no separate code paths.
+    // -1 = auto/off (default terrain behavior).
+    if (vtForcedLod >= 0.0f)
+        vtLod = clamp(vtForcedLod, 0.0f, maxLod);
+
     // VT feedback — request the (biased) mip at the true terrain UV
     if (vtResidencyDescriptor >= 0)
     {
@@ -266,20 +337,24 @@ float4 main(PixelInput input) : SV_TARGET
 
     if (vtResidencyDescriptor >= 0)
     {
-        // Stochastic bilinear blend: seamless on any wrap-seamless texture.
-        // Avoids 90-deg rotation which creates directional seams on textures
-        // that are only seamless in their standard orientation.
+        // All 3 atlases share dims (16384²) → resolve rcp once, reuse across maps.
+        float2 atlasDim; vtAlbedo.GetDimensions(atlasDim.x, atlasDim.y);
+        float2 atlas_dim_rcp = rcp(atlasDim);
+
         if (vtMaterialTilingScale > 0.5f)
         {
-            albedo       = SampleVT_Stochastic(vtAlbedo,  uv, vtMaterialTilingScale, vtLod);
-            normalSample = SampleVT_Stochastic(vtNormal,  uv, vtMaterialTilingScale, vtLod);
-            surfaceSamp  = SampleVT_Stochastic(vtSurface, uv, vtMaterialTilingScale, vtLod);
+            // Stochastic bilinear blend: seamless on any wrap-seamless texture. Avoids 90-deg
+            // rotation which creates directional seams on textures only seamless in standard
+            // orientation. One resolve per cell, shared across albedo/normal/surface.
+            SampleVT_Stochastic3(uv, vtMaterialTilingScale, vtLod, atlas_dim_rcp,
+                                 albedo, normalSample, surfaceSamp);
         }
         else
         {
-            albedo       = SampleVT(vtAlbedo,  uv, vtLod);
-            normalSample = SampleVT(vtNormal,  uv, vtLod);
-            surfaceSamp  = SampleVT(vtSurface, uv, vtLod);
+            VTCoord c    = ResolveVT(uv, vtLod, atlas_dim_rcp);
+            albedo       = SampleVTAtlas(vtAlbedo,  c);
+            normalSample = SampleVTAtlas(vtNormal,  c);
+            surfaceSamp  = SampleVTAtlas(vtSurface, c);
         }
     }
     else
@@ -396,6 +471,21 @@ float4 main(PixelInput input) : SV_TARGET
 
             float bw[4] = { wb0, wb1, wb2, wb3 };
 
+            // Special paint-only materials (layers 12-14: gravel/dirt/sand). Brush-only —
+            // never written by procedural biome generation. Not renormalized against the grid:
+            // gridScale below shrinks the 32-material grid's contribution so the special
+            // materials properly REPLACE it (gridScale + specTotal == 1) instead of adding on top.
+            float specW[3] = { 0.0f, 0.0f, 0.0f };
+            [branch]
+            if (vtDetailBlendmapLayerCount >= 15)
+            {
+                specW[0] = bmap.SampleLevel(sampler_linear_clamp, float3(uv, 12), 0).r; // gravel
+                specW[1] = bmap.SampleLevel(sampler_linear_clamp, float3(uv, 13), 0).r; // dirt
+                specW[2] = bmap.SampleLevel(sampler_linear_clamp, float3(uv, 14), 0).r; // sand
+            }
+            float specTotal = saturate(specW[0] + specW[1] + specW[2]);
+            float gridScale = 1.0f - specTotal;
+
             // -----------------------------------------------------------------
             // Parallax Occlusion Mapping: offset the detail UVs by the DOMINANT
             // material's displacement depth. Runs once per pixel (single march),
@@ -404,16 +494,23 @@ float4 main(PixelInput input) : SV_TARGET
             [branch]
             if (terrainParallaxScale > 0.0001f)
             {
-                // Dominant (biome × surface) material = the one carrying the depth.
+                // Dominant material (grid biome×surface OR special gravel/dirt/sand) = the one
+                // carrying the depth. Grid candidates are scaled by gridScale so a fully-painted
+                // special material (gridScale≈0) always wins, matching the visible surface.
                 float bestW = 0.0f; uint bestMat = 0u; bool haveBest = false;
                 [unroll] for (uint pbi = 0; pbi < 4; ++pbi)
                 {
                     [branch] if (bw[pbi] < 0.002f) continue;
                     [unroll] for (uint psj = 0; psj < 8; ++psj)
                     {
-                        float pw = bw[pbi] * sw[psj];
+                        float pw = bw[pbi] * sw[psj] * gridScale;
                         if (pw > bestW) { bestW = pw; bestMat = pbi * 8u + psj; haveBest = true; }
                     }
+                }
+                [unroll] for (uint psi = 0; psi < 3; ++psi)
+                {
+                    [branch] if (specW[psi] < 0.002f) continue;
+                    if (specW[psi] > bestW) { bestW = specW[psi]; bestMat = 32u + psi; haveBest = true; }
                 }
 
                 [branch]
@@ -436,6 +533,37 @@ float4 main(PixelInput input) : SV_TARGET
                     }
                 }
             }
+
+            // ---- Triplanar projections (built AFTER POM so uvY carries the offset) ----------
+            // triFreq = repeats per world meter, matching matUV's horizontal density AND the VT
+            // bake, so the near (detail) and far (VT) triplanar mappings line up seamlessly.
+            // ddx/ddy of the world projections are taken in UNIFORM flow (worldPos always valid,
+            // no branch) — required for legal derivatives; the CB flag only gates the weights.
+            float triFreq = vtMaterialTilingScale / max(terrainWorldSizeX, 1.0f);
+            float2 tpWX = input.worldPos.zy * triFreq;   // X-plane: (worldZ, worldY)
+            float2 tpWZ = input.worldPos.xy * triFreq;   // Z-plane: (worldX, worldY)
+            float2 tpWXdx = ddx(tpWX), tpWXdy = ddy(tpWX);
+            float2 tpWZdx = ddx(tpWZ), tpWZdy = ddy(tpWZ);
+
+            float3 tpBlend = float3(0, 1, 0);            // default = pure top-down (planar)
+            [branch]
+            if (vtTriplanarEnabled != 0)
+            {
+                float3 tb = pow(abs(N), max(vtTriplanarSharpness, 1.0f));
+                tpBlend = tb / (tb.x + tb.y + tb.z + 1e-5f);
+            }
+
+            DetailTriProj tp;
+            tp.uvY = matUV;  tp.dxY = matDx;   tp.dyY = matDy;
+            tp.uvX = tpWX;   tp.dxX = tpWXdx;  tp.dyX = tpWXdy;
+            tp.uvZ = tpWZ;   tp.dxZ = tpWZdx;  tp.dyZ = tpWZdy;
+            tp.blend = tpBlend;
+
+            // Second frequency (anti-tiling C) — same triplanar basis scaled by kDetailFreq2.
+            DetailTriProj tp2 = tp;
+            tp2.uvY = matUV2; tp2.dxY = matDx2;           tp2.dyY = matDy2;
+            tp2.uvX = tpWX * kDetailFreq2; tp2.dxX = tpWXdx * kDetailFreq2; tp2.dyX = tpWXdy * kDetailFreq2;
+            tp2.uvZ = tpWZ * kDetailFreq2; tp2.dxZ = tpWZdx * kDetailFreq2; tp2.dyZ = tpWZdy * kDetailFreq2;
 
             half3 detail_color  = 0;
             // MUST start at 0 (a weight accumulator, like detail_color), NOT 0.5. It is summed
@@ -461,7 +589,7 @@ float4 main(PixelInput input) : SV_TARGET
                     [branch]
                     if (sw[sj] < 0.002f) continue;
 
-                    half w = (half)(bw[bi] * sw[sj]);
+                    half w = (half)(bw[bi] * sw[sj] * gridScale);
                     uint lookup = bi * 8u + sj;
                     uint matIdx = matBuf.Load(vtDetailMaterialBufOffset + lookup * 4u);
                     ShaderMaterial mat = load_material(matIdx);
@@ -471,11 +599,11 @@ float4 main(PixelInput input) : SV_TARGET
                     {
                         Texture2D colTex = bindless_textures[
                             descriptor_index(mat.textures[BASECOLORMAP].texture_descriptor)];
-                        half3 c = colTex.SampleGrad(sampler_linear_wrap, matUV, matDx, matDy).rgb;
+                        half3 c = DetailTriColor(colTex, tp);
                         [branch]
                         if (atDetail)
                         {
-                            half3 c2 = colTex.SampleGrad(sampler_linear_wrap, matUV2, matDx2, matDy2).rgb;
+                            half3 c2 = DetailTriColor(colTex, tp2);
                             c = lerp(c, c2, detailMixT);
                         }
                         detail_color = mad(w, c, detail_color);
@@ -487,10 +615,50 @@ float4 main(PixelInput input) : SV_TARGET
                     {
                         Texture2D nrmTex = bindless_textures[
                             descriptor_index(mat.textures[NORMALMAP].texture_descriptor)];
-                        half2 n = nrmTex.SampleGrad(sampler_linear_wrap, matUV, matDx, matDy).rg;
+                        half2 n = DetailTriNormal(nrmTex, tp);
                         detail_normal = mad(w, n, detail_normal);
                         accum_normal += w;
                     }
+                }
+            }
+
+            // Special materials (gravel/dirt/sand, buffer indices 32-34). Own absolute weight
+            // (not renormalized against the grid) — combined with the gridScale applied above,
+            // accum_color/accum_normal still sum to ~1 across grid+special.
+            [unroll]
+            for (uint si = 0; si < 3; ++si)
+            {
+                [branch]
+                if (specW[si] < 0.002f) continue;
+
+                half w = (half)specW[si];
+                uint matIdx = matBuf.Load(vtDetailMaterialBufOffset + (32u + si) * 4u);
+                ShaderMaterial mat = load_material(matIdx);
+
+                [branch]
+                if (mat.textures[BASECOLORMAP].IsValid())
+                {
+                    Texture2D colTex = bindless_textures[
+                        descriptor_index(mat.textures[BASECOLORMAP].texture_descriptor)];
+                    half3 c = DetailTriColor(colTex, tp);
+                    [branch]
+                    if (atDetail)
+                    {
+                        half3 c2 = DetailTriColor(colTex, tp2);
+                        c = lerp(c, c2, detailMixT);
+                    }
+                    detail_color = mad(w, c, detail_color);
+                    accum_color += w;
+                }
+
+                [branch]
+                if (mat.textures[NORMALMAP].IsValid())
+                {
+                    Texture2D nrmTex = bindless_textures[
+                        descriptor_index(mat.textures[NORMALMAP].texture_descriptor)];
+                    half2 n = DetailTriNormal(nrmTex, tp);
+                    detail_normal = mad(w, n, detail_normal);
+                    accum_normal += w;
                 }
             }
 
@@ -830,11 +998,20 @@ float4 main(PixelInput input) : SV_TARGET
     surf.pixel      = uint2(input.pos.xy);
     surf.screenUV   = input.pos.xy * camera.internal_resolution_rcp; // required for SSAO/SSR/SSGI
 
-    // Wetmap visual effect — darkened, desaturated, shiny wet ground
+    // Wetmap visual effect — darkened, desaturated, shiny wet ground.
+    // wetSpec drives the SPECULAR sheen only (low roughness → sun glint, and the water
+    // reflection layer at the end of the shader). It equals `wetness` above the ocean
+    // but fades to 0 once the ground is below the ocean surface — the sun glint on a wet
+    // surface is an air/water-interface effect and must not appear on a submerged seabed
+    // ("sparkling from underwater"). The wet DIFFUSE darkening below stays at full
+    // `wetness`, so submerged ground still reads dark/wet — only the glint is removed.
+    float submerged = saturate((oceanWaterLevel - input.worldPos.y) / max(oceanSubmergeFade, 1e-3f));
+    float wetSpec   = wetness * (1.0f - submerged);
+
     surf.albedo    = lerp(surf.albedo, surf.albedo * 0.15f, wetness);
     surf.albedo   *= lerp(1.0, 0.82, wetness);
     surf.N         = normalize(lerp(surf.N, input.normal, wetness * 0.5f));
-    surf.roughness = lerp(surf.roughness, 0.02f, wetness);
+    surf.roughness = lerp(surf.roughness, 0.02f, wetSpec);
     surf.albedo    = lerp(surf.albedo, dot(surf.albedo, 0.33) * 0.3f, wetness * 0.6f);
 
     // =========================================================================
@@ -856,25 +1033,31 @@ float4 main(PixelInput input) : SV_TARGET
 
     surf.update(); // computes NdotV, R, F
 
-    // Screen-space AO — FLOORED for terrain.
-    // rtLinearDepth (what SSAO/HBAO/MSAO/RTAO read) is reconstructed from the primitiveID
-    // visibility buffer in Visibility_Prepare (wiRenderer.cpp), which does NOT contain the custom
-    // CDLOD terrain (no primitiveID). So the AO sampled at terrain pixels is the building's
-    // SILHOUETTE HALO over "background", not real ground occlusion — and at full strength (HBAO
-    // worst) it crushes the ground's ambient to pitch black inside the cast shadow, far darker than
-    // the building's own (AO≈1) self-shadow. The depth-prepass cannot fix this (it feeds the
-    // hardware depth, not the primitiveID-derived rtLinearDepth). Floor it so this bogus AO can only
-    // softly dim the ground, never blacken it → the (bright) ground stays lighter than the grey wall
-    // in shadow, as it physically should. kTerrainAOFloor=1.0 fully disables it; 0.75 keeps a soft
-    // contact darkening. Texture/baked AO (surfaceSamp.r, valid for terrain) is unaffected.
+    // Screen-space AO — applied at FULL strength on the terrain.
+    // SSAO/HBAO/MSAO read rtLinearDepth, which USED to lack the custom CDLOD terrain (no
+    // primitiveID), so the sampled AO was the building silhouette halo over "background", not real
+    // ground occlusion — hence an old floor (kTerrainAOFloor) clamped it. That root cause is now
+    // fixed: the terrain depth Z-prepass injects terrain depth into depthBuffer_Main, and
+    // TerrainDepth_Patch (terrainDepthPatchCS.hlsl) writes it back into ALL mips of rtLinearDepth
+    // BEFORE RenderAO. The AO sampled here is therefore genuine ground occlusion, so no floor is
+    // needed — let it darken creases/contacts fully. Texture/baked AO (surfaceSamp.r) still stacks
+    // multiplicatively. NOTE: RTAO is the exception — rtaoCS gates on the primitiveID buffer and so
+    // never shades terrain pixels; with AO=RTAO this sample stays 1 (rtAO cleared) → no effect here.
+    half screenAO_dbg = 1.0h;
     [branch]
     if (camera.texture_ao_index >= 0)
     {
-        const half kTerrainAOFloor = 0.75h;
-        half screenAO = bindless_textures_half4[descriptor_index(camera.texture_ao_index)]
+        screenAO_dbg = bindless_textures_half4[descriptor_index(camera.texture_ao_index)]
             .SampleLevel(sampler_linear_clamp, surf.screenUV, 0).r;
-        surf.occlusion *= max(screenAO, kTerrainAOFloor);
+        surf.occlusion *= screenAO_dbg;
     }
+
+    // [DIAG 15 = SCREEN_AO] Return the RAW sampled rtAO the terrain receives (white=1=no
+    // occlusion, dark=occluded). Decisive per-mode check: MSAO should show grey creases;
+    // if HBAO shows pure white here, HBAO wrote no occlusion at all (shader/data bug, not
+    // sampling). texture_ao_index<0 (AO off) => stays white.
+    [branch] if (terrainDiagMode == 15)
+        return float4((float3)screenAO_dbg, 1.0);
 
     // Sky ambient (skylight fill). Captured BEFORE TiledLighting so it can be restored as a
     // floor afterwards. Root cause of "pitch-black cast shadows on terrain while the building's
@@ -976,8 +1159,10 @@ float4 main(PixelInput input) : SV_TARGET
     half4 color = half4(surf.albedo, 1.0h);
     ApplyLighting(surf, lighting, color);
 
-    // Water layer: fake reflection + Fresnel gloss on top of lit surface
-    if (wetness > 0.001f)
+    // Water layer: fake reflection + Fresnel gloss on top of lit surface.
+    // Gated by wetSpec (not wetness) so a submerged seabed contributes no sky/sun
+    // reflection — that mirror is the ocean surface above, not the wet ground below.
+    if (wetSpec > 0.001f)
     {
         float3 waterN = normalize(lerp(worldN, input.normal, wetness * 0.6f));
         float3 waterR = reflect(-surf.V, waterN);
@@ -1001,7 +1186,7 @@ float4 main(PixelInput input) : SV_TARGET
             envColor = half3(0.35h, 0.45h, 0.7h) * half(saturate(waterR.y * 0.5 + 0.5));
         }
 
-        color.rgb += envColor * half(fresnel * wetness * 0.65);
+        color.rgb += envColor * half(fresnel * wetSpec * 0.65);
     }
 
     // Fog — same as standard object pipeline

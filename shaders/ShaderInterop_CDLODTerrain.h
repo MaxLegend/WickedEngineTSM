@@ -62,6 +62,27 @@ CBUFFER(CDLODTerrainCB, CBSLOT_CDLOD_TERRAIN)
     float  terrainCastShadowLift;
     float  _padParallax;
 
+    // --- Triplanar material projection (VT bake) ---
+    // Removes texture stretching on steep slopes: each material is projected along the 3 world
+    // axes (X/Y/Z) and blended by the geometric normal, instead of a single top-down projection.
+    // Baked into the VT tile, so a change schedules a full VT re-bake (not live like POM).
+    int    vtTriplanarEnabled;         // 0 = planar top-down (legacy), 1 = triplanar world-axis
+    float  vtTriplanarSharpness;       // axis-blend exponent (higher = tighter transition, ~6)
+
+    // --- Wetmap specular submersion gate (terrainCDLOD_PS) ---
+    // Wet sheen (low-roughness sun glint + the water reflection layer) is an air/water
+    // SURFACE effect: once the ground lies below the ocean surface it must fade out, or
+    // the seabed "sparkles" with direct sun as if the ocean weren't there. The wet
+    // DIFFUSE darkening is kept; only the specular terms are gated by depth below this level.
+    float  oceanWaterLevel;            // world Y of the ocean surface (-100000 when no ocean → never submerged)
+    float  oceanSubmergeFade;          // metres of depth over which the wet sheen fades to 0
+
+    // Debug hard override of the VT sampling/feedback LOD everywhere on the terrain — bypasses
+    // both the derivative-driven auto LOD and vtLodBias. -1 = auto/off (default). Runtime slider
+    // ("VT FORCED LOD", TERRAIN DEBUG) — lets you directly dial which physical VT tile mip is
+    // requested/resident/sampled, to inspect atlas texel density independent of camera distance.
+    float  vtForcedLod;
+    float3 _padForcedLod;
 };
 
 #endif // WI_SHADERINTEROP_CDLOD_TERRAIN_H

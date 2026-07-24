@@ -1005,6 +1005,29 @@ namespace wi::scene
 		shaderscene.ddgi.cell_size_rcp.z = 1.0f / shaderscene.ddgi.cell_size.z;
 		shaderscene.ddgi.max_distance = std::max(shaderscene.ddgi.cell_size.x, std::max(shaderscene.ddgi.cell_size.y, shaderscene.ddgi.cell_size.z)) * 1.5f;
 
+		// RSIV — Relightable Static Irradiance Volume (socrep): mirror the game-published params
+		// into the scene CB so every shader that includes shadingHF can sample the volume.
+		{
+			const wi::renderer::RSIVParams& rsiv = wi::renderer::GetRSIVParams();
+			const bool active = rsiv.enabled && rsiv.irradiance_texture[0] >= 0;
+			shaderscene.rsiv.grid_dimensions = rsiv.grid_dimensions;
+			shaderscene.rsiv.grid_min = rsiv.grid_min;
+			shaderscene.rsiv.cell_size = rsiv.cell_size;
+			shaderscene.rsiv.cell_size_rcp = XMFLOAT3(
+				rsiv.cell_size.x != 0.0f ? 1.0f / rsiv.cell_size.x : 0.0f,
+				rsiv.cell_size.y != 0.0f ? 1.0f / rsiv.cell_size.y : 0.0f,
+				rsiv.cell_size.z != 0.0f ? 1.0f / rsiv.cell_size.z : 0.0f);
+			shaderscene.rsiv.intensity = active ? rsiv.intensity : 0.0f; // <=0 disables the shader branch
+			shaderscene.rsiv.sky_intensity = 1.0f;
+			shaderscene.rsiv.pad0 = 0.0f;
+			shaderscene.rsiv.pad1 = 0.0f;
+			shaderscene.rsiv.irradiance_texture = XMINT4(
+				active ? rsiv.irradiance_texture[0] : -1,
+				active ? rsiv.irradiance_texture[1] : -1,
+				active ? rsiv.irradiance_texture[2] : -1,
+				active ? rsiv.irradiance_texture[3] : -1);
+		}
+
 		shaderscene.terrain.init();
 		if (terrains.GetCount() > 0)
 		{
@@ -4660,7 +4683,11 @@ namespace wi::scene
 					}
 					instance.instance_id = args.jobIndex;
 					instance.instance_mask = layerMask == 0 ? 0 : 0xFF;
-					if (!object.IsRenderable() || !mesh.IsRenderable())
+					// RAYTRACED_WHEN_HIDDEN keeps custom-drawn geometry (CDLOD terrain / snow — their
+					// ECS object is SetRenderable(false) so a bespoke pass draws them) in the TLAS, so
+					// RTAO / RT reflections / RT shadows still trace their BLAS. Only the object's raster
+					// visibility is suppressed; a flagged, non-renderable object keeps the full 0xFF mask.
+					if ((!object.IsRenderable() && !object.IsRaytracedWhenHidden()) || !mesh.IsRenderable())
 					{
 						instance.instance_mask = 0;
 					}

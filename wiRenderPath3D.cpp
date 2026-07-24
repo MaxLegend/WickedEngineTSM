@@ -960,6 +960,13 @@ namespace wi
 				);
 			}
 
+			// RSIV (socrep): bake-on-dirty + analytic relight of the game-owned irradiance volume.
+			// Runs after the acceleration-structure update so the (dirty-only) software BVH is ready.
+			if (getSceneUpdateEnabled())
+			{
+				wi::renderer::ProcessRSIVUpdate(cmd);
+			}
+
 		});
 
 		static const uint32_t drawscene_flags =
@@ -1112,8 +1119,22 @@ namespace wi
 				// misread it (this project doesn't use MSAA; guard kept for engine reuse).
 				if (terrainDepthSnapshot.IsValid() && depthBuffer_Main.desc.sample_count <= 1)
 				{
+					if (wi::renderer::g_aoDebugLog) { static uint32_t c=0; if((c++%60u)==0u) wi::backlog::post(std::string("[AO][TerrainPrepass] TerrainDepth_Snapshot RAN (depthMain ") + std::to_string(depthBuffer_Main.desc.width) + "x" + std::to_string(depthBuffer_Main.desc.height) + " -> snapshot)"); }
 					wi::renderer::TerrainDepth_Snapshot(depthBuffer_Main, terrainDepthSnapshot, cmd);
 				}
+				else if (wi::renderer::g_aoDebugLog)
+				{
+					static uint32_t c=0; if((c++%120u)==0u)
+						wi::backlog::post(std::string("[AO][TerrainPrepass] Snapshot SKIPPED: snapshot.valid=") +
+							(terrainDepthSnapshot.IsValid()?"1":"0") + " sampleCount=" + std::to_string(depthBuffer_Main.desc.sample_count),
+							wi::backlog::LogLevel::Warning);
+				}
+			}
+			else if (wi::renderer::g_aoDebugLog)
+			{
+				static uint32_t c=0; if((c++%120u)==0u)
+					wi::backlog::post("[AO][TerrainPrepass] cdlodTerrainPrepassCallback NOT set -> terrain never enters the depth prepass (AO sees no terrain)",
+						wi::backlog::LogLevel::Warning);
 			}
 
 		});
@@ -1159,7 +1180,16 @@ namespace wi
 			// here would patch real depth with stale/uninitialized data.
 			if (cdlodTerrainPrepassCallback && terrainDepthSnapshot.IsValid() && depthBuffer_Main.desc.sample_count <= 1)
 			{
+				if (wi::renderer::g_aoDebugLog) { static uint32_t c=0; if((c++%60u)==0u) wi::backlog::post("[AO][ComputeEffects] TerrainDepth_Patch RAN -> merged terrain into rtLinearDepth + depthBuffer_Copy pyramids (all mips)"); }
 				wi::renderer::TerrainDepth_Patch(visibilityResources, terrainDepthSnapshot, cmd);
+			}
+			else if (wi::renderer::g_aoDebugLog)
+			{
+				static uint32_t c=0; if((c++%120u)==0u)
+					wi::backlog::post(std::string("[AO][ComputeEffects] TerrainDepth_Patch SKIPPED: prepassCb=") +
+						(cdlodTerrainPrepassCallback?"1":"0") + " snapshot.valid=" + (terrainDepthSnapshot.IsValid()?"1":"0") +
+						" sampleCount=" + std::to_string(depthBuffer_Main.desc.sample_count),
+						wi::backlog::LogLevel::Warning);
 			}
 
 			wi::renderer::ComputeTiledLightCulling(
@@ -1952,12 +1982,36 @@ namespace wi
 			GetDevice()->Barrier(GPUBarrier::Aliasing(&rtParticleDistortion, &rtAO), cmd);
 		}
 
+		// ── AO PIPELINE DIAG ─────────────────────────────────────────────────────────
+		// Full per-frame state snapshot (throttled ~1/sec) so we can see, from the log alone,
+		// whether the requested mode is actually dispatched and whether the resources it reads
+		// (rtLinearDepth pyramid + depthBuffer_Copy pyramid) are valid & the expected size.
+		if (wi::renderer::g_aoDebugLog)
+		{
+			static uint32_t s_frame = 0;
+			if ((s_frame++ % 60u) == 0u)
+			{
+				const char* aoNames[] = { "DISABLED", "SSAO", "HBAO", "MSAO", "RTAO" };
+				const int m = (int)getAO();
+				auto texInfo = [](const wi::graphics::Texture& t) -> std::string {
+					if (!t.IsValid()) return "INVALID";
+					return std::to_string(t.desc.width) + "x" + std::to_string(t.desc.height) +
+						" mips=" + std::to_string(t.desc.mip_levels);
+				};
+				wi::backlog::post(std::string("[AO][RenderAO] enabled=") + (getAOEnabled() ? "1" : "0") +
+					" mode=" + ((m >= 0 && m <= 4) ? aoNames[m] : "?") +
+					" power=" + std::to_string(getAOPower()) + " range=" + std::to_string(getAORange()) +
+					" | rtAO=" + texInfo(rtAO) +
+					" | rtLinearDepth=" + texInfo(rtLinearDepth) +
+					" | depthBuffer_Copy=" + texInfo(depthBuffer_Copy) +
+					" | terrainDepthSnapshot=" + texInfo(terrainDepthSnapshot),
+					wi::backlog::LogLevel::Default);
+			}
+		}
+
 		if (getAOEnabled())
 		{
-			// [AO DIAG] Trace the active AO mode once per change. NOTE: all of these read
-			// rtLinearDepth, which Visibility_Prepare reconstructs from the primitiveID buffer —
-			// so the custom CDLOD terrain (no primitiveID) is NOT represented in the AO input;
-			// terrain pixels get the building silhouette halo, not real ground occlusion.
+			// [AO DIAG] Trace the active AO mode once per change.
 			{
 				static int s_lastAOMode = -999;
 				const int aoMode = (int)getAO();
@@ -1966,15 +2020,16 @@ namespace wi
 					s_lastAOMode = aoMode;
 					const char* aoNames[] = { "DISABLED", "SSAO", "HBAO", "MSAO", "RTAO" };
 					const char* nm = (aoMode >= 0 && aoMode <= 4) ? aoNames[aoMode] : "?";
-					wi::backlog::post(std::string("[RenderPath3D::RenderAO] mode=") + nm +
+					wi::backlog::post(std::string("[AO][RenderAO] MODE CHANGED -> ") + nm +
 						" power=" + std::to_string(getAOPower()) +
-						" range=" + std::to_string(getAORange()) +
-						" -> rtAO (input rtLinearDepth is primitiveID-derived; custom terrain NOT included)");
+						" range=" + std::to_string(getAORange()),
+						wi::backlog::LogLevel::Success);
 				}
 			}
 			switch (getAO())
 			{
 			case AO_SSAO:
+				if (wi::renderer::g_aoDebugLog) { static uint32_t c=0; if((c++%60u)==0u) wi::backlog::post("[AO][RenderAO] dispatch -> Postprocess_SSAO"); }
 				wi::renderer::Postprocess_SSAO(
 					ssaoResources,
 					rtLinearDepth,
@@ -1986,16 +2041,19 @@ namespace wi
 				);
 				break;
 			case AO_HBAO:
+				if (wi::renderer::g_aoDebugLog) { static uint32_t c=0; if((c++%60u)==0u) wi::backlog::post("[AO][RenderAO] dispatch -> Postprocess_HBAO"); }
 				wi::renderer::Postprocess_HBAO(
 					ssaoResources,
 					*camera,
 					rtLinearDepth,
 					rtAO,
 					cmd,
-					getAOPower()
+					getAOPower(),
+					getAORange()
 				);
 				break;
 			case AO_MSAO:
+				if (wi::renderer::g_aoDebugLog) { static uint32_t c=0; if((c++%60u)==0u) wi::backlog::post("[AO][RenderAO] dispatch -> Postprocess_MSAO"); }
 				wi::renderer::Postprocess_MSAO(
 					msaoResources,
 					*camera,
@@ -2006,6 +2064,7 @@ namespace wi
 				);
 				break;
 			case AO_RTAO:
+				if (wi::renderer::g_aoDebugLog) { static uint32_t c=0; if((c++%60u)==0u) wi::backlog::post("[AO][RenderAO] dispatch -> Postprocess_RTAO"); }
 				wi::renderer::Postprocess_RTAO(
 					rtaoResources,
 					*scene,
@@ -2019,6 +2078,13 @@ namespace wi
 			case AO_DISABLED:
 				break;
 			}
+		}
+		else if (wi::renderer::g_aoDebugLog)
+		{
+			static uint32_t c = 0;
+			if ((c++ % 120u) == 0u)
+				wi::backlog::post("[AO][RenderAO] getAOEnabled()==FALSE -> no AO pass this frame (rtAO stays cleared/aliased)",
+					wi::backlog::LogLevel::Warning);
 		}
 	}
 	void RenderPath3D::RenderSSR(CommandList cmd) const

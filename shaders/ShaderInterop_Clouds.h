@@ -59,4 +59,13 @@ CBUFFER(CloudRenderParams, CBSLOT_RENDERER_CLOUDS)
     float  cloudBrightness;     // final scatter scale — lowers how much clouds add to HDR (bloom/exposure)
 };
 
+// ----------------------------------------------------------------------------
+// UPSAMPLE: composites the half-resolution raymarch (see CloudRenderer::RenderHalfRes)
+// onto the full-res scene with a single bilinear tap. PUSH CONSTANT (<= 48 bytes).
+// ----------------------------------------------------------------------------
+struct CloudUpsamplePushConstants
+{
+    int halfResTexIndex;    // bindless SRV index of the half-res cloud buffer
+};
+
 #endif // SHADERINTEROP_CLOUDS_H

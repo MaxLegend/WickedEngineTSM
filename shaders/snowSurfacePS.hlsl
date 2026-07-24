@@ -172,6 +172,20 @@ albedo = pow(max(albedo, 0.001), 2.2);
       //   ao = max(surfSample.b, 0.05);
     }
 
+    // Screen-space AO — snow reads the same rtAO buffer as terrain/roads (bound on the camera CB
+    // for the whole frame). Snow is drawn after the AO passes and carries no primitiveID, so the
+    // sampled value is the AO of the opaque ground beneath it — a good proxy for snow-on-ground
+    // occlusion. Folded into `ao`, which scales both the diffuse and ambient terms below, at full
+    // strength to match the terrain (no floor). With AO=RTAO the buffer stays 1 here → a no-op.
+    [branch]
+    if (GetCamera().texture_ao_index >= 0)
+    {
+        float2 aoUV = input.pos.xy * GetCamera().internal_resolution_rcp;
+        float screenAO = bindless_textures_half4[descriptor_index(GetCamera().texture_ao_index)]
+            .SampleLevel(sampler_linear_clamp, aoUV, 0).r;
+        ao *= screenAO;
+    }
+
     // ========================================================================
     // DISPLACEMENT — subtle color darkening in valleys
     // ========================================================================

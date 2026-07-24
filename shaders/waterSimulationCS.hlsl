@@ -12,6 +12,9 @@ StructuredBuffer<WaterCell> waterPrevious : register(t0);      // Previous frame
 StructuredBuffer<float> terrainHeights : register(t1);          // Terrain height map (read-only)
 StructuredBuffer<float> waterTemperatureField : register(t2); // Per-cell TEMPERATURE °C (low-res, read-only)
 RWStructuredBuffer<WaterCell> waterCurrent : register(u0);     // Current frame state (write)
+// Any-water flag (bit0), cleared by the CPU each frame. Feeds the dry-out detector that
+// re-latches WaterSystemGPU::m_hasContent to false so a fully-drained grid stops simulating.
+RWByteAddressBuffer waterStatus : register(u1);
 
 // ---- Per-cell temperature (drives the freeze target) -----------------------
 // Bilinear sample of the low-res temperature field (°C) at a grid UV in [0..1].
@@ -391,4 +394,10 @@ void main(uint3 DTid : SV_DispatchThreadID)
     outputCell.freeze = newFreeze;
 
     waterCurrent[idx] = outputCell;
+
+    // Dry-out detector: flag "grid still holds water" for the CPU. The 0.5mm floor sits
+    // BELOW the render PS's 1mm dry-cell discard, so a cell counted wet here is at most
+    // invisible — the flag can never read 0 while any water is still on screen.
+    if (outputCell.waterHeight > 0.0005f)
+        waterStatus.InterlockedOr(0, 1u);
 }

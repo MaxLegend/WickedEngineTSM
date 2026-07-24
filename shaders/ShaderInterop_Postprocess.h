@@ -64,6 +64,7 @@ static const uint SSR_TILESIZE = 32;
 static const uint POSTPROCESS_HBAO_THREADCOUNT = 320;
 #define hbao_direction postprocess.params0.xy
 #define hbao_power postprocess.params0.z
+#define hbao_range postprocess.params0.w   // world-space AO radius (metres); fixed, not depth-scaled
 #define hbao_uv_to_view_A postprocess.params1.xy
 #define hbao_uv_to_view_B postprocess.params1.zw
 

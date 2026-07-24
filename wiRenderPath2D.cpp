@@ -3,6 +3,7 @@
 #include "wiSprite.h"
 #include "wiSpriteFont.h"
 #include "wiRenderer.h"
+#include "wiProfiler.h"
 
 using namespace wi::graphics;
 
@@ -234,6 +235,11 @@ namespace wi
 		}
 		device->RenderPassBegin(rp, rp_count, cmd);
 
+		// GPU range for the whole 2D layer + GUI pass (was previously untracked by the
+		// profiler — only had a debug EventBegin marker). Covers sprites, fonts and the
+		// custom SovietGUI drawn via GetGUI().Render below.
+		auto range2d = wi::profiler::BeginRangeGPU("2D / GUI", cmd);
+
 		Viewport vp;
 		vp.width = (float)rtFinal.GetDesc().width;
 		vp.height = (float)rtFinal.GetDesc().height;
@@ -276,6 +282,8 @@ namespace wi
 		device->EventEnd(cmd);
 
 		GetGUI().Render(*this, cmd);
+
+		wi::profiler::EndRange(range2d); // 2D / GUI
 
 		device->RenderPassEnd(cmd);
 

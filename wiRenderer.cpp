@@ -5407,6 +5407,46 @@ void UpdateRenderData(
 	void SetCDLODTerrainShadowCallback(CDLODTerrainShadowCallback callback)
 	{
 		s_cdlodTerrainShadowCallback = callback;
+	}
+
+	static CDLODTerrainShadowPrepareCallback s_cdlodTerrainShadowPrepareCallback = nullptr;
+
+	void SetCDLODTerrainShadowPrepareCallback(CDLODTerrainShadowPrepareCallback callback)
+	{
+		s_cdlodTerrainShadowPrepareCallback = callback;
+	}
+
+	// RSIV — Relightable Static Irradiance Volume (socrep)
+	static RSIVParams s_rsivParams;
+	static RSIVUpdateCallback s_rsivUpdateCallback = nullptr;
+	static bool s_rsivEnabledRequested = false;
+
+	void SetRSIVParams(const RSIVParams& params)
+	{
+		s_rsivParams = params;
+	}
+	const RSIVParams& GetRSIVParams()
+	{
+		return s_rsivParams;
+	}
+	void SetRSIVEnabled(bool value)
+	{
+		s_rsivEnabledRequested = value;
+	}
+	bool GetRSIVEnabled()
+	{
+		return s_rsivEnabledRequested;
+	}
+	void SetRSIVUpdateCallback(RSIVUpdateCallback callback)
+	{
+		s_rsivUpdateCallback = callback;
+	}
+	void ProcessRSIVUpdate(CommandList cmd)
+	{
+		if (s_rsivUpdateCallback && s_rsivParams.enabled)
+		{
+			s_rsivUpdateCallback(cmd);
+		}
 	}// MODIFY
 void UpdateRenderDataAsync(
 	const Visibility& vis,
@@ -6699,6 +6739,38 @@ void DrawShadowmaps(
 			ResourceState::SHADER_RESOURCE
 		),
 	};
+
+	// MODIFY: CDLOD terrain shadow prepare — hand the game the EXACT per-cascade frustums
+	// (same CreateDirLightShadowCams call as the directional case below) BEFORE the atlas
+	// render pass begins, so it can cull its shadow node set per cascade and upload the
+	// compacted node lists (buffer updates are illegal inside a render pass). Mirrors the
+	// per-object cascade test at shcams[cascade].frustum.CheckBoxFast below — the terrain
+	// gets the same treatment ECS objects already have. First shadow-casting directional
+	// light only (this project has a single sun; the moon never casts).
+	if (s_cdlodTerrainShadowPrepareCallback)
+	{
+		for (uint32_t lightIndex : vis.visibleLights)
+		{
+			const LightComponent& light = vis.scene->lights[lightIndex];
+			if (light.GetType() != LightComponent::DIRECTIONAL || light.IsInactive())
+				continue;
+			if (!light.IsCastingShadow() || light.IsStatic())
+				continue;
+			if (max_shadow_resolution_2D == 0 && light.forced_shadow_resolution < 0)
+				continue;
+			const uint32_t prepare_cascade_count = std::min(uint(light.cascade_distances.size() + vis.scene->character_dedicated_shadows.size()), max_viewport_count);
+			if (prepare_cascade_count == 0)
+				continue;
+			SHCAM* prepare_shcams = (SHCAM*)alloca(sizeof(SHCAM) * prepare_cascade_count);
+			CreateDirLightShadowCams(light, *vis.camera, prepare_shcams, prepare_cascade_count, vis.visibleLightShadowRects[lightIndex], vis.scene->character_dedicated_shadows.data(), vis.scene->character_dedicated_shadows.size());
+			wi::primitive::Frustum* prepare_frustums = (wi::primitive::Frustum*)alloca(sizeof(wi::primitive::Frustum) * prepare_cascade_count);
+			for (uint32_t c = 0; c < prepare_cascade_count; ++c)
+				prepare_frustums[c] = prepare_shcams[c].frustum;
+			s_cdlodTerrainShadowPrepareCallback(cmd, prepare_frustums, prepare_cascade_count);
+			break;
+		}
+	}
+
 	device->RenderPassBegin(rp, arraysize(rp), cmd);
 
 	for (uint32_t lightIndex : vis.visibleLights)
@@ -6851,7 +6923,9 @@ void DrawShadowmaps(
 					scissor.from_viewport(vp);
 					device->BindScissorRects(1, &scissor, cmd);
 
-					s_cdlodTerrainShadowCallback(cmd);
+					// cascadeIndex selects the per-cascade culled node list uploaded by the
+					// prepare callback before this render pass (see above).
+					s_cdlodTerrainShadowCallback(cmd, cascade);
 				}
 			}
 
@@ -11959,6 +12033,28 @@ void TerrainDepth_Patch(
 	device->EventBegin("TerrainDepth_Patch", cmd);
 	auto range = wi::profiler::BeginRangeGPU("TerrainDepth_Patch", cmd);
 
+	if (wi::renderer::g_aoDebugLog)
+	{
+		static uint32_t c = 0;
+		if ((c++ % 60u) == 0u)
+		{
+			auto ti = [](const Texture* t) -> std::string {
+				if (!t || !t->IsValid()) return "NULL/INVALID";
+				return std::to_string(t->desc.width) + "x" + std::to_string(t->desc.height) + " mips=" + std::to_string(t->desc.mip_levels);
+			};
+			wi::backlog::post(std::string("[AO][TerrainDepth_Patch] snapshot=") +
+				std::to_string(terrain_depth_snapshot.desc.width) + "x" + std::to_string(terrain_depth_snapshot.desc.height) +
+				" | res.depthbuffer(=depthBuffer_Copy)=" + ti(res.depthbuffer) +
+				" | res.lineardepth(=rtLinearDepth)=" + ti(res.lineardepth) +
+				" -> writes mip0..4 of BOTH (this is what SSAO mip1 / HBAO mip1 later read)",
+				wi::backlog::LogLevel::Default);
+			if (res.depthbuffer && res.depthbuffer->desc.mip_levels < 2)
+				wi::backlog::post("[AO][TerrainDepth_Patch] !!! depthBuffer_Copy has <2 mips — SSAO mip1 read invalid", wi::backlog::LogLevel::Error);
+			if (res.lineardepth && res.lineardepth->desc.mip_levels < 2)
+				wi::backlog::post("[AO][TerrainDepth_Patch] !!! rtLinearDepth has <2 mips — HBAO mip1 read invalid", wi::backlog::LogLevel::Error);
+		}
+	}
+
 	BindCommonResources(cmd);
 
 	device->BindResource(&terrain_depth_snapshot, 0, cmd);
@@ -12844,6 +12940,21 @@ void Postprocess_SSAO(
 	ssao_range = range;
 	ssao_samplecount = (float)samplecount;
 	ssao_power = power;
+
+	if (wi::renderer::g_aoDebugLog)
+	{
+		static uint32_t c = 0;
+		if ((c++ % 60u) == 0u)
+		{
+			// SSAO reconstructs P from texture_depth (depthBuffer_Copy) mip1, compares vs texture_lineardepth mip0
+			wi::backlog::post(std::string("[AO][SSAO] ENTER out=") + std::to_string(desc.width) + "x" + std::to_string(desc.height) +
+				" | reconstructs from texture_depth mip1 + compares texture_lineardepth mip0" +
+				" | lineardepth param=" + std::to_string(lineardepth.desc.width) + "x" + std::to_string(lineardepth.desc.height) +
+				" mips=" + std::to_string(lineardepth.desc.mip_levels) +
+				" | range=" + std::to_string(range) + " samples=" + std::to_string(samplecount) + " power=" + std::to_string(power),
+				wi::backlog::LogLevel::Default);
+		}
+	}
 	device->PushConstants(&postprocess, sizeof(postprocess), cmd);
 
 	const GPUResource* uavs[] = {
@@ -12890,7 +13001,8 @@ void Postprocess_HBAO(
 	const Texture& lineardepth,
 	const Texture& output,
 	CommandList cmd,
-	float power
+	float power,
+	float range
 )
 {
 	device->EventBegin("Postprocess_HBAO", cmd);
@@ -12908,6 +13020,29 @@ void Postprocess_HBAO(
 	postprocess.params0.x = 1;
 	postprocess.params0.y = 0;
 	hbao_power = power;
+	// World-space AO radius (metres). The AO RANGE slider is scaled ×10 so its 0..4 travel maps
+	// to a ~0..40 m HBAO radius — SSAO uses the same slider as a raw metre value (~1.5 m), which
+	// is far too small for the km-scale terrain's creases, so HBAO needs the larger footprint.
+	hbao_range = range * 10.0f;
+
+	if (wi::renderer::g_aoDebugLog)
+	{
+		static uint32_t c = 0;
+		if ((c++ % 60u) == 0u)
+		{
+			wi::backlog::post(std::string("[AO][HBAO] ENTER out=") + std::to_string(desc.width) + "x" + std::to_string(desc.height) +
+				" | reads global texture_lineardepth mip1 (bindless idx=" + std::to_string(camera.texture_lineardepth_index) + ")" +
+				" | input lineardepth param=" + std::to_string(lineardepth.desc.width) + "x" + std::to_string(lineardepth.desc.height) +
+				" mips=" + std::to_string(lineardepth.desc.mip_levels) +
+				" | res.temp=" + std::string(res.temp.IsValid() ? "valid" : "INVALID") +
+				" | power=" + std::to_string(power) + " worldRadius=" + std::to_string(range * 10.0f) + "m",
+				wi::backlog::LogLevel::Default);
+			if (lineardepth.desc.mip_levels < 2)
+				wi::backlog::post("[AO][HBAO] !!! lineardepth has <2 mips — HBAO's mip1 read is INVALID", wi::backlog::LogLevel::Error);
+			if (camera.texture_lineardepth_index < 0)
+				wi::backlog::post("[AO][HBAO] !!! camera.texture_lineardepth_index < 0 — HBAO reads an UNBOUND lineardepth (all sky) -> blank", wi::backlog::LogLevel::Error);
+		}
+	}
 
 	// Load first element of projection matrix which is the cotangent of the horizontal FOV divided by 2.
 	const float TanHalfFovH = 1.0f / camera.Projection.m[0][0];
@@ -13095,6 +13230,17 @@ void Postprocess_MSAO(
 {
 	device->EventBegin("Postprocess_MSAO", cmd);
 	auto prof_range = wi::profiler::BeginRangeGPU("MSAO", cmd);
+
+	if (wi::renderer::g_aoDebugLog)
+	{
+		static uint32_t c = 0;
+		if ((c++ % 60u) == 0u)
+			wi::backlog::post(std::string("[AO][MSAO] ENTER out=") + std::to_string(output.desc.width) + "x" + std::to_string(output.desc.height) +
+				" | rebuilds own depth chain from lineardepth mip0 (=" + std::to_string(lineardepth.desc.width) + "x" + std::to_string(lineardepth.desc.height) +
+				" mips=" + std::to_string(lineardepth.desc.mip_levels) + ") | power=" + std::to_string(power) +
+				" (power drives RejectionFalloff=2*power, NOT darkness)",
+				wi::backlog::LogLevel::Default);
+	}
 
 	// Pre-clear:
 	{
@@ -13573,16 +13719,26 @@ void Postprocess_RTAO(
 )
 {
 	if (!device->CheckCapability(GraphicsDeviceCapability::RAYTRACING))
+	{
+		if (wi::renderer::g_aoDebugLog) { static uint32_t c=0; if((c++%120u)==0u) wi::backlog::post("[AO][RTAO] SKIP: GPU has no RAYTRACING capability", wi::backlog::LogLevel::Warning); }
 		return;
+	}
 
 	if (!scene.TLAS.IsValid())
+	{
+		if (wi::renderer::g_aoDebugLog) { static uint32_t c=0; if((c++%120u)==0u) wi::backlog::post("[AO][RTAO] SKIP: scene.TLAS INVALID (acceleration structure not built this frame)", wi::backlog::LogLevel::Warning); }
 		return;
+	}
 
 	if (wi::jobsystem::IsBusy(raytracing_ctx))
+	{
+		if (wi::renderer::g_aoDebugLog) { static uint32_t c=0; if((c++%120u)==0u) wi::backlog::post("[AO][RTAO] SKIP: raytracing_ctx busy (BLAS/TLAS still building)", wi::backlog::LogLevel::Warning); }
 		return;
+	}
 
 	device->EventBegin("Postprocess_RTAO", cmd);
 	auto prof_range = wi::profiler::BeginRangeGPU("RTAO", cmd);
+	if (wi::renderer::g_aoDebugLog) { static uint32_t c=0; if((c++%60u)==0u) wi::backlog::post(std::string("[AO][RTAO] ENTER out=") + std::to_string(output.desc.width) + "x" + std::to_string(output.desc.height) + " | traces scene.TLAS (only ECS objects with instance_mask!=0; terrain needs RAYTRACED_WHEN_HIDDEN) | reads primitiveID buffer, NOT patched depth -> terrain pixels skipped", wi::backlog::LogLevel::Default); }
 
 	if (res.frame == 0)
 	{
@@ -17100,6 +17256,7 @@ void Postprocess_Sharpen(
 	float amount
 )
 {
+	ScopedGPUProfiling("Sharpen", cmd);
 	device->EventBegin("Postprocess_Sharpen", cmd);
 
 	device->BindComputeShader(&shaders[CSTYPE_POSTPROCESS_SHARPEN], cmd);
@@ -17210,6 +17367,7 @@ void Postprocess_Tonemap(
 		return;
 	}
 
+	ScopedGPUProfiling("Tonemap", cmd);
 	device->EventBegin("Postprocess_Tonemap", cmd);
 
 	device->Barrier(GPUBarrier::Image(&output, output.desc.layout, ResourceState::UNORDERED_ACCESS), cmd);
@@ -18080,6 +18238,7 @@ void Postprocess_Chromatic_Aberration(
 	float amount
 )
 {
+	ScopedGPUProfiling("Chromatic Aberration", cmd);
 	device->EventBegin("Postprocess_Chromatic_Aberration", cmd);
 
 	device->BindComputeShader(&shaders[CSTYPE_POSTPROCESS_CHROMATIC_ABERRATION], cmd);
