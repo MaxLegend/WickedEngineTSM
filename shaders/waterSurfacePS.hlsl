@@ -253,12 +253,33 @@ float4 main(WaterPSInput input) : SV_TARGET
     return float4(depthVis, depthVis, 1.0 - depthVis, 1.0);
 #endif
 
-    // ── Dry-cell discard (depth is written only where real water exists) ──────
-    if (input.waterDepth < 0.0)
-        discard;
+    half4 flow = texture_waterFlow.SampleLevel(sampler_linear_clamp, input.uv, 0);
 
-    half4  flow    = texture_waterFlow.SampleLevel(sampler_linear_clamp, input.uv, 0);
-    float  ppDepth = (float)flow.x;
+    // ── Per-pixel shoreline ───────────────────────────────────────────────────
+    // Depth from the SIM GRID is one value per cell, so the water edge (and every
+    // depth-driven effect) can only ever be as sharp as a cell — after a terrain edit
+    // under a pool that reads as visible squares. When the CDLOD heightfield is bound,
+    // the true depth is measured per pixel: interpolated water surface Y minus the real
+    // terrain Y at this exact pixel. It follows the edited relief immediately and also
+    // subsumes the old cliff hack (on a cliff face terrainY > surfaceY → discard).
+    float ppDepth;
+    [branch]
+    if (terrainHeightmapIndex >= 0)
+    {
+        float2 tuv = saturate((input.worldPos.xz - waterTerrainWorldMin) / waterTerrainWorldSize);
+        float  h   = bindless_textures_float[descriptor_index(terrainHeightmapIndex)]
+                        .SampleLevel(sampler_linear_clamp, tuv, 0);
+        float  terrainY = lerp(terrainHeightMin, terrainHeightMax, h);
+        ppDepth = input.worldPos.y - terrainY;
+    }
+    else
+    {
+        // ── Legacy path: dry-cell discard by the per-vertex flag + cell depth ──
+        if (input.waterDepth < 0.0)
+            discard;
+        ppDepth = (float)flow.x;
+    }
+
     if (ppDepth < 0.001)
         discard;
     if (ppDepth < 0.1 && ppDepth < ditherPattern(input.pos.xy) * 0.15)

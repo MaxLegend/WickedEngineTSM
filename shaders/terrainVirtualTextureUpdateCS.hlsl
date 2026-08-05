@@ -2,10 +2,24 @@
 #include "BlockCompress.hlsli"
 #include "ColorSpaceUtility.hlsli"
 #include "ShaderInterop_CDLODTerrain.h"
+#include "terrainFBM.hlsli"   // anti-tiling C: kTerrainDualFreqRatio + TerrainDualFreqMix (shared with the PS)
 
 #define BLENDMAP_BASE_LAYERS 4         // base, slope, low, high
 #define BLENDMAP_VARIANT_LAYERS 4      // варианты
 #define BLENDMAP_BIOME_LAYERS 4        // биомы
+
+// ============================================================================
+// SURFACE MAP ALPHA = HEIGHT (displacement), not reflectance
+//
+// The surface atlas is BC3: RGB = (AO, roughness, metalness) and a separate 8-bit alpha block.
+// terrainCDLOD_PS never read the alpha (it only uses .r/.g/.b), while reflectance was written
+// there — so the one channel with its own high-quality BC block was dead weight.
+// It now carries the BLENDED displacement of all materials in the texel, which is what lets the
+// PS raymarch parallax against the VT itself (VT_POM) instead of only inside the detail layer:
+// with the detail layer off, POM used to disappear entirely.
+// Default when a material has no displacement map: 1.0 = "surface at full height" → depth
+// (1 - height) = 0 → the march exits immediately and POM is a no-op. Never seed it with 0.
+// ============================================================================
 
 
 PUSHCONSTANT(push, TerrainVirtualTexturePush);
@@ -92,6 +106,30 @@ half4 TP_Sample(Texture2D tex, float2 uvX, float2 uvY, float2 uvZ, float3 blend,
     return c;
 }
 
+// ===== ANTI-TILING C (dual-frequency) — BAKE SIDE ====================================
+// Mirrors the PS detail layer: sample the material a 2nd time at kTerrainDualFreqRatio and lerp
+// by the same FBM mask, dissolving the visible base repeat. Baking it means the far field (VT
+// only, detail layer faded or off) keeps the same broken-up look instead of falling back to the
+// raw tile — previously the effect died exactly where the repeat is most obvious, on open ground.
+//
+// The 2nd sample's SOURCE MIP has to move with the scale: at ratio r one output texel covers r
+// times fewer material repeats, so the correct mip is finer by log2(r) (negative). Skipping this
+// would read an over-blurred mip and the mix would just wash the tile out instead of re-detailing.
+// mixT is precomputed per texel by the caller (one FBM per texel, not per material).
+half4 TP_SampleDualFreq(Texture2D tex, float2 uvX, float2 uvY, float2 uvZ, float3 blend,
+                        float lod, float mixT)
+{
+    half4 c1 = TP_Sample(tex, uvX, uvY, uvZ, blend, lod);
+    [branch]
+    if (vtDualFreqEnabled == 0)
+        return c1;
+
+    const float r = kTerrainDualFreqRatio;
+    const float lod2 = max(0.0f, lod + log2(r));
+    half4 c2 = TP_Sample(tex, uvX * r, uvY * r, uvZ * r, blend, lod2);
+    return lerp(c1, c2, (half)mixT);
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 DTid : SV_DispatchThreadID)
 {
@@ -133,6 +171,18 @@ void main(uint3 DTid : SV_DispatchThreadID)
 		// Material UV: tile the DDS vtMaterialTilingScale times across the terrain.
 		// uv is in [0..1] terrain space, uv2 drives DDS wrap sampling directly.
 		const float2 uv2 = float2(uv.x, 1 - uv.y) * vtMaterialTilingScale;
+
+		// ===== ANTI-TILING C mask (per texel) =====
+		// Same field the PS detail layer uses: FBM over CENTERED world XZ. The bake works in
+		// terrain UV, so rebuild world XZ exactly as the VS does (terrainUV = (worldXZ-min)/size)
+		// — any mismatch would give the near and far fields two different masks.
+		float dualFreqMix = 0.5f;
+		[branch]
+		if (vtDualFreqEnabled != 0)
+		{
+			float2 worldXZ = terrainWorldMin + uv * float2(terrainWorldSizeX, terrainWorldSizeZ);
+			dualFreqMix = TerrainDualFreqMix(worldXZ);
+		}
 
 		// ===== TRIPLANAR SETUP (per texel) =====
 		// uvY == legacy uv2 (top-down). uvX/uvZ add the vertical (world-Y) projections; the
@@ -283,7 +333,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 					float2 dim = 0;
 					tex.GetDimensions(dim.x, dim.y);
 					float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
-					half4 baseColorMap = TP_Sample(tex, uvX, uv2, uvZ, tp_blend, lod);
+					half4 baseColorMap = TP_SampleDualFreq(tex, uvX, uv2, uvZ, tp_blend, lod, dualFreqMix);
 					baseColor *= baseColorMap;
 				}
 				total_color += weight * baseColor;
@@ -304,7 +354,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 #endif // UPDATE_NORMALMAP
 
 #ifdef UPDATE_SURFACEMAP
-				float4 surface = float4(1, material.GetRoughness(), material.GetMetalness(), material.GetReflectance());
+				// A = DISPLACEMENT (height), not reflectance — see the ALPHA = HEIGHT note above.
+				float4 surface = float4(1, material.GetRoughness(), material.GetMetalness(), 1.0f);
 				[branch]
 				if (material.textures[SURFACEMAP].IsValid())
 				{
@@ -313,7 +364,16 @@ void main(uint3 DTid : SV_DispatchThreadID)
 					tex.GetDimensions(dim.x, dim.y);
 					float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
 					half4 surfaceMap = TP_Sample(tex, uvX, uv2, uvZ, tp_blend, lod);
-					surface *= surfaceMap;
+					surface.rgb *= surfaceMap.rgb;
+				}
+				[branch]
+				if (material.textures[DISPLACEMENTMAP].IsValid())
+				{
+					Texture2D dtex = bindless_textures[descriptor_index(material.textures[DISPLACEMENTMAP].texture_descriptor)];
+					float2 ddim = 0;
+					dtex.GetDimensions(ddim.x, ddim.y);
+					float dlod = ComputeMaterialLOD(ddim, push.resolution_rcp);
+					surface.a = TP_Sample(dtex, uvX, uv2, uvZ, tp_blend, dlod).r;
 				}
 				total_color += weight * surface;
 #endif // UPDATE_SURFACEMAP
@@ -362,7 +422,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 				float2 dim = 0;
 				tex.GetDimensions(dim.x, dim.y);
 				float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
-				half4 baseColorMap = TP_Sample(tex, uvX, uv2, uvZ, tp_blend, lod);
+				half4 baseColorMap = TP_SampleDualFreq(tex, uvX, uv2, uvZ, tp_blend, lod, dualFreqMix);
 				baseColor *= baseColorMap;
 			}
 			total_color += weight * baseColor;
@@ -383,7 +443,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 #endif // UPDATE_NORMALMAP
 
 #ifdef UPDATE_SURFACEMAP
-			float4 surface = float4(1, material.GetRoughness(), material.GetMetalness(), material.GetReflectance());
+			// A = DISPLACEMENT (height), not reflectance — see the ALPHA = HEIGHT note above.
+			float4 surface = float4(1, material.GetRoughness(), material.GetMetalness(), 1.0f);
 			[branch]
 			if (material.textures[SURFACEMAP].IsValid())
 			{
@@ -392,7 +453,16 @@ void main(uint3 DTid : SV_DispatchThreadID)
 				tex.GetDimensions(dim.x, dim.y);
 				float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
 				half4 surfaceMap = TP_Sample(tex, uvX, uv2, uvZ, tp_blend, lod);
-				surface *= surfaceMap;
+				surface.rgb *= surfaceMap.rgb;
+			}
+			[branch]
+			if (material.textures[DISPLACEMENTMAP].IsValid())
+			{
+				Texture2D dtex = bindless_textures[descriptor_index(material.textures[DISPLACEMENTMAP].texture_descriptor)];
+				float2 ddim = 0;
+				dtex.GetDimensions(ddim.x, ddim.y);
+				float dlod = ComputeMaterialLOD(ddim, push.resolution_rcp);
+				surface.a = TP_Sample(dtex, uvX, uv2, uvZ, tp_blend, dlod).r;
 			}
 			total_color += weight * surface;
 #endif // UPDATE_SURFACEMAP

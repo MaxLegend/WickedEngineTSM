@@ -11,10 +11,12 @@ WaterPSInput main(uint vertexID : SV_VertexID)
     uint gridX = vertexID % gridWidth;
     uint gridZ = vertexID / gridWidth;
 
-    float2 uv = float2(
-        (float)gridX / (float)(gridWidth - 1),
-        (float)gridZ / (float)(gridHeight - 1)
-    );
+    // TEXEL-CENTERED uv. The grid vertex (gridX,gridZ) corresponds to simulation cell
+    // (gridX,gridZ), whose texel center is at (i+0.5)/dim — NOT i/(dim-1). The old form
+    // sampled half a texel off, so every bilinear fetch (surface height, depth, freeze)
+    // was shifted half a cell against the geometry: the shoreline "almost" lined up but
+    // never exactly, and the error is what shows up as mis-aligned per-pixel edges.
+    float2 uv = (float2(gridX, gridZ) + 0.5) / float2(gridWidth, gridHeight);
 
     float3 worldPos;
     worldPos.x = gridOrigin.x + gridX * cellSize;
@@ -23,6 +25,7 @@ WaterPSInput main(uint vertexID : SV_VertexID)
     float surfaceHeight = 0.0;
     float waterDepthVal = 0.0;
     float depthGradient = 0.0;
+    float neighborDepthMax = 0.0;   // 1-cell dilation → keeps boundary triangles alive
 
 [branch]
 if (waterHeightTextureIndex >= 0 && waterFlowTextureIndex >= 0)
@@ -43,17 +46,30 @@ if (waterHeightTextureIndex >= 0 && waterFlowTextureIndex >= 0)
     surfaceHeight = centerHeight;
 
     // Depth gradient for PS edge detection (using linear sampling for consistency)
-    float depthX = abs((float)bindless_textures_half4[descriptor_index(waterFlowTextureIndex)]
-        .SampleLevel(sampler_linear_clamp, uv + float2(texelSize.x, 0), 0).x - centerDepth);
-    float depthZ = abs((float)bindless_textures_half4[descriptor_index(waterFlowTextureIndex)]
-        .SampleLevel(sampler_linear_clamp, uv + float2(0, texelSize.y), 0).x - centerDepth);
-    depthGradient = max(depthX, depthZ) * 10.0;
+    float depthR = (float)bindless_textures_half4[descriptor_index(waterFlowTextureIndex)]
+        .SampleLevel(sampler_linear_clamp, uv + float2(texelSize.x, 0), 0).x;
+    float depthL = (float)bindless_textures_half4[descriptor_index(waterFlowTextureIndex)]
+        .SampleLevel(sampler_linear_clamp, uv - float2(texelSize.x, 0), 0).x;
+    float depthD = (float)bindless_textures_half4[descriptor_index(waterFlowTextureIndex)]
+        .SampleLevel(sampler_linear_clamp, uv + float2(0, texelSize.y), 0).x;
+    float depthU = (float)bindless_textures_half4[descriptor_index(waterFlowTextureIndex)]
+        .SampleLevel(sampler_linear_clamp, uv - float2(0, texelSize.y), 0).x;
+    depthGradient = max(abs(depthR - centerDepth), abs(depthD - centerDepth)) * 10.0;
+    neighborDepthMax = max(max(depthR, depthL), max(depthD, depthU));
 }
 
     worldPos.y = surfaceHeight;
 
     const float ABSOLUTE_MIN_DEPTH = 0.001;
     bool hasWater = (waterDepthVal >= ABSOLUTE_MIN_DEPTH);
+
+    // With the per-pixel shoreline available, a dry vertex ADJACENT to water must stay on
+    // screen: its triangle is exactly where the PS carves the real (terrain-following)
+    // water edge. Only vertices with no water in the 4-neighbourhood are culled, which
+    // keeps the "don't rasterize the whole dry map" gate intact.
+    bool perPixelShore = (terrainHeightmapIndex >= 0);
+    bool nearWater     = (neighborDepthMax >= ABSOLUTE_MIN_DEPTH);
+    bool keepVertex    = hasWater || (perPixelShore && nearWater);
 
     float edgeBlendFactor = 1.0;
     [branch]
@@ -76,7 +92,7 @@ if (waterHeightTextureIndex >= 0 && waterFlowTextureIndex >= 0)
 
     output.pos = mul(GetCamera().view_projection, float4(worldPos, 1.0));
 
-    if (hasWater)
+    if (keepVertex)
     {
         // Reversed-Z bias: ~5cm push toward near plane compensates grid discretization at wall edges.
       //  output.pos.z += output.pos.w * 0.0003f;
@@ -84,7 +100,7 @@ if (waterHeightTextureIndex >= 0 && waterFlowTextureIndex >= 0)
     }
     else
     {
-        // FIX: dry-cell cliff-ramp artifact.
+        // FIX: dry-cell cliff-ramp artifact (legacy path / far-from-water vertices).
         // Dry vertices placed at terrainHeight create a linear ramp in clip-space from
         // valley floor (wet, low Y) to cliff base (dry, high Y). CDLOD LOD1 vertex morphing
         // slightly lowers the morphed cliff face depth in depthBuffer_Main, causing the

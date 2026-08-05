@@ -24,6 +24,13 @@ struct Lighting
 	LightingPart direct;
 	LightingPart indirect;
 
+	// Shadow attenuation that light_directional applied to the LAST directional light this
+	// frame (1 = fully lit, 0 = fully shadowed). Tracked alongside the existing math — no
+	// extra shadow map samples — so a caller that needs the shadow term for its own purposes
+	// can reuse it instead of re-running the whole cascade lookup. Used by terrainCDLOD_PS
+	// for its cast-shadow lift, which used to cost a second full shadow_2D per terrain pixel.
+	half3 shadow_directional;
+
 	inline void create(
 		in half3 diffuse_direct,
 		in half3 specular_direct,
@@ -35,12 +42,23 @@ struct Lighting
 		direct.specular = specular_direct;
 		indirect.diffuse = diffuse_indirect;
 		indirect.specular = specular_indirect;
+		shadow_directional = 1;
 	}
 };
 
 inline void ApplyLighting(in Surface surface, in Lighting lighting, inout half4 color)
 {
-	half3 diffuse = lighting.direct.diffuse / PI + lighting.indirect.diffuse * GetGIBoost() * (1 - surface.F) * surface.occlusion + surface.ssgi;
+	// AO also attenuates a portion of the DIRECT diffuse, not only ambient. With the
+	// stock ambient-only term a sun-lit contact (wall base meeting terrain, road edge)
+	// is lit ~90% by direct light, so even correctly computed screen-space AO changed
+	// the final brightness by ~10% and read as "AO does nothing" from a city camera.
+	// Scaling half of the direct term by the same occlusion keeps lit surfaces coherent
+	// while making genuine contact darkening visible in daylight. 0 = stock behaviour.
+	#ifndef APPLYLIGHTING_AO_DIRECT_AFFECT
+	#define APPLYLIGHTING_AO_DIRECT_AFFECT 0.5h
+	#endif
+	const half direct_occlusion = lerp(1.0h, surface.occlusion, (half)APPLYLIGHTING_AO_DIRECT_AFFECT);
+	half3 diffuse = lighting.direct.diffuse / PI * direct_occlusion + lighting.indirect.diffuse * GetGIBoost() * (1 - surface.F) * surface.occlusion + surface.ssgi;
 	half3 specular = lighting.direct.specular + lighting.indirect.specular * surface.occlusion; // reminder: cannot apply surface.F for whole indirect specular, because multiple layers have separate fresnels (sheen, clearcoat)
 	color.rgb = lerp(surface.albedo * diffuse, surface.refraction.rgb, surface.refraction.a);
 	color.rgb += specular;
@@ -63,13 +81,19 @@ inline void light_directional(in ShaderEntity light, in Surface surface, inout L
 		return; // facing away from light
 		
 	half3 light_color = light.GetColor().rgb * shadow_mask;
+	// Shadow-only attenuation, tracked in parallel with light_color so it can be published on
+	// `lighting` (see Lighting::shadow_directional). Every value multiplied in below is one the
+	// shader already computed — this adds arithmetic, never another shadow map sample.
+	half3 shadow_track = 1;
 
 	[branch]
 	if (light.IsCastingShadow() && surface.IsReceiveShadow())
 	{
 		if (GetFrame().options & OPTION_BIT_VOLUMETRICCLOUDS_CAST_SHADOW)
 		{
-			light_color *= shadow_2D_volumetricclouds(surface.P);
+			const half3 vc_shadow = shadow_2D_volumetricclouds(surface.P);
+			light_color *= vc_shadow;
+			shadow_track *= vc_shadow;
 		}
 
 #if defined(SHADOW_MASK_ENABLED) && !defined(TRANSPARENT)
@@ -104,8 +128,12 @@ inline void light_directional(in ShaderEntity light, in Surface surface, inout L
 					[branch]
 					if (cascade_fade > 0 && dither(surface.pixel + GetTemporalAASampleRotation()) < cascade_fade)
 						continue;
-						
-					light_color *= shadow_2D(light, shadow_pos.z, shadow_uv.xy, cascade);
+
+					{
+						const half3 sh = shadow_2D(light, shadow_pos.z, shadow_uv.xy, cascade);
+						light_color *= sh;
+						shadow_track *= sh;
+					}
 					break;
 #else
 					const half3 shadow_main = shadow_2D(light, shadow_pos.z, shadow_uv.xy, cascade, surface.pixel);
@@ -121,18 +149,25 @@ inline void light_directional(in ShaderEntity light, in Surface surface, inout L
 						shadow_uv = clipspace_to_uv(shadow_pos);
 						const half3 shadow_fallback = shadow_2D(light, shadow_pos.z, shadow_uv.xy, cascade, surface.pixel);
 
-						light_color *= lerp(shadow_main, shadow_fallback, cascade_fade);
+						const half3 sh = lerp(shadow_main, shadow_fallback, cascade_fade);
+						light_color *= sh;
+						shadow_track *= sh;
 					}
 					else
 					{
 						light_color *= shadow_main;
+						shadow_track *= shadow_main;
 					}
 					break;
 #endif // CASCADE_DITHERING
 				}
 			}
 		}
-		
+
+		// Publish BEFORE the early-out: a fully shadowed pixel is exactly the case consumers
+		// of shadow_directional care about most (see terrainCDLOD_PS cast-shadow lift).
+		lighting.shadow_directional = shadow_track;
+
 		if (!any(light_color))
 			return; // light color lost after shadow
 	}

@@ -111,6 +111,14 @@ inline void ForwardLighting(inout Surface surface, inout Lighting lighting)
 	}
 
 	[branch]
+	if (!surface.IsGIApplied() && rc3d_enabled())
+	{
+		// RC3D (socrep): world-space Radiance Cascades irradiance volume.
+		lighting.indirect.diffuse = rc3d_sample_irradiance(surface.P, surface.N);
+		surface.SetGIApplied(true);
+	}
+
+	[branch]
 	if (!surface.IsGIApplied() && GetScene().ddgi.probe_buffer >= 0)
 	{
 		lighting.indirect.diffuse = ddgi_sample_irradiance(surface.P, surface.N, surface.dominant_lightdir, surface.dominant_lightcolor);
@@ -392,6 +400,14 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 	{
 		// RSIV (socrep): relightable static irradiance volume (mutually exclusive with DDGI below).
 		lighting.indirect.diffuse = rsiv_sample_irradiance(surface.P, surface.N);
+		surface.SetGIApplied(true);
+	}
+
+	[branch]
+	if (!surface.IsGIApplied() && rc3d_enabled())
+	{
+		// RC3D (socrep): world-space Radiance Cascades irradiance volume.
+		lighting.indirect.diffuse = rc3d_sample_irradiance(surface.P, surface.N);
 		surface.SetGIApplied(true);
 	}
 

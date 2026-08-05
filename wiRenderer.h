@@ -157,6 +157,47 @@ namespace wi::renderer
 	using RSIVUpdateCallback = std::function<void(graphics::CommandList)>;
 	void SetRSIVUpdateCallback(RSIVUpdateCallback callback);
 	void ProcessRSIVUpdate(graphics::CommandList cmd); // invoked by RenderPath3D
+
+	// ── Radiance Cascades — WORLD (socrep) ──────────────────────────────────────────────────────
+	// World-space Radiance Cascades. Like RSIV it publishes an L1-SH irradiance volume (4 Texture3D)
+	// that shading samples via ShaderScene::rc3d, but the volume is produced by voxelizing the scene
+	// and building/merging 3D radiance cascades instead of the RSIV bake+relight.
+	struct RC3DParams
+	{
+		bool enabled = false;
+		XMUINT3 grid_dimensions = XMUINT3(0, 0, 0);
+		XMFLOAT3 grid_min = XMFLOAT3(0, 0, 0);
+		XMFLOAT3 cell_size = XMFLOAT3(1, 1, 1);
+		float intensity = 1.0f;
+		int irradiance_texture[4] = { -1, -1, -1, -1 }; // bindless SRV descriptor indices (one Texture3D per L1 coeff)
+	};
+	void SetRC3DParams(const RC3DParams& params);
+	const RC3DParams& GetRC3DParams();
+	void SetRCWorldEnabled(bool value);
+	bool GetRCWorldEnabled();
+	using RC3DUpdateCallback = std::function<void(graphics::CommandList)>;
+	void SetRC3DUpdateCallback(RC3DUpdateCallback callback);
+	void ProcessRC3DUpdate(graphics::CommandList cmd); // invoked by RenderPath3D (async-prepare)
+
+	// ── Radiance Cascades — SCREEN (socrep) ─────────────────────────────────────────────────────
+	// Screen-space Radiance Cascades. Runs late (after opaque lighting) with access to the frame's
+	// linear depth, gbuffer normal and lit colour; composites indirect diffuse back into the scene.
+	void SetRCScreenEnabled(bool value);
+	bool GetRCScreenEnabled();
+	// Descriptors handed to the screen-space pass by RenderPath3D (all bindless SRV/UAV indices).
+	struct RCScreenFrame
+	{
+		graphics::CommandList cmd = {};
+		int lineardepth_srv = -1;  // linear depth (SRV)
+		int normal_srv = -1;       // world-space gbuffer normal (SRV)
+		int color_srv = -1;        // lit scene colour to bounce (SRV)
+		int output_uav = -1;       // RGBA target to composite indirect diffuse into (UAV)
+		uint32_t width = 0;
+		uint32_t height = 0;
+	};
+	using RCScreenUpdateCallback = std::function<void(const RCScreenFrame&)>;
+	void SetRCScreenUpdateCallback(RCScreenUpdateCallback callback);
+	void ProcessRCScreenUpdate(const RCScreenFrame& frame); // invoked by RenderPath3D
 	// MODIFY
 	bool LoadShader(
 		wi::graphics::ShaderStage stage,
@@ -613,6 +654,14 @@ namespace wi::renderer
 		float power = 1.0f,
 		float range = 1.0f
 		);
+	// Joint-bilateral (depth-aware) upsample of a half-res AO buffer (SSAO/HBAO output) to a
+	// full-res AO buffer, using the full-res + half-res linear depth as the joint term.
+	void Postprocess_AO_Upsample(
+		const wi::graphics::Texture& input_ao_halfres,
+		const wi::graphics::Texture& lineardepth,
+		const wi::graphics::Texture& output_fullres,
+		wi::graphics::CommandList cmd
+	);
 	struct MSAOResources
 	{
 		mutable bool cleared = false;

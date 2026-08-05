@@ -119,8 +119,10 @@ CloudPSOut main(CloudVSOut input)
 
     // Ray vs horizontal slab (only y-planes matter for a flat layer). Capped so
     // grazing (near-horizon) rays don't blow the step size up into blocky aliasing.
+    // maxDist 25 km -> 12 km: beyond that the deck only forms a solid white horizon
+    // wall (the aerial-perspective fade below handles the far look instead).
     float t0, t1;
-    const float maxDist = 25000.0;
+    const float maxDist = 12000.0;
     if (abs(rd.y) < 1e-4)
     {
         if (ro.y < yb || ro.y > yt)
@@ -155,6 +157,11 @@ CloudPSOut main(CloudVSOut input)
                 discard;
         }
     }
+
+    // Cap the marched span: inside the deck alpha saturates within a few km anyway,
+    // and a bounded span keeps the per-step size small enough on grazing rays to
+    // avoid banding stripes along the slab's top edge.
+    t1 = min(t1, t0 + 8000.0);
 
     int steps = max(stepCount, 8);
     float dt = (t1 - t0) / steps;
@@ -247,6 +254,14 @@ CloudPSOut main(CloudVSOut input)
     // (and therefore to bloom / auto-exposure) without changing how it occludes the
     // sky (alpha stays). Driven by clouds.json "brightness".
     scatter *= cloudBrightness;
+
+    // Aerial perspective: distant cloud — above all the grazing-angle "white wall"
+    // near the horizon, where the ray travels many km inside the slab — dissolves
+    // into the sky's horizon colour instead of staying a solid opaque band.
+    // Driven by the slab entry distance t0; alpha is untouched so the far deck
+    // blends seamlessly into the sky behind it.
+    float hazeK = 1.0 - exp(-t0 * 1.5e-4); // ~0.7 at 8 km, ~0.95 at 20 km
+    scatter = lerp(scatter, skyBottom * alpha, hazeK);
 
     output.color = float4(scatter, alpha); // premultiplied
     return output;

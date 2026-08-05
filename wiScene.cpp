@@ -1028,6 +1028,28 @@ namespace wi::scene
 				active ? rsiv.irradiance_texture[3] : -1);
 		}
 
+		// RC3D — World-space Radiance Cascades (socrep): mirror game-published params into the scene CB.
+		{
+			const wi::renderer::RC3DParams& rc = wi::renderer::GetRC3DParams();
+			const bool active = rc.enabled && rc.irradiance_texture[0] >= 0;
+			shaderscene.rc3d.grid_dimensions = rc.grid_dimensions;
+			shaderscene.rc3d.grid_min = rc.grid_min;
+			shaderscene.rc3d.cell_size = rc.cell_size;
+			shaderscene.rc3d.cell_size_rcp = XMFLOAT3(
+				rc.cell_size.x != 0.0f ? 1.0f / rc.cell_size.x : 0.0f,
+				rc.cell_size.y != 0.0f ? 1.0f / rc.cell_size.y : 0.0f,
+				rc.cell_size.z != 0.0f ? 1.0f / rc.cell_size.z : 0.0f);
+			shaderscene.rc3d.intensity = active ? rc.intensity : 0.0f;
+			shaderscene.rc3d.pad_a = 0.0f;
+			shaderscene.rc3d.pad_b = 0.0f;
+			shaderscene.rc3d.pad_c = 0.0f;
+			shaderscene.rc3d.irradiance_texture = XMINT4(
+				active ? rc.irradiance_texture[0] : -1,
+				active ? rc.irradiance_texture[1] : -1,
+				active ? rc.irradiance_texture[2] : -1,
+				active ? rc.irradiance_texture[3] : -1);
+		}
+
 		shaderscene.terrain.init();
 		if (terrains.GetCount() > 0)
 		{

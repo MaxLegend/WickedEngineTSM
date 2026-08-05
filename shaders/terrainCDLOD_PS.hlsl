@@ -12,6 +12,9 @@
 Texture2D<half4>  vtAlbedo  : register(t2);
 Texture2D<half4>  vtNormal  : register(t3);
 Texture2D<half4>  vtSurface : register(t4);
+// DIAG 18/19 probe: raw depthBuffer_Main copy (terrainDepthSnapshot; heightmap bound as a
+// harmless stand-in when the snapshot is unavailable — diag modes 18/19 are meaningless then).
+Texture2D<float> diagSnapshot : register(t5);
 RWTexture2D<uint> g_feedbackMap : register(u0);
 
 struct PixelInput
@@ -20,6 +23,7 @@ struct PixelInput
     float3 worldPos  : TEXCOORD0;
     float2 terrainUV : TEXCOORD1;
     float3 normal    : NORMAL;
+    nointerpolation uint lodLevel : TEXCOORD2; // CDLOD quadtree level (0=finest..7=coarsest); DIAG 20
 };
 
 // Resolved VT atlas coordinates — SHARED across the 3 atlas maps (albedo/normal/surface).
@@ -32,6 +36,15 @@ struct VTCoord
     float2 uv0;     // normalized atlas UV, detailed mip
     float2 uv1;     // normalized atlas UV, coarser mip
     half   fracLod; // lerp weight  value0 -> value1
+    // --- VT-space parallax (TerrainPOM_VT) ---------------------------------------------------
+    // Inside one tile the mapping terrainUV -> atlas UV is LINEAR, so a terrain-UV offset can be
+    // converted to an atlas-UV offset with a single multiply instead of re-resolving residency
+    // per raymarch step (a residency Load per step would make POM unaffordable).
+    float2 duvScale; // d(atlasUV)/d(terrainUV) at the detailed mip
+    // Largest terrain-UV offset that still lands inside this tile's border. The linear shortcut
+    // above only holds within the tile: past the border the atlas neighbour is an UNRELATED page,
+    // so the march is clamped here instead of fetching garbage heights near tile edges.
+    float2 maxOff;
 };
 
 // Mirrors ShaderTextureSlot::SampleVirtual coordinate math. atlas_dim_rcp is passed in (equal for
@@ -69,6 +82,9 @@ VTCoord ResolveVT(float2 uv, float virtual_lod, float2 atlas_dim_rcp)
         float2 virtual_tile_pixel = fmod(virtual_pixel, SVT_TILE_SIZE);
         float2 atlas_tile_pixel   = tile_pixel_upperleft + 0.5 + virtual_tile_pixel;
         o.uv0 = atlas_tile_pixel * atlas_dim_rcp;
+        // Linear terrainUV -> atlasUV factor + the in-tile travel budget (see VTCoord).
+        o.duvScale = float2(virtual_lod_dim) * atlas_dim_rcp;
+        o.maxOff   = float2(SVT_TILE_BORDER, SVT_TILE_BORDER) / float2(virtual_lod_dim);
     }
 
     // Mip - less detailed
@@ -226,19 +242,90 @@ float2 TerrainPOM(Texture2D dispTex, float2 baseUV, float2 dx, float2 dy,
 }
 
 // ============================================================================
+// PARALLAX OCCLUSION MAPPING against the VIRTUAL TEXTURE
+// Pipeline stage: Pixel Shader.
+//
+// The detail-layer POM above marches a single material's DDS displacement map, so it dies with
+// the detail layer — switch the layer off (or pull back past its fade) and the ground goes
+// perfectly flat. This variant marches the displacement BAKED INTO THE VT surface atlas alpha
+// (see terrainVirtualTextureUpdateCS "SURFACE MAP ALPHA = HEIGHT"), which is available wherever
+// the VT is, already blended across every material in the texel, and costs one SampleLevel per
+// step — no residency Load, because the terrainUV -> atlasUV mapping is linear inside a tile
+// (VTCoord::duvScale) and the march is clamped to the tile border (VTCoord::maxOff).
+//
+// Returns a TERRAIN-UV offset. heightScale keeps the detail layer's convention (material-UV tile
+// units) and uvPerMat converts to terrain UV, including the bake's V flip — so both POM paths
+// displace the surface by the same physical amount and agree through the detail crossfade.
+// ============================================================================
+float2 TerrainPOM_VT(Texture2D<half4> heightAtlas, VTCoord c, float2 uvPerMat,
+                     float3 viewTS, float heightScale, uint maxLayers)
+{
+    float nz        = max(abs(viewTS.z), 1e-3f);
+    float layersMin = max(4.0f, (float)maxLayers * 0.25f);
+    float numLayers = lerp((float)maxLayers, layersMin, saturate(nz));
+    float layerDepth = 1.0f / numLayers;
+
+    // Ray travel per step, material UV -> terrain UV.
+    float2 deltaUV = ((viewTS.xy / nz) * heightScale / numLayers) * uvPerMat;
+
+    float2 curOff   = float2(0.0f, 0.0f);
+    float  curDepth = 0.0f;
+    float  curH     = 1.0f - (float)heightAtlas.SampleLevel(
+                          sampler_linear_clamp, c.uv0 + curOff * c.duvScale, 0).a;
+
+    [loop]
+    for (uint i = 0; i < 64u; ++i)
+    {
+        if (curDepth >= curH) break;
+        curOff    = clamp(curOff - deltaUV, -c.maxOff, c.maxOff);
+        curH      = 1.0f - (float)heightAtlas.SampleLevel(
+                        sampler_linear_clamp, c.uv0 + curOff * c.duvScale, 0).a;
+        curDepth += layerDepth;
+    }
+
+    // Occlusion interpolation between the last two steps → smooth intersection.
+    float2 prevOff = clamp(curOff + deltaUV, -c.maxOff, c.maxOff);
+    float  afterD  = curH - curDepth;
+    float  beforeD = (1.0f - (float)heightAtlas.SampleLevel(
+                          sampler_linear_clamp, c.uv0 + prevOff * c.duvScale, 0).a)
+                     - curDepth + layerDepth;
+    float  w       = afterD / max(afterD - beforeD, 1e-5f);
+    return lerp(curOff, prevOff, saturate(w));
+}
+
+// ============================================================================
 // Anti-tiling A: macro color variation. Multiplies the tiled albedo by two
 // low-frequency FBM fields (brightness + warm/cool hue). The repeat PATTERN
 // stays, but the large-scale uniform tint that makes the eye lock onto the
 // tiling is broken. Cheap (2 FBM evals), works at all view distances.
 // Coordinate is CENTERED world XZ → small magnitudes → stable hash precision.
 // ============================================================================
-half3 TerrainMacroTint(float2 worldXZ)
+// `uv` is terrainUV (linear in world XZ), used to fetch the baked LUT; `worldXZ` is only needed
+// for the inline fallback. The LUT stores exactly the two FBM values below, baked on the CPU with
+// the bit-identical mirror (TerrainDecalSystem::CpuFBM), so the two paths agree.
+half3 TerrainMacroTint(float2 worldXZ, float2 uv)
 {
-    float n1 = TerrainDecal_FBM(worldXZ * 0.0016f, 11.7f, 3); // ~600 m brightness blobs
-    float n2 = TerrainDecal_FBM(worldXZ * 0.0007f, 53.3f, 3); // ~1400 m hue drift
-    float bright = lerp(0.82f, 1.18f, n1);
-    half3 warm = half3(1.05h, 1.00h, 0.95h);
-    half3 cool = half3(0.96h, 1.00h, 1.05h);
+    float n1, n2;
+    [branch]
+    if (macroTintLUTIndex >= 0)
+    {
+        const float2 lut = bindless_textures[descriptor_index(macroTintLUTIndex)]
+            .SampleLevel(sampler_linear_clamp, uv, 0).rg;
+        n1 = lut.r;
+        n2 = lut.g;
+    }
+    else
+    {
+        n1 = TerrainDecal_FBM(worldXZ * 0.0016f, 11.7f, 3); // ~600 m brightness blobs
+        n2 = TerrainDecal_FBM(worldXZ * 0.0007f, 53.3f, 3); // ~1400 m hue drift
+    }
+    // Amplitude widened (0.82/1.18 -> 0.72/1.28, hue +/-5% -> +/-8%): at strategy
+    // camera heights the old range was too gentle — the ground read as one flat
+    // mustard sheet. The LUT stores the raw n1/n2 noises, so widening the remap
+    // here stays consistent with the baked path.
+    float bright = lerp(0.72f, 1.28f, n1);
+    half3 warm = half3(1.08h, 1.00h, 0.92h);
+    half3 cool = half3(0.93h, 1.00h, 1.08h);
     return (half3)bright * lerp(cool, warm, (half)n2);
 }
 
@@ -258,22 +345,31 @@ struct DetailTriProj
     float3 blend;           // per-axis weights (sum 1)
 };
 
+// Axis cutoff is kTriAxisMinW (2%), not 0.1%: each skipped axis is one SampleGrad per material
+// per frequency. blend sums to 1 and the result is RE-NORMALIZED by the surviving weight, so
+// dropping a 2% axis is exact-to-2% in color, not a darkening. On flat ground blend == (0,1,0)
+// so only the Y tap ever ran anyway — this only bites on moderate slopes, where the near-zero
+// axis contributed nothing visible.
+static const float kTriAxisMinW = 0.02f;
+
 half3 DetailTriColor(Texture2D tex, DetailTriProj p)
 {
     half3 c = 0;
-    [branch] if (p.blend.y > 0.001f) c += (half3)(p.blend.y * tex.SampleGrad(sampler_linear_wrap, p.uvY, p.dxY, p.dyY).rgb);
-    [branch] if (p.blend.x > 0.001f) c += (half3)(p.blend.x * tex.SampleGrad(sampler_linear_wrap, p.uvX, p.dxX, p.dyX).rgb);
-    [branch] if (p.blend.z > 0.001f) c += (half3)(p.blend.z * tex.SampleGrad(sampler_linear_wrap, p.uvZ, p.dxZ, p.dyZ).rgb);
-    return c;
+    float wsum = 0.0f;
+    [branch] if (p.blend.y > kTriAxisMinW) { c += (half3)(p.blend.y * tex.SampleGrad(sampler_linear_wrap, p.uvY, p.dxY, p.dyY).rgb); wsum += p.blend.y; }
+    [branch] if (p.blend.x > kTriAxisMinW) { c += (half3)(p.blend.x * tex.SampleGrad(sampler_linear_wrap, p.uvX, p.dxX, p.dyX).rgb); wsum += p.blend.x; }
+    [branch] if (p.blend.z > kTriAxisMinW) { c += (half3)(p.blend.z * tex.SampleGrad(sampler_linear_wrap, p.uvZ, p.dxZ, p.dyZ).rgb); wsum += p.blend.z; }
+    return c * (half)rcp(max(wsum, 1e-4f));
 }
 
 half2 DetailTriNormal(Texture2D tex, DetailTriProj p)
 {
     half2 n = 0;
-    [branch] if (p.blend.y > 0.001f) n += (half2)(p.blend.y * tex.SampleGrad(sampler_linear_wrap, p.uvY, p.dxY, p.dyY).rg);
-    [branch] if (p.blend.x > 0.001f) n += (half2)(p.blend.x * tex.SampleGrad(sampler_linear_wrap, p.uvX, p.dxX, p.dyX).rg);
-    [branch] if (p.blend.z > 0.001f) n += (half2)(p.blend.z * tex.SampleGrad(sampler_linear_wrap, p.uvZ, p.dxZ, p.dyZ).rg);
-    return n;
+    float wsum = 0.0f;
+    [branch] if (p.blend.y > kTriAxisMinW) { n += (half2)(p.blend.y * tex.SampleGrad(sampler_linear_wrap, p.uvY, p.dxY, p.dyY).rg); wsum += p.blend.y; }
+    [branch] if (p.blend.x > kTriAxisMinW) { n += (half2)(p.blend.x * tex.SampleGrad(sampler_linear_wrap, p.uvX, p.dxX, p.dyX).rg); wsum += p.blend.x; }
+    [branch] if (p.blend.z > kTriAxisMinW) { n += (half2)(p.blend.z * tex.SampleGrad(sampler_linear_wrap, p.uvZ, p.dxZ, p.dyZ).rg); wsum += p.blend.z; }
+    return n * (half)rcp(max(wsum, 1e-4f));
 }
 
 [earlydepthstencil]
@@ -284,7 +380,12 @@ float4 main(PixelInput input) : SV_TARGET
     // Anti-tiling technique gates (TERRAIN DEBUG cycle).
     bool atMacro  = (antiTilingMode == 1) || (antiTilingMode == 4);
     bool atDecals = (antiTilingMode == 2) || (antiTilingMode == 4);
-    bool atDetail = (antiTilingMode == 3) || (antiTilingMode == 4);
+    // Anti-tiling C is DETAIL-ONLY (the VT bake has no dual-frequency pass), so while it is on the
+    // near field shows a ~2.4x larger tile than the far field and the scale visibly shifts across
+    // the detail fade. terrainProfileFlags bit 4 (TERRAIN DEBUG "DETAIL DUAL-FREQ", off by default)
+    // suppresses it so detail and VT share one mapping at every distance.
+    bool atDetail = ((antiTilingMode == 3) || (antiTilingMode == 4)) &&
+                    ((terrainProfileFlags & 16u) == 0u);
     // Centered world XZ: shared by detail dual-freq, macro tint and decals. Smaller
     // magnitude than terrainUV*span ([0,~8km]) → the FBM gradient hash keeps precision
     // far from origin (was the source of blocky "hard-cut" decal spots at the map edges).
@@ -306,6 +407,29 @@ float4 main(PixelInput input) : SV_TARGET
     float maxLod = (float)(vtMaxNonPackedLod + SVT_PACKED_MIP_COUNT);
     float lod = clamp(0.5f * log2(max(maxD, 1e-8f)), 0.0f, maxLod);
 
+    // ── MAP-SIZE-INVARIANT DETAIL METRIC ────────────────────────────────────────────────
+    // `lod` above is the VIRTUAL TEXTURE mip: its texel density is vtVirtualImageDim/worldSize,
+    // and vtVirtualImageDim is a FIXED authoring constant — so a bigger map (larger xzScale at the
+    // same heightmap/VT resolution) drops `lod` by log2(scale) everywhere. Anything gated on `lod`
+    // (the detail layer below) then stretches its world-space reach by the SAME factor, which is
+    // why frame time used to scale with map size even though CDLOD geometry does not (leafSize and
+    // every lodRange are multiplied by xzScale, so node count / screen triangle density are
+    // scale-invariant by construction).
+    //
+    // The detail layer's real question is "how many DDS material texels fit in this pixel", and
+    // THAT is map-size independent: vtMaterialTilingScale = materialTilingScale * xzScale, so the
+    // physical size of one material repeat (worldSize / vtMaterialTilingScale) stays constant.
+    // Derive the fade LOD from matUV derivatives (units = material repeats) instead — it is the
+    // honest DDS mip and it does not move when xzScale changes.
+    float2 matUVFade = uv * vtMaterialTilingScale;
+    float2 matFadeDx = ddx_coarse(matUVFade);
+    float2 matFadeDy = ddy_coarse(matUVFade);
+    const float kDetailTexDim = 512.0f;   // nominal material DDS resolution (fade shape only)
+    float matFadeD  = max(dot(matFadeDx, matFadeDx), dot(matFadeDy, matFadeDy));
+    float detailLod = 0.5f * log2(max(matFadeD * (kDetailTexDim * kDetailTexDim), 1e-8f));
+    // Material cells (one texture repeat) covered by this pixel — drives the stochastic-VT gate.
+    float matCellPx = sqrt(max(matFadeD, 1e-12f));
+
     // VT sampling/feedback LOD bias (vtLodBias, CB — live TERRAIN DEBUG slider) — request &
     // sample mips COARSER than the derivative-ideal LOD. The near field otherwise pins LOD0
     // virtual tiles across the whole 8 km map (TERRAIN DEBUG mode 7 = almost all blue), thrashing
@@ -313,6 +437,31 @@ float4 main(PixelInput input) : SV_TARGET
     // layer below is driven by the UNBIASED `lod`, so close-up sharpness is preserved and the bias
     // is hidden up close — only mid/far VT gets softer. 0 = disable.
     float vtLod = clamp(lod + vtLodBias, 0.0f, maxLod);
+
+    // ── COARSE VT STEP (two discrete tile levels) ───────────────────────────────────────────────
+    // Pipeline stage: Pixel Shader. `lod` above is continuous, so it gains a whole mip every time
+    // screen texel density doubles — on a city camera that is a coarser tile every few dozen metres
+    // of pull-back, and every one of those steps re-blurs the VT normal/AO, which reads as the
+    // terrain changing height. This collapses the ramp into ONE switch keyed on WORLD DISTANCE
+    // (angle-independent, unlike a texel-density metric): near field = untouched auto LOD, far
+    // field = a single pinned coarse mip, with a narrow crossfade in between.
+    //
+    // The crossfade needs no extra sampling: vtLod stays fractional through the band and ResolveVT
+    // already lerps mip N <-> N+1 by frac(lod), so the transition is seam-free for free.
+    //
+    // max(): the pin only ever COARSENS. The atlas is read with SampleLevel (no mip chain of its
+    // own), so forcing a mip finer than minification demands would alias/shimmer on the horizon —
+    // past the distance where the auto LOD overtakes vtCoarseLod, the auto LOD wins.
+    [branch]
+    if (vtCoarseDistEnd > 0.0f)
+    {
+        float camDistC = distance(input.worldPos, GetCamera().position);
+        float tC = saturate((camDistC - vtCoarseDistStart) /
+                            max(vtCoarseDistEnd - vtCoarseDistStart, 0.0001f));
+        tC = tC * tC * (3.0f - 2.0f * tC);   // smoothstep — soften both ends of the band
+        float coarseTarget = max(vtLod, vtCoarseLod);
+        vtLod = clamp(lerp(vtLod, coarseTarget, tC), 0.0f, maxLod);
+    }
 
     // Debug hard override (TERRAIN DEBUG "VT FORCED LOD" slider): pins the VT sampling AND
     // feedback-request LOD to a fixed value everywhere, bypassing both the derivative-driven
@@ -331,41 +480,36 @@ float4 main(PixelInput input) : SV_TARGET
         InterlockedMin(g_feedbackMap[fbPx], reqMip);
     }
 
-    half4 albedo;
-    half4 normalSample;
-    half4 surfaceSamp;
-
-    if (vtResidencyDescriptor >= 0)
+    // ── DETAIL COVERAGE (computed HERE, before the VT sample) ───────────────────────────────
+    // Hoisted out of the detail-layer block below because the VT-side POM needs it: the two POM
+    // paths are mutually exclusive (detail POM already displaces every close-up sample), so the
+    // VT march only runs on the share of the pixel the detail layer does NOT cover. Without this
+    // the near field would pay for both marches for no visible gain.
+    // detailFade = 1 when detailLod <= blendStart (close), 0 when detailLod >= blendEnd (far);
+    // driven by detailLod (material-DDS mip), NOT the VT `lod` — see MAP-SIZE-INVARIANT above.
+    float detailFade = 0.0f;
+    [branch]
+    if (vtDetailBlendmapDesc >= 0 && vtDetailMaterialBufDesc >= 0)
     {
-        // All 3 atlases share dims (16384²) → resolve rcp once, reuse across maps.
-        float2 atlasDim; vtAlbedo.GetDimensions(atlasDim.x, atlasDim.y);
-        float2 atlas_dim_rcp = rcp(atlasDim);
+        detailFade = 1.0f - saturate(
+            (detailLod - vtDetailBlendStart) /
+            max(vtDetailBlendEnd - vtDetailBlendStart, 0.0001f));
 
-        if (vtMaterialTilingScale > 0.5f)
+        // WORLD-DISTANCE leash (TERRAIN DEBUG "DETAIL DIST START/END", metres; <=0 = off).
+        // detailLod is a TEXEL-DENSITY metric: looking along the ground keeps density high out to
+        // the horizon, so the mip band alone can leave the expensive layer covering most of the
+        // screen. Take the MIN of the two fades so the layer can be pinned to "only within N m of
+        // the camera" regardless of view angle.
+        [branch]
+        if (vtDetailDistEnd > 0.0f)
         {
-            // Stochastic bilinear blend: seamless on any wrap-seamless texture. Avoids 90-deg
-            // rotation which creates directional seams on textures only seamless in standard
-            // orientation. One resolve per cell, shared across albedo/normal/surface.
-            SampleVT_Stochastic3(uv, vtMaterialTilingScale, vtLod, atlas_dim_rcp,
-                                 albedo, normalSample, surfaceSamp);
-        }
-        else
-        {
-            VTCoord c    = ResolveVT(uv, vtLod, atlas_dim_rcp);
-            albedo       = SampleVTAtlas(vtAlbedo,  c);
-            normalSample = SampleVTAtlas(vtNormal,  c);
-            surfaceSamp  = SampleVTAtlas(vtSurface, c);
+            float camDist  = distance(input.worldPos, GetCamera().position);
+            float distFade = 1.0f - saturate(
+                (camDist - vtDetailDistStart) /
+                max(vtDetailDistEnd - vtDetailDistStart, 0.0001f));
+            detailFade = min(detailFade, distFade);
         }
     }
-    else
-    {
-        albedo       = half4(0.4h, 0.35h, 0.25h, 1.0h);
-        normalSample = half4(0.5h, 0.5h, 1.0h, 1.0h);
-        surfaceSamp  = half4(1.0h, 0.7h, 0.0h, 1.0h);
-    }
-
-    // 0=VT atlas, 1=detail BASECOLORMAP dominant, 2=procedural gray
-    uint diagAlbedoSrc = (vtResidencyDescriptor >= 0) ? 0u : 2u;
 
     // -------------------------------------------------------------------------
     // Tangent basis (TBN) — STABLE world-axis construction.
@@ -381,6 +525,9 @@ float4 main(PixelInput input) : SV_TARGET
     // ("black bands" up close; gone in diag mode 12 / geometric normal; GSAA could not
     // fix it because the noise is temporal, not spatial). World-axis projection has no
     // such precision dependency and reproduces the prior handedness (T≈+worldX, B≈−worldZ).
+    //
+    // Computed before the VT sample (it used to sit after) because the VT-side POM below needs
+    // the tangent frame to build the view ray; nothing in it depends on the sampled maps.
     // -------------------------------------------------------------------------
     float3 N = normalize(input.normal);
     // Robust world-axis tangent: project +worldX onto the surface. If N is nearly
@@ -394,6 +541,81 @@ float4 main(PixelInput input) : SV_TARGET
     float3 T = normalize(refAxis - N * dot(N, refAxis));
     float3 B = normalize(cross(N, T));                      // ≈ −worldZ — matches prior basis
 
+    // All 3 atlases share dims → resolve rcp once, reuse across the POM march and every map.
+    float2 atlasDim; vtAlbedo.GetDimensions(atlasDim.x, atlasDim.y);
+    float2 atlas_dim_rcp = rcp(atlasDim);
+
+    // ── VT-SIDE PARALLAX ────────────────────────────────────────────────────────────────────
+    // Raymarch the height baked into the VT surface alpha and shift the terrain UV used for the
+    // atlas reads (feedback above deliberately keeps the TRUE uv, so residency tracks the real
+    // surface). Gated by texel density: past ~2 mips of minification a VT texel is smaller than a
+    // pixel, the offset is sub-pixel and the march is pure cost.
+    // terrainProfileFlags bit 3 (sweep: "skip the atlas read") also skips the march — otherwise the
+    // step would still pay for it and misprice the atlas.
+    float2 uvVT = uv;
+    [branch]
+    if (terrainParallaxScale > 0.0001f && vtResidencyDescriptor >= 0 &&
+        (terrainProfileFlags & 8u) == 0u)
+    {
+        const float kVtPomLodStart = 0.5f;   // full-strength parallax below this VT mip
+        const float kVtPomLodEnd   = 2.0f;   // fully faded out above it
+        float pomFade = (1.0f - smoothstep(kVtPomLodStart, kVtPomLodEnd, vtLod)) *
+                        (1.0f - detailFade);
+        [branch]
+        if (pomFade > 0.01f)
+        {
+            VTCoord ch = ResolveVT(uv, vtLod, atlas_dim_rcp);
+            float3 Vw  = normalize(GetCamera().position - input.worldPos);
+            float3 Vts = float3(dot(Vw, T), dot(Vw, B), dot(Vw, N));
+            // material UV -> terrain UV, including the bake's V flip (uv2 = (uv.x, 1-uv.y)*tiling)
+            float2 uvPerMat = float2(1.0f, -1.0f) / max(vtMaterialTilingScale, 1e-4f);
+            uvVT += TerrainPOM_VT(vtSurface, ch, uvPerMat, Vts,
+                                  terrainParallaxScale * pomFade, terrainParallaxLayers);
+        }
+    }
+
+    half4 albedo;
+    half4 normalSample;
+    half4 surfaceSamp;
+
+    // terrainProfileFlags bit 3: the sweep skips the atlas read (falls through to the flat
+    // constants below) to price the VT resolve/sample. The feedback write above is left alone
+    // on purpose — killing it would let residency decay during the step.
+    if (vtResidencyDescriptor >= 0 && (terrainProfileFlags & 8u) == 0u)
+    {
+        // Stochastic tiling only pays off while a material cell is bigger than a couple of pixels.
+        // Past that the cell is sub-pixel, its random offset is invisible, yet EVERY pixel lands on
+        // a cell boundary so all 4 bilinear weights clear kMinW → 4 ResolveVT + 24 atlas taps for a
+        // pattern nobody can resolve. matCellPx is derivative-driven, so this gate follows the
+        // camera, not the map size. Far field falls back to the plain 1-resolve path (3× cheaper).
+        // terrainProfileFlags bit 0: the cost-breakdown sweep forces the plain path so the
+        // stochastic sample can be priced (it has no other runtime switch).
+        if (vtMaterialTilingScale > 0.5f && matCellPx < 0.5f && (terrainProfileFlags & 1u) == 0u)
+        {
+            // Stochastic bilinear blend: seamless on any wrap-seamless texture. Avoids 90-deg
+            // rotation which creates directional seams on textures only seamless in standard
+            // orientation. One resolve per cell, shared across albedo/normal/surface.
+            SampleVT_Stochastic3(uvVT, vtMaterialTilingScale, vtLod, atlas_dim_rcp,
+                                 albedo, normalSample, surfaceSamp);
+        }
+        else
+        {
+            VTCoord c    = ResolveVT(uvVT, vtLod, atlas_dim_rcp);
+            albedo       = SampleVTAtlas(vtAlbedo,  c);
+            normalSample = SampleVTAtlas(vtNormal,  c);
+            surfaceSamp  = SampleVTAtlas(vtSurface, c);
+        }
+    }
+    else
+    {
+        albedo       = half4(0.4h, 0.35h, 0.25h, 1.0h);
+        normalSample = half4(0.5h, 0.5h, 1.0h, 1.0h);
+        surfaceSamp  = half4(1.0h, 0.7h, 0.0h, 1.0h);
+    }
+
+    // 0=VT atlas, 1=detail BASECOLORMAP dominant, 2=procedural gray
+    uint diagAlbedoSrc = (vtResidencyDescriptor >= 0) ? 0u : 2u;
+
     // =========================================================================
     // DETAIL LAYER — bypass VT for close-up full-res DDS sampling
     // At low VT LOD (close camera), VT resolution is limited to
@@ -403,11 +625,8 @@ float4 main(PixelInput input) : SV_TARGET
     [branch]
     if (vtDetailBlendmapDesc >= 0 && vtDetailMaterialBufDesc >= 0)
     {
-        // detailFade=1 when lod <= blendStart (close), 0 when lod >= blendEnd (far)
-        float detailFade = 1.0f - saturate(
-            (lod - vtDetailBlendStart) /
-            max(vtDetailBlendEnd - vtDetailBlendStart, 0.0001f));
-
+        // detailFade (mip band + optional world-distance leash) is computed ABOVE, before the VT
+        // sample, because the VT-side POM is gated on it — see the DETAIL COVERAGE block.
         [branch]
         if (detailFade > 0.001f)
         {
@@ -420,17 +639,36 @@ float4 main(PixelInput input) : SV_TARGET
             float2 matUV = float2(uv.x, 1.0f - uv.y) * vtMaterialTilingScale;
             float2 matDx = ddx(matUV);
             float2 matDy = ddy(matUV);
+            const float2 matUVBase = matUV;   // pre-POM — the triplanar side planes key off this
 
             // Anti-tiling C: detail dual-frequency blend. Sample each material a 2nd time at
             // a different (non-integer-ratio) scale and lerp by a low-freq mask, so the obvious
             // base repeat is dissolved up close. Computed once; only the dominant material's
             // color sample is doubled (guarded by atDetail), so cost stays bounded.
-            const float kDetailFreq2 = 0.41f;          // non-harmonic ratio → no re-aligned period
+            // Ratio + mask come from terrainFBM.hlsli, SHARED with the VT bake
+            // (terrainVirtualTextureUpdateCS): the far field now dissolves the repeat with the very
+            // same field, so nothing shifts scale or pattern across the detail→VT crossfade.
+            const float kDetailFreq2 = kTerrainDualFreqRatio;
             float2 matUV2 = matUV * kDetailFreq2;
             float2 matDx2 = matDx * kDetailFreq2;
             float2 matDy2 = matDy * kDetailFreq2;
-            half   detailMixT = (half)(0.25f + 0.5f *
-                TerrainDecal_FBM(worldXZc * 0.03f, 7.0f, 3)); // ~33 m blend mask, range [0.25,0.75]
+
+            // Dual-frequency (anti-tiling C) doubles the colour tap of EVERY blended material and
+            // adds a 3-octave FBM mask. Its whole point is dissolving the repeat you can see up
+            // close; out at the fade edge the base repeat is already sub-pixel, so it buys nothing
+            // there while still costing full price. Restrict it to the near half of the band.
+            const bool atDetailNear = atDetail && (detailFade > 0.5f);
+            half detailMixT = 0.5h;
+            [branch]
+            if (atDetailNear)
+            {
+                detailMixT = (half)TerrainDualFreqMix(worldXZc); // ~33 m blend mask, [0.25,0.75]
+            }
+
+            // Triplanar exists to stop texels smearing on steep slopes — visible up close, not at
+            // the far edge of the detail band where the surface is a few pixels tall. Collapse to
+            // the plain top-down projection there: 1 SampleGrad per material instead of up to 3.
+            const bool triplanarNear = (detailFade > 0.35f);
 
             // Surface weights: layers 0-3 primary + layers 4-7 variants.
             // Layout matches VT CS: sw[sj] → material_lookup_index = biome*8 + sj
@@ -539,15 +777,22 @@ float4 main(PixelInput input) : SV_TARGET
             // bake, so the near (detail) and far (VT) triplanar mappings line up seamlessly.
             // ddx/ddy of the world projections are taken in UNIFORM flow (worldPos always valid,
             // no branch) — required for legal derivatives; the CB flag only gates the weights.
+            // Horizontal axis comes from matUVBase, NOT from raw worldPos.xz: the bake builds its
+            // side planes as (uv2.y, vCoord) / (uv2.x, vCoord) with uv2 = (uv.x, 1-uv.y)*tiling —
+            // i.e. the Z axis runs MIRRORED and phase-shifted relative to world Z. Keying the PS
+            // off worldPos.zy matched the frequency but not the phase/handedness, so on slopes the
+            // material visibly slid and flipped as the detail layer crossfaded into the VT.
             float triFreq = vtMaterialTilingScale / max(terrainWorldSizeX, 1.0f);
-            float2 tpWX = input.worldPos.zy * triFreq;   // X-plane: (worldZ, worldY)
-            float2 tpWZ = input.worldPos.xy * triFreq;   // Z-plane: (worldX, worldY)
-            float2 tpWXdx = ddx(tpWX), tpWXdy = ddy(tpWX);
-            float2 tpWZdx = ddx(tpWZ), tpWZdy = ddy(tpWZ);
+            float  vCoord = input.worldPos.y * triFreq;          // shared vertical axis (== bake)
+            float  vCdx = ddx(vCoord), vCdy = ddy(vCoord);
+            float2 tpWX = float2(matUVBase.y, vCoord);   // X-plane: (worldZ mirrored, worldY)
+            float2 tpWZ = float2(matUVBase.x, vCoord);   // Z-plane: (worldX,          worldY)
+            float2 tpWXdx = float2(matDx.y, vCdx), tpWXdy = float2(matDy.y, vCdy);
+            float2 tpWZdx = float2(matDx.x, vCdx), tpWZdy = float2(matDy.x, vCdy);
 
             float3 tpBlend = float3(0, 1, 0);            // default = pure top-down (planar)
             [branch]
-            if (vtTriplanarEnabled != 0)
+            if (vtTriplanarEnabled != 0 && triplanarNear)
             {
                 float3 tb = pow(abs(N), max(vtTriplanarSharpness, 1.0f));
                 tpBlend = tb / (tb.x + tb.y + tb.z + 1e-5f);
@@ -579,15 +824,19 @@ float4 main(PixelInput input) : SV_TARGET
 
             // 4 biomes × 8 surface slots = 32 combos, matching VT CS layout exactly.
             // sj IS the direct material buffer index: lookup = biome*8 + sj
+            // Weight cutoff is 0.02, not 0.002: each surviving combo costs up to 9 SampleGrad
+            // (3 triplanar axes × color, ×2 for dual-freq, + 3 for normal) plus a load_material.
+            // detail_color/detail_normal are normalized by accum_color/accum_normal below, so
+            // dropping a <2% contributor is auto-renormalized — it is a cost cut, not a bias.
             for (uint bi = 0; bi < 4; ++bi)
             {
                 [branch]
-                if (bw[bi] < 0.002f) continue;
+                if (bw[bi] < 0.02f) continue;
 
                 for (uint sj = 0; sj < 8; ++sj)
                 {
                     [branch]
-                    if (sw[sj] < 0.002f) continue;
+                    if (sw[sj] < 0.02f) continue;
 
                     half w = (half)(bw[bi] * sw[sj] * gridScale);
                     uint lookup = bi * 8u + sj;
@@ -601,7 +850,7 @@ float4 main(PixelInput input) : SV_TARGET
                             descriptor_index(mat.textures[BASECOLORMAP].texture_descriptor)];
                         half3 c = DetailTriColor(colTex, tp);
                         [branch]
-                        if (atDetail)
+                        if (atDetailNear)
                         {
                             half3 c2 = DetailTriColor(colTex, tp2);
                             c = lerp(c, c2, detailMixT);
@@ -629,7 +878,7 @@ float4 main(PixelInput input) : SV_TARGET
             for (uint si = 0; si < 3; ++si)
             {
                 [branch]
-                if (specW[si] < 0.002f) continue;
+                if (specW[si] < 0.02f) continue;   // same 2% cutoff as the grid loop above
 
                 half w = (half)specW[si];
                 uint matIdx = matBuf.Load(vtDetailMaterialBufOffset + (32u + si) * 4u);
@@ -642,7 +891,7 @@ float4 main(PixelInput input) : SV_TARGET
                         descriptor_index(mat.textures[BASECOLORMAP].texture_descriptor)];
                     half3 c = DetailTriColor(colTex, tp);
                     [branch]
-                    if (atDetail)
+                    if (atDetailNear)
                     {
                         half3 c2 = DetailTriColor(colTex, tp2);
                         c = lerp(c, c2, detailMixT);
@@ -685,7 +934,7 @@ float4 main(PixelInput input) : SV_TARGET
     // Anti-tiling A: macro color variation over the (now combined) base albedo.
     [branch]
     if (atMacro)
-        albedo.rgb *= TerrainMacroTint(worldXZc);
+        albedo.rgb *= TerrainMacroTint(worldXZc, uv);
 
     // =========================================================================
     // TERRAIN DECAL OVERLAY  (noise-masked texture spots, e.g. moss patches)
@@ -912,6 +1161,16 @@ float4 main(PixelInput input) : SV_TARGET
     // Mode 12 NO_NORMAL      — geometric normal + full PBR
     // Mode 13 NO_SURFACE     — AO=1, roughness=0.88 + full PBR
     // Mode 14 NO_AMBIENT     — real textures + direct light only
+    // Mode 15 SCREEN_AO      — raw rtAO the terrain receives (white=1=no occlusion)
+    // Mode 16 AO_INPUT_DEPTH — rtLinearDepth the AO passes read: R=mip0, G=mip1 (z/400m),
+    //                          B=|mip1-mip0|×0.25/m (bright blue = pyramid destroyed boundary)
+    // Mode 17 HBAO_EMU       — full-res HBAO-march emulation from rtLinearDepth mip1
+    //                          (dark=occluder found; splits kernel-bug vs pyramid-bug)
+    // Mode 18 SNAPSHOT_EMU    — same march from terrainDepthSnapshot (raw depthBuffer_Main,
+    //                          pre-resolve): splits "not in opaque prepass" vs "lost downstream"
+    // Mode 20 LOD_LEVEL       — solid color per CDLOD quadtree node LOD (rainbow: RED=lod0
+    //                          finest .. WHITE=lod7 coarsest). Confirms whether crack/sparkle
+    //                          artifacts line up with LOD-transition rings.
     // =========================================================================
     [branch]
     if (terrainDiagMode >= 1 && terrainDiagMode <= 7)
@@ -962,6 +1221,25 @@ float4 main(PixelInput input) : SV_TARGET
         }
 
         return float4(1, 0, 1, 1); // magenta: unknown mode id
+    }
+
+    // [DIAG 20 = LOD_LEVEL] Solid rainbow color per CDLOD node LOD level — no lighting, no VT
+    // sample needed (input.lodLevel comes straight from CDLODNodeData via the VS, one value per
+    // node instance). Lets you eyeball whether the LOD rings sit exactly where crack/sparkle
+    // artifacts appear on screen, independent of material/lighting noise.
+    [branch] if (terrainDiagMode == 20)
+    {
+        float3 lodColors[8] = {
+            float3(1.00, 0.10, 0.10), // 0 finest  - red
+            float3(1.00, 0.55, 0.05), // 1         - orange
+            float3(1.00, 0.95, 0.10), // 2         - yellow
+            float3(0.20, 0.90, 0.20), // 3         - green
+            float3(0.10, 0.85, 0.85), // 4         - cyan
+            float3(0.20, 0.35, 1.00), // 5         - blue
+            float3(0.65, 0.15, 0.90), // 6         - purple
+            float3(1.00, 1.00, 1.00), // 7 coarsest- white
+        };
+        return float4(lodColors[min(input.lodLevel, 7u)], 1.0);
     }
 
     // Pre-lighting overrides for lighting diagnostic modes (8-14)
@@ -1022,6 +1300,9 @@ float4 main(PixelInput input) : SV_TARGET
     // near-degenerate terrainUV derivatives — now fixed by the world-axis TBN above.)
     // Roughness-only: never softens the normal, so surface detail is preserved.
     // =========================================================================
+    // terrainProfileFlags bit 1: skipped by the cost-breakdown sweep to price GSAA.
+    [branch]
+    if ((terrainProfileFlags & 2u) == 0u)
     {
         float3 dNdx     = ddx_fine((float3)surf.N);
         float3 dNdy     = ddy_fine((float3)surf.N);
@@ -1059,6 +1340,156 @@ float4 main(PixelInput input) : SV_TARGET
     [branch] if (terrainDiagMode == 15)
         return float4((float3)screenAO_dbg, 1.0);
 
+    // [DIAG 16 = AO_INPUT_DEPTH] Visualize the exact depth the AO passes read (rtLinearDepth).
+    //   R = mip0 (SSAO compare source), G = mip1 (HBAO march source) — both z in metres / 400.
+    //   B = |mip1 - mip0| amplified 0.25/m: bright BLUE at a pixel means the point-sampled
+    //   pyramid destroyed the depth boundary there (wall lost at half res).
+    // Wall must read DARK (close) against lighter ground; if the building is invisible in G,
+    // the input pyramid lacks it; if G holds it but SCREEN_AO stays white, the kernel is at fault.
+    [branch] if (terrainDiagMode == 16)
+    {
+        float3 ldDbg = float3(1.0f, 0.0f, 1.0f); // magenta = no lineardepth bound
+        if (camera.texture_lineardepth_index >= 0)
+        {
+            Texture2D<float> ldTex = bindless_textures_float[descriptor_index(camera.texture_lineardepth_index)];
+            const float z0 = ldTex.SampleLevel(sampler_linear_clamp, surf.screenUV, 0) * camera.z_far;
+            const float z1 = ldTex.SampleLevel(sampler_linear_clamp, surf.screenUV, 1) * camera.z_far;
+            ldDbg = float3(saturate(z0 / 400.0f), saturate(z1 / 400.0f), saturate(abs(z1 - z0) * 0.25f));
+        }
+        return float4(ldDbg, 1.0);
+    }
+
+    // [DIAG 17 = HBAO_EMU] Emulate HBAO's vertical march straight from rtLinearDepth mip1
+    // (the exact texture+mip the HBAO kernel reads), at full res: 16 taps x 4 half-res px
+    // up-screen and down-screen. Each direction's taps are compared against the LINEAR
+    // extrapolation of the local ground slope (1-step neighbours), same role as HBAO's
+    // tangent+bias baseline — only a rise ABOVE that plane counts as an occluder
+    // (>=0.3 m; darkness = strongest excess, 2 m -> black).
+    // Decisive split at the wall base:
+    //   dark here but white in SCREEN_AO(15) => HBAO kernel/params at fault;
+    //   white here too                     => the pyramid lacks the wall (resolve/patch).
+    [branch] if (terrainDiagMode == 17)
+    {
+        float emuAO = 1.0f;
+        if (camera.texture_lineardepth_index >= 0)
+        {
+            Texture2D<float> ldTex = bindless_textures_float[descriptor_index(camera.texture_lineardepth_index)];
+            const float2 hpx = camera.internal_resolution_rcp * 2.0f; // one mip1 texel in UV
+            const float zC = ldTex.SampleLevel(sampler_linear_clamp, surf.screenUV, 1) * camera.z_far;
+            // Local ground slope per march step, each direction (linear-depth differences
+            // over equal screen steps are ~affine, good enough for a horizon baseline).
+            const float zU1 = ldTex.SampleLevel(sampler_linear_clamp, surf.screenUV - float2(0.0f, 4.0f) * hpx, 1) * camera.z_far;
+            const float zD1 = ldTex.SampleLevel(sampler_linear_clamp, surf.screenUV + float2(0.0f, 4.0f) * hpx, 1) * camera.z_far;
+            const float slopeU = zU1 - zC;
+            const float slopeD = zD1 - zC;
+            float rise = 0.0f;
+            [unroll]
+            for (int t = 2; t <= 16; ++t)
+            {
+                const float zU = ldTex.SampleLevel(sampler_linear_clamp, surf.screenUV - float2(0.0f, (float)t * 4.0f) * hpx, 1) * camera.z_far;
+                const float zD = ldTex.SampleLevel(sampler_linear_clamp, surf.screenUV + float2(0.0f, (float)t * 4.0f) * hpx, 1) * camera.z_far;
+                // excess = how much CLOSER the tap is vs the local ground plane extrapolated
+                rise = max(rise, (zC + (float)t * slopeU) - zU);
+                rise = max(rise, (zC + (float)t * slopeD) - zD);
+            }
+            emuAO = 1.0f - saturate(max(rise - 0.3f, 0.0f) * 0.5f);
+        }
+        return float4((float3)emuAO, 1.0);
+    }
+
+    // [DIAG 18 = SNAPSHOT_EMU] Same march as DIAG 17, but reading terrainDepthSnapshot — the
+    // RAW depthBuffer_Main copy (buildings+terrain, BEFORE the primitiveID resolve/patch).
+    // Values are raw reversed-Z depth, converted to metres via compute_lineardepth.
+    // Decisive split vs DIAG 17:
+    //   wall dark here but white in 17 => depthBuffer_Main HAS the building; lost downstream
+    //                                     (resolve/primitiveID or patch) — impossible per the
+    //                                     max-merge, so would expose a patch/barrier bug;
+    //   wall white here too            => the opaque Z-prepass truly lacks the building
+    //                                     (not drawn / culled / no depth write).
+    [branch] if (terrainDiagMode == 18)
+    {
+        float emuAO = 1.0f;
+        const float2 hpx = camera.internal_resolution_rcp * 2.0f; // same UV march as diag 17
+        const float zC = compute_lineardepth(diagSnapshot.SampleLevel(sampler_linear_clamp, surf.screenUV, 0));
+        const float zU1 = compute_lineardepth(diagSnapshot.SampleLevel(sampler_linear_clamp, surf.screenUV - float2(0.0f, 4.0f) * hpx, 0));
+        const float zD1 = compute_lineardepth(diagSnapshot.SampleLevel(sampler_linear_clamp, surf.screenUV + float2(0.0f, 4.0f) * hpx, 0));
+        const float slopeU = zU1 - zC;
+        const float slopeD = zD1 - zC;
+        float rise = 0.0f;
+        [unroll]
+        for (int t = 2; t <= 16; ++t)
+        {
+            const float zU = compute_lineardepth(diagSnapshot.SampleLevel(sampler_linear_clamp, surf.screenUV - float2(0.0f, (float)t * 4.0f) * hpx, 0));
+            const float zD = compute_lineardepth(diagSnapshot.SampleLevel(sampler_linear_clamp, surf.screenUV + float2(0.0f, (float)t * 4.0f) * hpx, 0));
+            rise = max(rise, (zC + (float)t * slopeU) - zU);
+            rise = max(rise, (zC + (float)t * slopeD) - zD);
+        }
+        emuAO = 1.0f - saturate(max(rise - 0.3f, 0.0f) * 0.5f);
+        return float4((float3)emuAO, 1.0);
+    }
+
+    // [DIAG 19 = WALL_DETECT] Wall detector immune to BOTH earlier failure modes:
+    // no 1-step-neighbour baseline (DIAG 17/18 extrapolated ALONG the wall when the
+    // neighbour already sat on it) and no raw z-difference (first DIAG 19 version lit
+    // up everywhere — marching down-screen over sloping ground always finds "closer"
+    // depth). Instead every tap is reconstructed to a WORLD position and measured
+    // against the terrain's own plane: h = dot(w - surf.P, surf.N). Terrain taps lie
+    // ON the plane (h≈0) at any slope; a wall stands metres ABOVE it -> bright.
+    // Sky/far taps are rejected (reversed-Z raw==0 / lindepth >= 0.98*far).
+    // Done from two depth sources:
+    //   R = rise from terrainDepthSnapshot (raw depthBuffer_Main: opaque prepass + terrain)
+    //   G = rise from rtLinearDepth mip0 (what the AO kernels actually read)
+    // Reading at the wall base:
+    //   R bright, G dark  => building lost between snapshot and rtLinearDepth
+    //                        (Visibility_Prepare copy / TerrainDepth_Patch overwrite);
+    //   dark in BOTH      => the opaque Z-prepass genuinely lacks the building;
+    //   bright in BOTH    => depth chain is fine end-to-end — the HBAO/SSAO kernel or its
+    //                        parameters are at fault (then we fix the kernel, not depth).
+    [branch] if (terrainDiagMode == 19)
+    {
+        const float2 hpx19 = camera.internal_resolution_rcp * 2.0f; // one mip1 texel in UV
+        const bool hasLin = camera.texture_lineardepth_index >= 0;
+        float riseSnap = 0.0f;
+        float riseLin = 0.0f;
+        [unroll]
+        for (int t19 = 1; t19 <= 16; ++t19)
+        {
+            const float2 off19 = float2(0.0f, (float)t19 * 4.0f) * hpx19;
+            [unroll]
+            for (int s19 = -1; s19 <= 1; s19 += 2)
+            {
+                const float2 uv19 = surf.screenUV + (float)s19 * off19;
+                // --- R channel: raw device depth from the snapshot ---
+                const float raw19 = diagSnapshot.SampleLevel(sampler_linear_clamp, uv19, 0);
+                if (raw19 > 1e-6f) // reversed-Z: 0 == far/sky
+                {
+                    const float3 w19 = reconstruct_position(uv19, raw19);
+                    riseSnap = max(riseSnap, dot(w19 - surf.P, surf.N));
+                }
+                // --- G channel: normalized linear depth (x z_far) from rtLinearDepth ---
+                if (hasLin)
+                {
+                    const float zl19 = bindless_textures_float[descriptor_index(camera.texture_lineardepth_index)]
+                        .SampleLevel(sampler_linear_clamp, uv19, 0) * camera.z_far;
+                    if (zl19 < 0.98f * camera.z_far)
+                    {
+                        // World point on the tap's ray at view-z zl19: lerp between the
+                        // far/near-plane unprojects (view-z is affine along the segment).
+                        const float x19 = uv19.x * 2.0f - 1.0f;
+                        const float y19 = (1.0f - uv19.y) * 2.0f - 1.0f;
+                        const float4 f4 = mul(camera.inverse_view_projection, float4(x19, y19, 0.0f, 1.0f));
+                        const float4 n4 = mul(camera.inverse_view_projection, float4(x19, y19, 1.0f, 1.0f));
+                        const float tt19 = (camera.z_far - zl19) / (camera.z_far - camera.z_near);
+                        const float3 wl19 = lerp(f4.xyz / f4.w, n4.xyz / n4.w, tt19);
+                        riseLin = max(riseLin, dot(wl19 - surf.P, surf.N));
+                    }
+                }
+            }
+        }
+        // 4 m above the terrain plane -> full bright; curvature noise stays dim.
+        return float4(saturate(riseSnap / 4.0f), saturate(riseLin / 4.0f), 0.0f, 1.0);
+    }
+
     // Sky ambient (skylight fill). Captured BEFORE TiledLighting so it can be restored as a
     // floor afterwards. Root cause of "pitch-black cast shadows on terrain while the building's
     // own self-shadow stays much lighter": with VXGI enabled, the opaque path in TiledLighting
@@ -1075,8 +1506,13 @@ float4 main(PixelInput input) : SV_TARGET
     Lighting lighting;
     lighting.create(0, 0, skyAmbient, 0);
 
-    // Full tiled lighting: directional + point + spot lights, environment probes
-    TiledLighting(surf, lighting, GetFlatTileIndex(surf.pixel));
+    // Full tiled lighting: directional + point + spot lights, environment probes.
+    // terrainProfileFlags bit 2: skipped by the sweep to price direct lighting + shadow cascades.
+    // (With it skipped, lighting.shadow_directional stays 1, so the cast-shadow lift below is a
+    // no-op too — that is fine, the lift is measured as its own step.)
+    [branch]
+    if ((terrainProfileFlags & 4u) == 0u)
+        TiledLighting(surf, lighting, GetFlatTileIndex(surf.pixel));
 
     // Sky-ambient floor: VXGI/GI may only ADD bounce to the terrain, never darken it below the
     // open-sky skylight. max() is a no-op when VXGI is off (indirect.diffuse already == skyAmbient)
@@ -1104,26 +1540,14 @@ float4 main(PixelInput input) : SV_TARGET
         [branch]
         if (NdotL > 0.0h)
         {
-            // Manual directional cascade shadow: 1 = fully lit, 0 = fully shadowed.
-            float shadowTerm = 1.0;
-            [loop]
-            for (uint li = directional_lights().first_item(); li < directional_lights().end_item(); ++li)
-            {
-                ShaderEntity light = load_entity(li);
-                if (!light.IsCastingShadow()) continue;
-                [loop]
-                for (min16uint c = 0; c < light.GetShadowCascadeCount(); ++c)
-                {
-                    float3 spos = mul(load_entitymatrix(light.GetMatrixIndex() + c), float4(surf.P, 1.0)).xyz;
-                    float3 suv  = clipspace_to_uv(spos);
-                    if (is_saturated(suv))
-                    {
-                        shadowTerm = (float)shadow_2D(light, spos.z, suv.xy, c, surf.pixel).x;
-                        break;
-                    }
-                }
-                break;
-            }
+            // Shadow term comes from TiledLighting above (Lighting::shadow_directional), which
+            // tracks exactly the attenuation light_directional applied to the sun. This block
+            // used to re-run the whole cascade lookup with its own shadow_2D — a SECOND full
+            // shadow sample on every terrain pixel, measured at ~0.62 ms of the terrain pass.
+            // Reusing the value is free and also removes a subtle mismatch: the manual loop
+            // took only cascade 0's hit and ignored the cascade-edge blend, so the lift could
+            // disagree with the shadow actually shading the pixel near a cascade boundary.
+            const float shadowTerm = (float)lighting.shadow_directional.x;
             // Add back the blocked sun fraction as fill (sun-tinted, like bounce would be).
             lighting.direct.diffuse += GetSunColor() * NdotL * (half)((1.0f - shadowTerm) * terrainCastShadowLift);
         }

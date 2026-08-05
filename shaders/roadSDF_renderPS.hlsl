@@ -5,6 +5,11 @@
 // CHANGES: Replaced manual PBR with engine's Surface + ForwardLighting pipeline
 //          Roads now properly receive cascade shadows and all scene lights.
 //          Removed hardcoded debugMode. Added fog support.
+//          The road stays OUT of the Z-prepass (see CLAUDE_AO.md §3.2 — the raised-sliver
+//          bug); it still receives screen-space AO at full strength (section 9 below) via
+//          the depth the terrain writes at the same XZ. The gravel-shoulder blendmap paint
+//          that used to visually ground the road edge was removed (VT tile resolution
+//          didn't match the road curve → blocky stepped patches); no replacement in place.
 //
 // SDF DATA: two bindless textures via material.userdata:
 //   userdata.x (int)          = primary SDF texture index
@@ -15,6 +20,8 @@
 //   BASECOLORMAP   (0) = Road albedo      (BC1/BC7)  — tiled with master-lane UV (full road width)
 //   NORMALMAP      (1) = Road normal map  (BC5 RG tangent-space)
 //   SURFACEMAP     (2) = PBR surface      (R=AO, G=roughness, B=metalness)
+//   DISPLACEMENTMAP(3) = Displacement/height map — POM raymarch (section 7c), scale from
+//                        material.GetParallaxOcclusionMapping() ← GraphicsConfig "road_parallax"
 //   EMISSIVEMAP    (5) = World-space asphalt base texture (worldUV = worldPos.xz * 0.05)
 //   OCCLUSIONMAP   (6) = Road marking texture (RGBA) — tiled with per-traffic-lane UV
 //   TRANSMISSIONMAP(7) = (reserved)
@@ -73,6 +80,158 @@ void DecodeHeightType(float packedG, out float outHeight, out uint outType)
     outType     = (uint)clamp(floor(fracG * 100.0f + 0.5f), 0.0f, (float)(ROAD_TYPE_COUNT - 1u));
     float fracH = (fracG - (float)outType * 0.01f) * 1000.0f;
     outHeight   = intG + fracH;
+}
+
+// ============================================================================
+// PARALLAX OCCLUSION MAPPING (road surface)
+// Pipeline stage: Pixel Shader. Raymarches the road displacement map
+// (DISPLACEMENTMAP slot, asphalt_disp) along the tangent-space view ray and
+// returns a UV offset that shifts ALL road texture samples, faking geometric
+// depth without tessellation — the same scheme as the terrain detail layer
+// (TerrainPOM in terrainCDLOD_PS.hlsl).
+// disp map convention: white = high surface (height in [0,1]); depth = 1 - height.
+// ============================================================================
+float2 RoadPOM(Texture2D<float4> dispTex, float2 baseUV, float2 dx, float2 dy,
+               float3 viewTS, float heightScale, uint maxLayers)
+{
+    // Step count scales with grazing angle: head-on (|NdotV|→1) needs few steps,
+    // grazing (→0) needs many to avoid stair-stepping. viewTS.z == NdotV.
+    float nz         = max(abs(viewTS.z), 1e-3f);
+    float layersMin  = max(4.0f, (float)maxLayers * 0.25f);
+    float numLayers  = lerp((float)maxLayers, layersMin, saturate(nz));
+    float layerDepth = 1.0f / numLayers;
+
+    // Total UV travel from surface (depth 0) to depth 1 along the view ray.
+    float2 P       = (viewTS.xy / nz) * heightScale;
+    float2 deltaUV = P / numLayers;
+
+    float  curDepth = 0.0f;
+    float2 curUV    = baseUV;
+    float  curH     = 1.0f - dispTex.SampleGrad(sampler_objectshader, curUV, dx, dy).r;
+
+    // Steep-parallax march: walk the ray until it sinks below the heightfield.
+    // Fixed upper bound (compiler-friendly); curDepth>=curH is the real exit.
+    [loop]
+    for (uint i = 0; i < 32u; ++i)
+    {
+        if (curDepth >= curH) break;
+        curUV    -= deltaUV;
+        curH      = 1.0f - dispTex.SampleGrad(sampler_objectshader, curUV, dx, dy).r;
+        curDepth += layerDepth;
+    }
+
+    // Occlusion interpolation between the last two steps → smooth intersection.
+    float2 prevUV  = curUV + deltaUV;
+    float  afterD  = curH - curDepth;
+    float  beforeD = (1.0f - dispTex.SampleGrad(sampler_objectshader, prevUV, dx, dy).r)
+                     - curDepth + layerDepth;
+    float  w       = afterD / max(afterD - beforeD, 1e-5f);
+    float2 finalUV = lerp(curUV, prevUV, saturate(w));
+    return finalUV - baseUV;
+}
+
+// =============================================================================
+// SHOULDER SKIRT — thin alpha-blended "disturbed ground" band beyond the paved road
+// edge, fading smoothly out to nothing. Replaces the old blendmap-painted gravel
+// shoulder (removed: VT tile resolution didn't match the road curve → blocky stepped
+// patches) and the even older dark contact-AO skirt (removed together with the road's
+// Z-prepass participation, CLAUDE_AO.md §3.2).
+//
+// This is a pure alpha-blend trick, nothing more: the PSO already blends
+// SRC_ALPHA/INV_SRC_ALPHA (RoadSDFRenderer::Initialize) and the terrain draws before
+// roads in RENDERPASS_MAIN, so a fading-out fragment here composites directly over
+// whatever the terrain VT already rendered at this pixel — no VT sampling, no VT
+// painting, so no dependency on VT tile resolution (that dependency is exactly what
+// produced the stepping in the old approach; an analytic SDF distance has no tile grid
+// to step across). Shares the file-wide #define DISABLE_CONTACT_SHADOW and writes no
+// prepass depth (same PSO as the road body), so it does not reopen the raised-sliver
+// AO/Contact-Shadow bug — see CLAUDE_AO.md §3.2 for that history.
+//
+// Textures are reused from the GRAVEL road-type entry in the per-type buffer (no new
+// assets); falls back to a flat dirt tint if GRAVEL has none configured.
+// =============================================================================
+float4 ShadeRoadShoulder(PixelInput input, float3 worldPos, float3 N_geom, float d1,
+                          float innerD, float fadeD, int roadTypeBufferIdx)
+{
+    // 1 at the paved edge (fully opaque dirt), 0 at fadeD (fully terrain). The geometric
+    // discard in main() sits kShoulderHardMargin metres past fadeD — alpha is already
+    // pinned at 0 for a stretch BEFORE the mesh actually stops drawing, so the hard `discard`
+    // boundary never coincides with a still-visible fragment. Coincident alpha-fade-to-zero
+    // and hard discard is a known bad combo under TAA (history has nothing to reproject
+    // against right where the current frame's coverage disappears) — this decouples them.
+    float shoulderAlpha = 1.0f - smoothstep(innerD, fadeD, d1);
+    if (shoulderAlpha < 0.004f)
+        discard;
+
+    float3 albedo    = float3(0.30f, 0.24f, 0.17f); // flat dirt fallback
+    float  roughness = 0.92f;
+    float  ao        = 0.85f;
+    // World-planar UV (not lane-relative U1/V1, which swirl badly off the road body).
+    float2 worldUV   = worldPos.xz * 0.15f;
+
+    [branch]
+    if (roadTypeBufferIdx >= 0)
+    {
+        ByteAddressBuffer roadTypeBuf = bindless_buffers[descriptor_index(roadTypeBufferIdx)];
+        uint4 entry = roadTypeBuf.Load4(ROAD_TYPE_GRAVEL * 16u);
+        int albedoIdx  = (int)entry.x;
+        int surfaceIdx = (int)entry.z;
+        [branch]
+        if (albedoIdx >= 0)
+            albedo = bindless_textures[descriptor_index(albedoIdx)]
+                        .Sample(sampler_objectshader, float4(worldUV, 0, 0)).rgb;
+        [branch]
+        if (surfaceIdx >= 0)
+        {
+            float4 s  = bindless_textures[descriptor_index(surfaceIdx)]
+                            .Sample(sampler_objectshader, float4(worldUV, 0, 0));
+            ao        = s.r;
+            roughness = s.g;
+        }
+    }
+
+    ShaderCamera camera = GetCamera();
+
+    Surface surface;
+    surface.init();
+    surface.P          = worldPos;
+    surface.N          = N_geom;
+    surface.V          = normalize(camera.position - worldPos);
+    surface.pixel      = (min16uint2)input.pos.xy;
+    surface.screenUV   = input.pos.xy * camera.internal_resolution_rcp;
+    surface.baseColor  = half4((half3)albedo, (half)shoulderAlpha);
+    surface.albedo     = (half3)albedo;
+    surface.f0         = (half3)0.04f;
+    surface.roughness  = (half)roughness;
+    surface.occlusion  = (half)ao;
+    surface.opacity    = (half)shoulderAlpha;
+    surface.facenormal = (half3)N_geom;
+    surface.update();
+
+    // Same screen AO sampling as the road body (roadSDF_renderPS section 9) — the
+    // terrain already donated genuine ground-occlusion depth at this pixel.
+    [branch]
+    if (camera.texture_ao_index >= 0)
+    {
+        half screenAO = bindless_textures_half4[descriptor_index(camera.texture_ao_index)]
+                        .SampleLevel(sampler_linear_clamp, surface.screenUV, 0).r;
+        surface.occlusion *= screenAO;
+    }
+
+    half3 skyAmbient = GetAmbient(N_geom);
+    Lighting lighting;
+    lighting.create(0, 0, skyAmbient, 0);
+    TiledLighting(surface, lighting, GetFlatTileIndex(surface.pixel));
+    lighting.indirect.diffuse = max(lighting.indirect.diffuse, skyAmbient);
+
+    half4 color = half4((half3)albedo, (half)shoulderAlpha);
+    ApplyLighting(surface, lighting, color);
+
+    float dist = length(worldPos - camera.position);
+    ApplyFog(dist, surface.V, color);
+
+    color.a = (half)shoulderAlpha;
+    return saturateMediump(color);
 }
 
 // =============================================================================
@@ -156,9 +315,41 @@ float4 main(PixelInput input) : SV_TARGET
     float edgeAA   = min(fwidth(d1) * 1.5f, 2.0f);
     float roadMask = 1.0f - smoothstep(-edgeAA, edgeAA, d1);
 
+    float3 worldPos = input.GetPos3D();
+
+    // Past the paved edge (+ its AA fringe) is the SHOULDER SKIRT: a thin dirt band that
+    // fades out to nothing over kShoulderWidth metres, alpha-blended over the terrain
+    // (ShadeRoadShoulder above). kShoulderFade is where the alpha math actually reaches 0;
+    // the hard mesh discard sits kShoulderHardMargin further out still, so the geometry never
+    // vanishes at the exact instant it stops being visible (ShadeRoadShoulder's own
+    // alpha-threshold discard is what really terminates the fade — see its comment).
+    const float kShoulderInner     = edgeAA * 2.0f;
+    const float kShoulderWidth     = 2.5f; // metres of dirt fade beyond the paved edge
+    const float kShoulderFade      = kShoulderInner + kShoulderWidth;
+    const float kShoulderHardMargin = 1.0f;
+    const float kShoulderOuter     = kShoulderFade + kShoulderHardMargin;
+
     [branch]
-    if (d1 > edgeAA * 2.0f)
+    if (d1 > kShoulderOuter)
         discard;
+
+    [branch]
+    if (d1 > kShoulderInner)
+    {
+        // Ground texel under an elevated deck (this slice's SDF ghosts the deck's height
+        // here) — same ghost-ramp gate as section 5 below, kept out of the skirt too.
+        [branch]
+        if (roadHeight1 - worldPos.y > 1.5f)
+            discard;
+
+        float3 N_geom_skirt = normalize(input.nor);
+        if (N_geom_skirt.y < 0.0f)
+            N_geom_skirt = -N_geom_skirt;
+
+        int rtbIdxSkirt = (int)material.userdata.w;
+        return ShadeRoadShoulder(input, worldPos, N_geom_skirt, d1,
+                                  kShoulderInner, kShoulderFade, rtbIdxSkirt);
+    }
 
     // =========================================================================
     // 3. CURB HEIGHT OFFSET
@@ -182,8 +373,6 @@ float4 main(PixelInput input) : SV_TARGET
 
     float texScale = asfloat(material.userdata.y);
     if (texScale < 0.001f) texScale = 1.0f;
-
-    float3 worldPos = input.GetPos3D();
 
     // Slice separation handles TALL bridges (clearance >= ~half a band → own array slice).
     // But a LOW ramp (clearance < half a band) stays in slice 0, so the 2-D SDF texel is
@@ -237,25 +426,98 @@ float4 main(PixelInput input) : SV_TARGET
     float3x3 TBN = float3x3(T, B, N_geom);
 
     // =========================================================================
-    // 6b. JUNCTION BLEND (jb) — DIRECTIONAL SDF patch
+    // 6b. JUNCTION PATCH — masks derived from the crossing road's SDF, no disk
     //
     // The per-segment UV (U1 = arc-length, V1 = lateral) is C0 only WITHIN one road, so at
-    // real junctions (3+ roads) the nearest-segment assignment flips between texels and the
-    // UV swirls. The CS bakes a disk (jb 0..1) around every junction node into outputSDF2.R,
-    // plus a ROAD-ALIGNED coordinate (G = along-road m, B = across-road m) anchored at the
-    // node. Inside the disk we crossfade asphalt to a tiling driven by THAT coordinate, so
-    // the grain runs ALONG the road through the crossing (a directional patch, not a planar
-    // world-space stamp), drop lane markings, and force flat asphalt zoning. (Slice-0 only.)
+    // real junctions the nearest-segment assignment flips between texels and the UV swirls.
+    // The CS bakes the SDF of the nearest road with a DIFFERENT roadID (d2) plus that road's
+    // type; d1 is already here (sdfSample.r), so all three masks fall out of the pair:
+    //
+    //   jbTex  : |d1 - d2| small → the SDF MEDIAL AXIS, i.e. exactly where UV ownership flips.
+    //            Only here are the road textures re-tiled with the affine coordinate in G/B —
+    //            a thin organic ribbon rather than a stamp over the whole crossing.
+    //   jbZone : d2 < 0 → the texel is inside a second road too = the real intersection area.
+    //            Suppresses curb / sidewalk / lane markings, which do not run through a
+    //            crossing, so the darkened road edges now stop exactly at the junction outline.
+    //   jbType : crossfade towards the CROSSING road's coverage when the two road types differ
+    //            (asphalt meeting gravel/concrete/dirt). d1 and d2 are linearly interpolated,
+    //            so the boundary is a smooth isoline instead of the point-sampled roadType
+    //            staircase (which would be one texel ≈ 1 m of hard zig-zag).
+    //            d1 <= d2 always (the PS renders the nearest road), hence the range is 0..0.5:
+    //            50/50 on the medial line, and the other side of it mirrors this exactly.
+    // (Slice-0 only; off-road pixels are discarded anyway, so all three act as stencils.)
     // =========================================================================
-    float  jb     = 0.0f;
-    float2 jUV    = float2(0.0f, 0.0f); // road-aligned junction coordinate (along, across) in metres
+    float  jd2      = ROAD_JUNCTION_FAR; // crossing road's SDF (metres)
+    uint   jType1   = 0;                 // nearest road's type   — POINT sampled (packed pair)
+    uint   jType2   = 0;                 // crossing road's type  — POINT sampled (packed pair)
+    bool   jValid   = false;             // junction field readable for this pixel
+    float2 jUV      = float2(0.0f, 0.0f);// junction-patch coordinate (U tiles, V tiles)
     [branch]
     if (junctionTexIdx >= 0 && sliceIdx == 0)
     {
         Texture2D<float4> junctionTex = bindless_textures[descriptor_index(junctionTexIdx)];
-        float4 js = junctionTex.SampleLevel(sampler_linear_clamp, saturate(sdfUV), 0);
-        jb  = saturate(js.r);
-        jUV = js.gb;
+        float2 juvC = saturate(sdfUV);
+        float4 js   = junctionTex.SampleLevel(sampler_linear_clamp, juvC, 0);
+        float4 jp   = junctionTex.SampleLevel(sampler_point_clamp,  juvC, 0);
+        jd2    = js.r;
+        jUV    = js.gb;
+        // Packed pair is at most 6 + 6*8 = 54. Anything above that is not CS output (e.g. the
+        // ClearUAV fill), so the pair is rejected and the main SDF's roadType is used instead.
+        uint packedTypes = (uint)max(floor(jp.a + 0.5f), 0.0f);
+        jValid = (packedTypes <= 54u);
+        if (jValid)
+        {
+            jType1 = min(packedTypes % 8u, ROAD_TYPE_COUNT - 1u);
+            jType2 = min(packedTypes / 8u, ROAD_TYPE_COUNT - 1u);
+        }
+    }
+
+    // Coverage type: take the junction field's OWN type whenever it is available. It is chosen by
+    // the RAW nearest distance — the same quantity the blend weight below uses — whereas roadType
+    // from the main SDF is the bridge tie-break winner (kTieEps + "prefer lower"). Within ~0.5 m of
+    // a medial line the two disagree per texel, which made jType2 == roadType in scattered texels,
+    // cancelling the blend there: that was the one-texel mosaic at coverage changes.
+    uint coverageType = jValid ? jType1 : roadType;
+
+    const float kSeamHalf = ROAD_JUNCTION_SEAM_HALF;
+    float dGap    = max(jd2 - d1, 0.0f);   // 0 on the medial line, grows away from it
+    float jbTex   = 1.0f - smoothstep(kSeamHalf * 0.4f, kSeamHalf, dGap);
+    float jbZone  = 1.0f - smoothstep(-1.0f, 0.0f, jd2);
+    float jbType  = (jType2 != coverageType) ? 0.5f * (1.0f - smoothstep(0.0f, kSeamHalf, dGap))
+                                             : 0.0f;
+
+    // Patch UV, laid out exactly like roadUV1 (.x = across / V axis, .y = along / U axis).
+    // jUV is already in TILE units (1 tile = one lane width of the dominant road), and roadUV1
+    // tiles once per lane width too, so multiplying by the same texScale gives the patch the
+    // IDENTICAL texel density as the surrounding road — only its orientation is uniform.
+    float2 patchUV = float2(jUV.y, jUV.x) * texScale;
+
+    // Patch TBN — same derivation as section 6 but driven by the affine patch coordinate, so a
+    // normal map sampled on the ribbon is oriented with the patch, not with the swirl.
+    // Derivatives must be taken unconditionally (no divergent ddx).
+    float3x3 TBN_patch = TBN;
+    {
+        float dJUdx = ddx_coarse(jUV.x);
+        float dJUdy = ddy_coarse(jUV.x);
+        float dJVdx = ddx_coarse(jUV.y);
+        float dJVdy = ddy_coarse(jUV.y);
+
+        float detJ    = dJUdx * dJVdy - dJUdy * dJVdx;
+        float invDetJ = (abs(detJ) > 1e-7f) ? (1.0f / detJ) : 0.0f;
+
+        float3 Tj_raw = (dPdx * dJVdy - dPdy * dJVdx) * invDetJ;
+        float3 Bj_raw = (dPdy * dJUdx - dPdx * dJUdy) * invDetJ;
+        float3 Tj_gs  = Tj_raw - dot(Tj_raw, N_geom) * N_geom;
+        float  Tj_len = dot(Tj_gs, Tj_gs);
+
+        [flatten]
+        if (Tj_len > 1e-8f && !any(isnan(Tj_gs)))
+        {
+            float3 Tj = Tj_gs * rsqrt(Tj_len);
+            if (dot(cross(N_geom, Tj), Bj_raw) < 0.0f)
+                Tj = -Tj;
+            TBN_patch = float3x3(Tj, cross(N_geom, Tj), N_geom);
+        }
     }
 
     // =========================================================================
@@ -276,10 +538,11 @@ float4 main(PixelInput input) : SV_TARGET
                          (1.0f - smoothstep(0.88f, 0.96f, edgeDist));
     float sidewalkMask = smoothstep(0.88f, 0.96f, edgeDist);
 
-    // Junction disk: V1 is the swirling per-segment value here → force flat asphalt
-    // (no curb/sidewalk through a crossing — also matches real intersections).
-    curbMask     *= (1.0f - jb);
-    sidewalkMask *= (1.0f - jb);
+    // Intersection area only: V1 is the swirling per-segment value there → force flat asphalt
+    // (no curb/sidewalk through a crossing — also matches real intersections). Bounded by the
+    // crossing outline, so the darkened edges keep running right up to the junction.
+    curbMask     *= (1.0f - jbZone);
+    sidewalkMask *= (1.0f - jbZone);
 
     float asphaltMask  = saturate(1.0f - curbMask - sidewalkMask);
 
@@ -311,7 +574,7 @@ float4 main(PixelInput input) : SV_TARGET
     // 8. PBR MATERIAL SAMPLING — per-type bindless textures
     //
     // userdata.w = SRV index of road-type texture buffer (ByteAddressBuffer).
-    // Buffer layout: 7 entries × 16 bytes, each = {albedoIdx, normalIdx, surfaceIdx, pad}.
+    // Buffer layout: 7 entries × 16 bytes, each = {albedoIdx, normalIdx, surfaceIdx, dispIdx}.
     // Fallback: white (1,1,1) if no texture configured for the type.
     // =========================================================================
 
@@ -326,16 +589,72 @@ float4 main(PixelInput input) : SV_TARGET
     int perTypeAlbedoIdx  = -1;
     int perTypeNormalIdx  = -1;
     int perTypeSurfaceIdx = -1;
+    int perTypeDispIdx    = -1;
+
+    // Crossing road's coverage (only fetched when a DIFFERENT type actually meets here)
+    int crossAlbedoIdx  = -1;
+    int crossNormalIdx  = -1;
+    int crossSurfaceIdx = -1;
 
     [branch]
     if (roadTypeBufferIdx >= 0)
     {
         ByteAddressBuffer roadTypeBuf = bindless_buffers[descriptor_index(roadTypeBufferIdx)];
-        // 16 bytes per entry: int albedoIdx, int normalIdx, int surfaceIdx, int pad
-        uint4 entry = roadTypeBuf.Load4(roadType * 16u);
+        // 16 bytes per entry: int albedoIdx, int normalIdx, int surfaceIdx, int dispIdx
+        uint4 entry = roadTypeBuf.Load4(coverageType * 16u);
         perTypeAlbedoIdx  = (int)entry.x;
         perTypeNormalIdx  = (int)entry.y;
         perTypeSurfaceIdx = (int)entry.z;
+        perTypeDispIdx    = (int)entry.w;
+
+        [branch]
+        if (jbType > 0.01f)
+        {
+            uint4 entry2 = roadTypeBuf.Load4(jType2 * 16u);
+            crossAlbedoIdx  = (int)entry2.x;
+            crossNormalIdx  = (int)entry2.y;
+            crossSurfaceIdx = (int)entry2.z;
+        }
+    }
+    // No texture configured for the crossing type → nothing to blend towards, keep own coverage
+    // (otherwise the crossing would fade into the white/grey fallback).
+    if (crossAlbedoIdx < 0)
+        jbType = 0.0f;
+
+    // =========================================================================
+    // 8a. PARALLAX OCCLUSION MAPPING — offset road UVs by the displacement map
+    //
+    // Mirrors the terrain detail-layer POM (terrainCDLOD_PS.hlsl): steep-parallax
+    // march of the displacement map along the tangent-space view ray; the offset
+    // shifts asphalt / lane-marking / junction-patch UVs together so all layers
+    // stay registered. The marched map is the COVERAGE TYPE's own displacement
+    // (per-type buffer entry.w) — gravel/cobblestone/etc. get their own depth —
+    // with fallback to the material DISPLACEMENTMAP slot (global asphalt_disp) for
+    // types without a configured map. Scale = MaterialComponent::parallaxOcclusionMapping,
+    // fed live from Graphics Settings "road_parallax" (0 = off, default) by
+    // RoadSDFSystem::Update. Fades out with distance (150→400 m) like the terrain
+    // detail fade, so the far field never disagrees with the near field.
+    // =========================================================================
+    {
+        const float pomScale = (float)material.GetParallaxOcclusionMapping();
+        const bool  haveDisp = (perTypeDispIdx >= 0) || material.textures[DISPLACEMENTMAP].IsValid();
+        [branch]
+        if (pomScale > 0.0001f && haveDisp)
+        {
+            Texture2D<float4> dispTex = (perTypeDispIdx >= 0)
+                ? bindless_textures[descriptor_index(perTypeDispIdx)]
+                : bindless_textures[descriptor_index(material.textures[DISPLACEMENTMAP].texture_descriptor)];
+            float  camDist = length(GetCamera().position - worldPos);
+            float  pomFade = 1.0f - saturate((camDist - 150.0f) / 250.0f);
+            float3 Vw      = normalize(GetCamera().position - worldPos);
+            float3 Vts     = float3(dot(Vw, T), dot(Vw, B), dot(Vw, N_geom));
+            float2 pomOff  = RoadPOM(dispTex, roadUV1,
+                                     ddx_coarse(roadUV1), ddy_coarse(roadUV1),
+                                     Vts, pomScale * pomFade, 24u);
+            roadUV1 += pomOff;
+            laneUV  += pomOff;
+            patchUV += pomOff;
+        }
     }
 
     // --- Albedo ---
@@ -345,16 +664,22 @@ float4 main(PixelInput input) : SV_TARGET
         // Per-type buffer path: separate texture per road type
         Texture2D<float4> albedoTex = bindless_textures[descriptor_index(perTypeAlbedoIdx)];
         float3 sampled = albedoTex.Sample(sampler_objectshader, float4(roadUV1, 0, 0)).rgb;
-        // Junction disk: crossfade to a DIRECTIONAL patch — asphalt tiled by the baked
-        // road-aligned coordinate (jUV = along/across in metres) so the grain runs ALONG the
-        // road through the crossing instead of swirling. jUV is smooth within an arm (no frac),
-        // so plain Sample mips cleanly; only the thin medial seam between arms blurs slightly.
+        // Junction circle: crossfade to the patch tiling (same texel size, uniform orientation).
+        // patchUV is affine and continuous over the whole disk (no frac), so plain Sample mips
+        // cleanly and the stamp cannot swirl.
         [branch]
-        if (jb > 0.01f)
+        if (jbTex > 0.01f)
         {
-            float2 dirUV = jUV * texScale * 0.3f; // same density as the old crossfade, road-aligned
-            float3 ws = albedoTex.Sample(sampler_objectshader, float4(dirUV, 0, 0)).rgb;
-            sampled   = lerp(sampled, ws, jb);
+            float3 ws = albedoTex.Sample(sampler_objectshader, float4(patchUV, 0, 0)).rgb;
+            sampled   = lerp(sampled, ws, jbTex);
+        }
+        // Different coverage on the crossing road → crossfade into it across the medial line.
+        [branch]
+        if (jbType > 0.01f)
+        {
+            float3 cs = bindless_textures[descriptor_index(crossAlbedoIdx)]
+                        .Sample(sampler_objectshader, float4(patchUV, 0, 0)).rgb;
+            sampled   = lerp(sampled, cs, jbType);
         }
         albedo = sampled                                  * asphaltMask
                + sampled * float3(0.75f, 0.72f, 0.70f)   * curbMask
@@ -365,14 +690,13 @@ float4 main(PixelInput input) : SV_TARGET
         // Fallback: BASECOLORMAP loaded by ApplyRoadTextures() — used when per-type buffer isn't ready yet
         float3 sampled = (float3)material.textures[BASECOLORMAP].Sample(
             sampler_objectshader, float4(roadUV1, 0, 0)).rgb;
-        // Junction disk: crossfade to the DIRECTIONAL patch (road-aligned jUV tiling).
+        // Junction circle: crossfade to the patch tiling (same texel size, uniform orientation).
         [branch]
-        if (jb > 0.01f)
+        if (jbTex > 0.01f)
         {
-            float2 dirUV = jUV * texScale;
             float3 ws = (float3)material.textures[BASECOLORMAP].Sample(
-                sampler_objectshader, float4(dirUV, 0, 0)).rgb;
-            sampled   = lerp(sampled, ws, jb);
+                sampler_objectshader, float4(patchUV, 0, 0)).rgb;
+            sampled   = lerp(sampled, ws, jbTex);
         }
         albedo = sampled                                  * asphaltMask
                + sampled * float3(0.75f, 0.72f, 0.70f)   * curbMask
@@ -397,11 +721,36 @@ float4 main(PixelInput input) : SV_TARGET
         Nts.z  = sqrt(saturate(1.0f - dot(Nts.xy, Nts.xy)));
         Nts.xy *= (float)material.GetNormalMapStrength();
         N_surface = normalize(mul(normalize(Nts), TBN));
+
+        // Junction circle: the road TBN is garbage where the UV swirls, but the patch frame is
+        // affine → re-sample the same normal map with the patch UV/TBN instead of flattening.
+        [branch]
+        if (jbTex > 0.01f)
+        {
+            float4 nsP = normalTex.Sample(sampler_objectshader, float4(patchUV, 0, 0));
+            float3 NtsP;
+            NtsP.xy = nsP.rg * 2.0f - 1.0f;
+            NtsP.z  = sqrt(saturate(1.0f - dot(NtsP.xy, NtsP.xy)));
+            NtsP.xy *= (float)material.GetNormalMapStrength();
+            float3 Np = normalize(mul(normalize(NtsP), TBN_patch));
+            N_surface = normalize(lerp(N_surface, Np, jbTex));
+        }
+
+        // Crossing coverage: its own normal map, same patch frame.
+        [branch]
+        if (jbType > 0.01f && crossNormalIdx >= 0)
+        {
+            float4 nsC = bindless_textures[descriptor_index(crossNormalIdx)]
+                         .Sample(sampler_objectshader, float4(patchUV, 0, 0));
+            float3 NtsC;
+            NtsC.xy = nsC.rg * 2.0f - 1.0f;
+            NtsC.z  = sqrt(saturate(1.0f - dot(NtsC.xy, NtsC.xy)));
+            NtsC.xy *= (float)material.GetNormalMapStrength();
+            float3 Nc = normalize(mul(normalize(NtsC), TBN_patch));
+            N_surface = normalize(lerp(N_surface, Nc, jbType));
+        }
     }
     // else: N_surface stays as N_geom (flat)
-
-    // Junction disk: TBN is garbage where UV swirls → fall back to flat geom normal.
-    N_surface = normalize(lerp(N_surface, N_geom, jb));
 
     // --- Surface map (AO, roughness, metalness) ---
     [branch]
@@ -410,6 +759,15 @@ float4 main(PixelInput input) : SV_TARGET
         // Per-type surface map
         Texture2D<float4> surfTex = bindless_textures[descriptor_index(perTypeSurfaceIdx)];
         float4 s  = surfTex.Sample(sampler_objectshader, float4(roadUV1, 0, 0));
+        // Junction ribbon: same re-tiling as albedo/normal so AO+roughness match the patch.
+        [branch]
+        if (jbTex > 0.01f)
+            s = lerp(s, surfTex.Sample(sampler_objectshader, float4(patchUV, 0, 0)), jbTex);
+        // Crossing coverage: its own surface map (gravel is far rougher than asphalt).
+        [branch]
+        if (jbType > 0.01f && crossSurfaceIdx >= 0)
+            s = lerp(s, bindless_textures[descriptor_index(crossSurfaceIdx)]
+                        .Sample(sampler_objectshader, float4(patchUV, 0, 0)), jbType);
         ao        = s.r;
         roughness = s.g * (float)material.GetRoughness();
         metalness = s.b * (float)material.GetMetalness();
@@ -420,6 +778,11 @@ float4 main(PixelInput input) : SV_TARGET
     {
         // Fallback: SURFACEMAP loaded by ApplyRoadTextures — ao from texture prevents road from being too bright vs terrain
         float4 s  = (float4)material.textures[SURFACEMAP].Sample(sampler_objectshader, float4(roadUV1, 0, 0));
+        // Junction circle: same re-tiling as albedo/normal so AO+roughness match the stamp.
+        [branch]
+        if (jbTex > 0.01f)
+            s = lerp(s, (float4)material.textures[SURFACEMAP].Sample(
+                sampler_objectshader, float4(patchUV, 0, 0)), jbTex);
         ao        = s.r;
         roughness = s.g * (float)material.GetRoughness();
         metalness = s.b * (float)material.GetMetalness();
@@ -443,7 +806,7 @@ float4 main(PixelInput input) : SV_TARGET
     {
         float4 markSample  = material.textures[OCCLUSIONMAP].Sample(
             sampler_objectshader, float4(laneUV, 0, 0));
-        float  blendWeight = markSample.a * laneMask * (1.0f - jb); // no lane stripes across junctions
+        float  blendWeight = markSample.a * laneMask * (1.0f - jbZone); // no lane stripes across the crossing
         albedo    = lerp(albedo,    markSample.rgb, blendWeight);
         roughness = lerp(roughness, 0.45f,          blendWeight);
     }
@@ -579,13 +942,13 @@ float4 main(PixelInput input) : SV_TARGET
     [branch]
     if (debugMode == ROAD_DEBUG_UV_LANE_TILE)
     {
-        // Show the EFFECTIVE per-lane UV: inside the junction disk (jb) the swirling
-        // per-segment tile is replaced by the DIRECTIONAL road-aligned tile (jUV) actually
-        // used for asphalt — so a clean junction reads as a clean grid aligned to the road.
-        float2 tile = (jb > 0.5f)
-                    ? frac(jUV * texScale)
+        // Show the EFFECTIVE per-lane UV: on the seam ribbon (jbTex) the swirling per-segment
+        // tile is replaced by the affine patch tile actually used for asphalt. B channel shows
+        // the intersection-area mask, so the crossing outline and the ribbon are both visible.
+        float2 tile = (jbTex > 0.5f)
+                    ? frac(patchUV)
                     : float2(frac(V1 * (float)laneCount), frac(U1 * texScale));
-        return saturateMediump(float4(tile.x, tile.y, jb, roadMask)); // B = junction blend
+        return saturateMediump(float4(tile.x, tile.y, jbZone, roadMask)); // B = intersection area
     }
 
     // Mode 18: edge distance heatmap — BLUE=road center(0), RED=road edge(1), symmetric both sides

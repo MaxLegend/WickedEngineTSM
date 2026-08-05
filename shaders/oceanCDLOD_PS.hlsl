@@ -147,6 +147,9 @@ float3 seaGetColor(
 {
     float fresnel = 1.0 - saturate(dot(N, V));
     fresnel = min(fresnel * fresnel * fresnel, 0.5);
+    // Small floor: even looking straight down, real water reflects a few percent of
+    // the sky. Without it the sea goes dead-matte from high camera angles.
+    fresnel = max(fresnel, 0.06);
 
     float3 R = reflect(-V, N);
 
@@ -172,17 +175,21 @@ float3 seaGetColor(
 
     float3 color = lerp(refracted, reflected, fresnel * oceanReflectionStrength);
 
-    // Crest brightening
+    // Crest brightening. Fades out by ~500 m (was ~30 m) so wave crests keep some
+    // life at city-builder camera heights instead of dying instantly.
     float distSq = dot(GetCamera().position - worldPos, GetCamera().position - worldPos);
-    float atten  = max(1.0 - distSq * 0.001, 0.0);
+    float atten  = max(1.0 - distSq * 0.000004, 0.0);
     color += seaWater * (worldPos.y - oceanLevelY) * 0.18 * atten;
 
-    // Specular — tight Blinn-Phong, fades at distance to prevent aliased shimmer
+    // Specular — tight Blinn-Phong, fades at distance to prevent aliased shimmer.
+    // Fade range stretched from ~300 m to ~4 km: at strategy-view distances the
+    // flattened normals (seaLOD) already broaden the highlight, so the sun glitter
+    // survives as a wide sparkling band instead of vanishing completely.
     float dist = sqrt(distSq);
     float sPow = max(oceanSpecularPower * 8.0, 256.0);
     float sNrm = (sPow + 8.0) / (SEA_PI * 8.0);
-    float specDistFade = exp(-max(dist - 30.0, 0.0) * 0.01);
-    color += saturate(sunColor)  * pow(max(dot(R, sunDir),  0.0), sPow) * sNrm * 0.15
+    float specDistFade = exp(-max(dist - 300.0, 0.0) * 0.0008);
+    color += saturate(sunColor)  * pow(max(dot(R, sunDir),  0.0), sPow) * sNrm * 0.22
              * shadowTerm * oceanReflectionStrength * specDistFade;
 
     float mPow = max(sPow * 0.15, 32.0);

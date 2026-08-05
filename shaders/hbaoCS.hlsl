@@ -118,7 +118,12 @@ void main(uint3 Gid : SV_GroupID, uint groupIndex : SV_GroupIndex)
 
 	const float2 V1 = sample_right - sample_center;
 	const float2 V2 = sample_center - sample_left;
-	const float tangent = Tangent((dot(V1, V1) < dot(V2, V2)) ? V1 : V2);
+	// Tangent from the shorter neighbour vector (edge-aware), but WITH HYSTERESIS: the
+	// shorter side must win by a 10% margin. On flat surfaces at grazing view angles
+	// |V1|≈|V2| and the stock strict-< choice flips per pixel on float noise → per-pixel
+	// alternating tangent → checkerboard AO dither on flat walls. With the margin every
+	// borderline pixel deterministically picks V1; true edges (clear winner) unchanged.
+	const float tangent = Tangent((dot(V2, V2) < dot(V1, V1) * 0.9f) ? V2 : V1);
 
 	float ao = 0;
 	IntegrateDirection(ao, sample_center, tangent + TAN_ANGLE_BIAS, center, STEP_SIZE);

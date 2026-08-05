@@ -11,6 +11,7 @@ struct PixelInput
     float3 worldPos   : TEXCOORD0;
     float2 terrainUV  : TEXCOORD1; // [0,1] across whole terrain XZ
     float3 normal     : NORMAL;
+    nointerpolation uint lodLevel : TEXCOORD2; // CDLOD quadtree level (0=finest..7=coarsest); DIAG 20
 };
 
 // Sample heightmap → world Y
@@ -100,6 +101,7 @@ float worldY = SampleHeight(morphedXZ);
     output.worldPos  = finalPos;
     output.terrainUV = terrainUV;
     output.normal    = normal;
+    output.lodLevel  = node.lodLevel;
 
     return output;
 }

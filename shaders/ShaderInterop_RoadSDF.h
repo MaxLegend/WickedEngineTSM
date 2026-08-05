@@ -11,6 +11,13 @@ static const uint ROAD_SDF_GROUPSIZE = 8;
 static const uint ROAD_SDF_TILE_SIZE = 256;
 static const uint ROAD_SDF_MAX_SEGMENTS = 4096;
 
+// Junction field (outputSDF2.R) = signed distance to the nearest road of a DIFFERENT roadID.
+// This value means "no other road anywhere near", and is also what the blend texture is cleared
+// to, so untouched texels decode as "no junction" instead of "crossing right here".
+static const float ROAD_JUNCTION_FAR = 500.0f;
+// Half-width (m) of the junction repair ribbon / coverage crossfade around the SDF medial line.
+static const float ROAD_JUNCTION_SEAM_HALF = 1.5f;
+
 // =============================================================================
 // Shader debug modes — stored in material.userdata.z (as float cast from int)
 // Set via RoadSDFSystem::SetShaderDebugMode(mode)

@@ -400,6 +400,9 @@ namespace wi::enums
 		// own Z-prepass callback already writes correctly), so AO/SSR/SSGI see real terrain depth.
 		CSTYPE_TERRAIN_DEPTH_SNAPSHOT,
 		CSTYPE_TERRAIN_DEPTH_PATCH,
+		// Joint-bilateral (depth-aware) upsample of the half-res SSAO/HBAO output to full
+		// resolution — removes the 2x2 dot granularity and stair-stepped AO silhouettes.
+		CSTYPE_AO_UPSAMPLE,
 		CSTYPE_MESHLET_PREPARE,
 		CSTYPE_IMPOSTOR_PREPARE,
 		CSTYPE_VIRTUALTEXTURE_TILEREQUESTS,

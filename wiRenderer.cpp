@@ -1160,6 +1160,7 @@ void LoadShaders()
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_VISIBILITY_VELOCITY], "visibility_velocityCS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_TERRAIN_DEPTH_SNAPSHOT], "terrainDepthSnapshotCS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_TERRAIN_DEPTH_PATCH], "terrainDepthPatchCS.cso"); });
+	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_AO_UPSAMPLE], "aoUpsampleCS.cso"); });
 
 	if (device->CheckCapability(GraphicsDeviceCapability::RAYTRACING))
 	{
@@ -3201,6 +3202,13 @@ void RenderMeshes(
 	IndexBufferFormat prev_ibformat = IndexBufferFormat::UINT16;
 	const void* prev_ib_internal = nullptr;
 
+	// AO debug: count draw calls actually issued per pass (catches silent PSO-invalid skips)
+	static uint32_t s_drawsPrepass = 0, s_drawsMain = 0, s_logCtr = 0;
+	uint32_t* drawsCounter = nullptr;
+	if (renderPass == RENDERPASS_PREPASS) drawsCounter = &s_drawsPrepass;
+	else if (renderPass == RENDERPASS_MAIN) drawsCounter = &s_drawsMain;
+	if (drawsCounter) *drawsCounter = 0;
+
 	// This will be called every time we start a new draw call:
 	auto batch_flush = [&]()
 	{
@@ -3246,6 +3254,9 @@ void RenderMeshes(
 				continue;
 			const MaterialComponent& material = vis.scene->materials[subset.materialIndex];
 
+			// AO debug: log WHY subsets are skipped in prepass vs main (buildings miss AO depth)
+			const bool aoLogSkip = g_aoDebugLog && (renderPass == RENDERPASS_PREPASS || renderPass == RENDERPASS_MAIN);
+
 			if (skip_planareflection_objects && material.HasPlanarReflection())
 				continue;
 
@@ -3264,6 +3275,14 @@ void RenderMeshes(
 					renderPass == RENDERPASS_RAINBLOCKER
 					)
 				{
+					if (aoLogSkip)
+					{
+						static uint32_t c_cp = 0;
+						if ((c_cp++ % 60u) == 0u)
+							wi::backlog::post("[AO][batch_flush] SKIP coplanar in PREPASS: matIdx=" + std::to_string(subset.materialIndex) +
+								" _flags=" + std::to_string(material._flags) +
+								" blend=" + std::to_string((int)material.GetBlendMode()));
+					}
 					// coplanar blending can be skipped from these passes
 					continue;
 				}
@@ -3276,6 +3295,16 @@ void RenderMeshes(
 
 			if (!subsetRenderable)
 			{
+				if (aoLogSkip)
+				{
+					static uint32_t c_fr = 0;
+					if ((c_fr++ % 60u) == 0u)
+						wi::backlog::post(std::string("[AO][batch_flush] SKIP filterMask in ") +
+							(renderPass == RENDERPASS_PREPASS ? "PREPASS" : "MAIN") + ": matIdx=" + std::to_string(subset.materialIndex) +
+							" matFilter=" + std::to_string(material.GetFilterMask()) +
+							" passFilter=" + std::to_string(filterMask) +
+							" blend=" + std::to_string((int)material.GetBlendMode()));
+				}
 				continue;
 			}
 
@@ -3330,7 +3359,19 @@ void RenderMeshes(
 			}
 
 			if (pso == nullptr || !pso->IsValid())
+			{
+				if (aoLogSkip)
+				{
+					static uint32_t c_pso = 0;
+					if ((c_pso++ % 60u) == 0u)
+						wi::backlog::post(std::string("[AO][batch_flush] SKIP invalid PSO in ") +
+							(renderPass == RENDERPASS_PREPASS ? "PREPASS" : "MAIN") + ": matIdx=" + std::to_string(subset.materialIndex) +
+							" shaderType=" + std::to_string((int)material.shaderType) +
+							" blend=" + std::to_string((int)material.GetBlendMode()) +
+							" customShader=" + std::to_string(material.customShaderID));
+				}
 				continue; // This can happen if the pipeline compilation was not completed for this draw yet
+			}
 
 			const bool meshShaderPSO = pso->desc.ms != nullptr;
 			STENCILREF engineStencilRef = material.engineStencilRef;
@@ -3409,6 +3450,7 @@ void RenderMeshes(
 			{
 				device->DrawIndexedInstanced(subset.indexCount, instancedBatch.instanceCount, indexOffset, 0, 0, cmd);
 			}
+			if (drawsCounter) (*drawsCounter)++;
 
 		}
 	};
@@ -3481,6 +3523,13 @@ void RenderMeshes(
 	}
 
 	batch_flush();
+
+	if (drawsCounter && g_aoDebugLog && (s_logCtr++ % 120u) == 0u)
+	{
+		wi::backlog::post(std::string("[AO][RenderMeshes] draws PREPASS=") +
+			std::to_string(s_drawsPrepass) + " MAIN=" + std::to_string(s_drawsMain) +
+			" (subset draw calls actually issued)");
+	}
 
 	device->EventEnd(cmd);
 }
@@ -5447,6 +5496,39 @@ void UpdateRenderData(
 		{
 			s_rsivUpdateCallback(cmd);
 		}
+	}
+
+	// Radiance Cascades — WORLD (socrep)
+	static RC3DParams s_rc3dParams;
+	static RC3DUpdateCallback s_rc3dUpdateCallback = nullptr;
+	static bool s_rcWorldEnabledRequested = false;
+
+	void SetRC3DParams(const RC3DParams& params) { s_rc3dParams = params; }
+	const RC3DParams& GetRC3DParams() { return s_rc3dParams; }
+	void SetRCWorldEnabled(bool value) { s_rcWorldEnabledRequested = value; }
+	bool GetRCWorldEnabled() { return s_rcWorldEnabledRequested; }
+	void SetRC3DUpdateCallback(RC3DUpdateCallback callback) { s_rc3dUpdateCallback = callback; }
+	void ProcessRC3DUpdate(CommandList cmd)
+	{
+		if (s_rc3dUpdateCallback && s_rc3dParams.enabled)
+		{
+			s_rc3dUpdateCallback(cmd);
+		}
+	}
+
+	// Radiance Cascades — SCREEN (socrep)
+	static RCScreenUpdateCallback s_rcScreenUpdateCallback = nullptr;
+	static bool s_rcScreenEnabledRequested = false;
+
+	void SetRCScreenEnabled(bool value) { s_rcScreenEnabledRequested = value; }
+	bool GetRCScreenEnabled() { return s_rcScreenEnabledRequested; }
+	void SetRCScreenUpdateCallback(RCScreenUpdateCallback callback) { s_rcScreenUpdateCallback = callback; }
+	void ProcessRCScreenUpdate(const RCScreenFrame& frame)
+	{
+		if (s_rcScreenUpdateCallback && s_rcScreenEnabledRequested)
+		{
+			s_rcScreenUpdateCallback(frame);
+		}
 	}// MODIFY
 void UpdateRenderDataAsync(
 	const Visibility& vis,
@@ -7381,33 +7463,88 @@ void DrawScene(
 		filterMask = FILTER_ALL;
 	}
 
+	uint32_t aoSkipCounts[7] = {}; // AO debug: occl/rend/fg/cam/planar/filter/fade
+
 	if (opaque || transparent)
 	{
+		// AO debug: per-filter skip counters for the DrawScene log below.
+		uint32_t aoSkOccl = 0, aoSkRend = 0, aoSkFg = 0, aoSkCam = 0, aoSkPlanar = 0, aoSkFilter = 0, aoSkFade = 0;
 		renderQueue.init();
 		for (uint32_t instanceIndex : vis.visibleObjects)
 		{
 			const ObjectComponent& object = vis.scene->objects[instanceIndex];
 			if (occlusion && !object.IsDisableFrustumCulling() && vis.scene->occlusion_results_objects[instanceIndex].IsOccluded())
-				continue;
+				{ aoSkOccl++; continue; }
 
 		//	const ObjectComponent& object = vis.scene->objects[instanceIndex];
 			if (!object.IsRenderable())
-				continue;
+				{ aoSkRend++; continue; }
 			if (foreground != object.IsForeground())
-				continue;
+				{ aoSkFg++; continue; }
 			if (maincamera && object.IsNotVisibleInMainCamera())
-				continue;
+				{ aoSkCam++; continue; }
 			if (skip_planar_reflection_objects && object.IsNotVisibleInReflections())
-				continue;
+				{ aoSkPlanar++; continue; }
 			if ((object.GetFilterMask() & filterMask) == 0)
-				continue;
+			{
+				// AO debug: identify WHICH object fails the pass filter (building vs road vs ghost)
+				if (g_aoDebugLog && maincamera && (renderPass == RENDERPASS_PREPASS || renderPass == RENDERPASS_MAIN))
+				{
+					static uint32_t c_of = 0;
+					if ((c_of++ % 120u) == 0u)
+					{
+						Entity e = vis.scene->objects.GetEntity(instanceIndex);
+						const NameComponent* nc = vis.scene->names.GetComponent(e);
+						const MeshComponent* msh = vis.scene->meshes.GetComponent(object.meshID);
+						wi::backlog::post(std::string("[AO][DrawScene] skipFilter in ") +
+							(renderPass == RENDERPASS_PREPASS ? "PREPASS" : "MAIN") +
+							(foreground ? " FOREGROUND" : " regular") +
+							" obj='" + (nc ? nc->name : std::string("?")) +
+							"' objFilter=" + std::to_string(object.GetFilterMask()) +
+							" passFilter=" + std::to_string(filterMask) +
+							" subsets=" + (msh ? std::to_string(msh->subsets.size()) : std::string("?")) +
+							" meshIdx=" + std::to_string(object.mesh_index));
+					}
+				}
+				{ aoSkFilter++; continue; }
+			}
 
 			const float distance = wi::math::Distance(vis.camera->Eye, object.center);
 			if (distance > object.fadeDistance + object.radius)
-				continue;
+				{ aoSkFade++; continue; }
 
 			renderQueue.add(object.mesh_index, instanceIndex, distance, object.sort_bits);
 		}
+		// AO debug: per-filter skip counters are reported in the DrawScene log line below.
+		aoSkipCounts[0] = aoSkOccl; aoSkipCounts[1] = aoSkRend; aoSkipCounts[2] = aoSkFg;
+		aoSkipCounts[3] = aoSkCam; aoSkipCounts[4] = aoSkPlanar; aoSkipCounts[5] = aoSkFilter;
+		aoSkipCounts[6] = aoSkFade;
+		// AO debug: prove whether the opaque Z-prepass queues the SAME object batches as the
+		// main color pass (buildings missing from prepass depth => no AO on contacts).
+		// Logs ALL four camera DrawScene calls (foreground/regular x prepass/main), even empty.
+		if (g_aoDebugLog && maincamera && (renderPass == RENDERPASS_PREPASS || renderPass == RENDERPASS_MAIN))
+		{
+			// separate throttle per call type: a shared counter hits the same call every
+			// frame in a periodic 4-call cycle (only FOREGROUND PREPASS ever printed)
+			static uint32_t c_ds[4] = {};
+			const uint32_t slot = (renderPass == RENDERPASS_MAIN ? 2u : 0u) + (foreground ? 1u : 0u);
+			if ((c_ds[slot]++ % 120u) == 0u)
+			{
+				wi::backlog::post(std::string("[AO][DrawScene] ") +
+					(renderPass == RENDERPASS_PREPASS ? "PREPASS" : "MAIN") +
+					(foreground ? " FOREGROUND" : " regular") +
+					" visibleObjects=" + std::to_string(vis.visibleObjects.size()) +
+					" batchesQueued=" + std::to_string(renderQueue.batches.size()) +
+					" skip[occl/rend/fg/cam/planar/filter/fade]=" +
+					std::to_string(aoSkipCounts[0]) + "/" + std::to_string(aoSkipCounts[1]) + "/" +
+					std::to_string(aoSkipCounts[2]) + "/" + std::to_string(aoSkipCounts[3]) + "/" +
+					std::to_string(aoSkipCounts[4]) + "/" + std::to_string(aoSkipCounts[5]) + "/" +
+					std::to_string(aoSkipCounts[6]) +
+					" occlusionEnabled=" + (GetOcclusionCullingEnabled() ? "1" : "0") +
+					" occlusionApplied=" + (occlusion ? "1" : "0"));
+			}
+		}
+
 		if (!renderQueue.empty())
 		{
 			if (transparent)
@@ -13126,7 +13263,58 @@ void Postprocess_HBAO(
 
 	}
 
-	//Postprocess_Blur_Bilateral(output, lineardepth, res.temp, output, cmd, 1.2f, -1, -1, true);
+	// HBAO has no stochastic noise, but its per-pixel horizon integration still leaves
+	// single-texel outliers at depth discontinuities (window frames, roof edges), which read
+	// as surface-sticking dots after the 2x upsample. Same bilateral blur SSAO gets.
+	Postprocess_Blur_Bilateral(output, lineardepth, res.temp, output, cmd, 1.2f, -1, -1, true);
+
+	wi::profiler::EndRange(prof_range);
+	device->EventEnd(cmd);
+}
+void Postprocess_AO_Upsample(
+	const Texture& input_ao_halfres,
+	const Texture& lineardepth,
+	const Texture& output_fullres,
+	CommandList cmd
+)
+{
+	device->EventBegin("Postprocess_AO_Upsample", cmd);
+	auto prof_range = wi::profiler::BeginRangeGPU("AO_Upsample", cmd);
+
+	device->BindComputeShader(&shaders[CSTYPE_AO_UPSAMPLE], cmd);
+
+	const TextureDesc& desc = output_fullres.GetDesc();
+
+	PostProcess postprocess;
+	postprocess.resolution.x = desc.width;
+	postprocess.resolution.y = desc.height;
+	postprocess.resolution_rcp.x = 1.0f / postprocess.resolution.x;
+	postprocess.resolution_rcp.y = 1.0f / postprocess.resolution.y;
+	device->PushConstants(&postprocess, sizeof(postprocess), cmd);
+
+	// t0 = half-res AO, t1 = full-res linear depth (mip0), t2 = half-res linear depth (mip1).
+	// lineardepth already sits in its desc.layout shader-read state here (HBAO/SSAO and the
+	// terrain depth patch restore it), so no input barriers are needed — same convention as
+	// the other postprocess passes.
+	device->BindResource(&input_ao_halfres, 0, cmd);
+	device->BindResource(&lineardepth, 1, cmd, 0);
+	device->BindResource(&lineardepth, 2, cmd, 1);
+
+	const GPUResource* uavs[] = {
+		&output_fullres,
+	};
+	device->BindUAVs(uavs, 0, arraysize(uavs), cmd);
+
+	device->Barrier(GPUBarrier::Image(&output_fullres, output_fullres.desc.layout, ResourceState::UNORDERED_ACCESS), cmd);
+
+	device->Dispatch(
+		(desc.width + 7u) / 8u,
+		(desc.height + 7u) / 8u,
+		1,
+		cmd
+	);
+
+	device->Barrier(GPUBarrier::Image(&output_fullres, ResourceState::UNORDERED_ACCESS, output_fullres.desc.layout), cmd);
 
 	wi::profiler::EndRange(prof_range);
 	device->EventEnd(cmd);

@@ -114,6 +114,7 @@ namespace wi
 		wi::graphics::Texture rtBloom; // contains the bright parts of the image + mipchain
 		wi::graphics::Texture rtBloom_tmp; // temporary for bloom downsampling
 		wi::graphics::Texture rtAO; // full res AO
+		wi::graphics::Texture rtAO_Full; // full-res joint-bilateral upsample of the half-res rtAO (SSAO/HBAO only); consumers sample THIS via camera.texture_ao_index when valid
 		wi::graphics::Texture rtShadow; // raytraced shadows mask
 		wi::graphics::Texture rtSun[3]; // 0: sun render target used for lightshafts (can be MSAA), 1: radial blurred lightshafts
 		wi::graphics::Texture rtSun_resolved; // sun render target, but the resolved version if MSAA is enabled

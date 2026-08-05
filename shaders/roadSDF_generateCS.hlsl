@@ -7,10 +7,11 @@
 //                     Slice 0 = ground; >0 = elevated bands. R=d1, G=packedHeightType1, B=U1, A=V1.
 //                     A thread (texel, slice) only accumulates master segments whose band == slice,
 //                     so a bridge over a ground road lands in a different slice → no merge.
-//   u1 (outputSDF2) — junction field Texture2D (slice-0 thread only): R = surface distance
-//                     to the nearest master road of a DIFFERENT roadID (1000 = none). The PS
-//                     turns it into a thin asphalt thread along medial axes + a marking-free
-//                     junction disk, hiding the per-segment UV seam at crossings.
+//                     R = d2: SDF of the nearest road with a DIFFERENT roadID (ROAD_JUNCTION_FAR
+//                         = none). The PS derives the repair ribbon (|d1-d2| small), the crossing
+//                         area (d2 < 0) and the coverage crossfade from it.
+//                     G/B = an AFFINE road-aligned coordinate in ROAD TILE units (U, V).
+//                     A = jt1 + jt2*8, the nearest and crossing road types (POINT-sampled).
 //
 // UV coordinate convention (square tiling, no stretching):
 //   V = signedLateral / roadWidth + 0.5  →  [0..1] across road
@@ -32,10 +33,16 @@ ByteAddressBuffer        segmentBuffer : register(t0);
 RWTexture2DArray<float4> outputSDF     : register(u0);  // primary road, one slice per height band
 RWTexture2D<float4>      outputSDF2    : register(u1);  // junction blend field (slice-0 thread only)
 
-// Junction nodes (degree >= 3 only) for the intersection blend. Matches RoadNodeGPU (32 bytes):
-//   positionAndType: xyz = world pos, w = node type
-//   connectionData : x = connection count, y = max connected road width, zw = reserved
-struct RoadNodeData { float4 positionAndType; float4 connectionData; };
+// Clustered intersections for the junction patch. Matches RoadNodeGPU (32 bytes):
+//   positionAndType: xyz = junction CENTRE (world), w = node type (unused here)
+//   junctionData   : x = gate radius (m, gate=1 inside)
+//                    y = gate fade-out radius (m, gate=0 outside)
+//                    z = patch orientation (rad) = atan2(dirZ, dirX) of the dominant road
+//                    w = tile size (m)     = per-lane width of the dominant road
+// The CPU (RoadGraph::UpdateGPUBuffer) merges every lane-crossing node of one crossroad into a
+// single entry and keeps the circles disjoint. The circle is only an outer GATE plus the source
+// of the patch's UV frame — the patch SHAPE comes from the SDF itself (see the main function).
+struct RoadNodeData { float4 positionAndType; float4 junctionData; };
 StructuredBuffer<RoadNodeData> nodeBuffer : register(t1);
 
 // =============================================================================
@@ -110,14 +117,12 @@ float4 CalculateSegmentSDF(float2 worldXZ,
                            float startY,   float endY,
                            float ctrl1Y,   float ctrl2Y,
                            float halfWidth, float curveStrength,
-                           out float longitudinalExt,
-                           out float2 tangentXZ)
+                           out float longitudinalExt)
 {
     float minDist;
     float bestT;
     float signedLateral = 0.0f;
     longitudinalExt = 0.0f;
-    tangentXZ = float2(1, 0); // unit road direction at the closest point (for junction blend)
 
     if (curveStrength < 0.01f)
     {
@@ -131,7 +136,6 @@ float4 CalculateSegmentSDF(float2 worldXZ,
         segDir           = (segLen > 0.001f) ? segDir / segLen : float2(1, 0);
         float2 perpDir   = float2(-segDir.y, segDir.x);
         signedLateral    = dot(worldXZ - closestPt, perpDir);
-        tangentXZ        = segDir;
     }
     else
     {
@@ -174,7 +178,6 @@ float4 CalculateSegmentSDF(float2 worldXZ,
 
         float2 toP    = worldXZ - closestPt;
         signedLateral = dot(toP, perpDir);
-        tangentXZ     = tanDir;
 
         // End-cap region: bestT clamped to a true segment endpoint → the longitudinal
         // component of toP would otherwise be discarded (U pins to a constant, V fans out
@@ -233,7 +236,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
     {
         outputSDF[uint3(texelId, slice)] = float4(1000.0f, 0.0f, 0.0f, 10.5f);
         if (slice == 0u)
-            outputSDF2[texelId] = float4(0.0f, 0.0f, 0.0f, 0.0f); // jb = 0 (no junction)
+            outputSDF2[texelId] = float4(ROAD_JUNCTION_FAR, 0.0f, 0.0f, 0.0f); // no crossing road
         return;
     }
 
@@ -257,7 +260,15 @@ void main(uint3 DTid : SV_DispatchThreadID)
     uint  bestLaneCount = 1u;
     float bestLaneWidth = 3.0f;   // total road width for best master segment
     float bestType      = 0.0f;
-    float2 bestTangent  = float2(1, 0); // road direction of the attribute-owning segment (junction blend)
+
+    // Junction-shape analysis (slice-0 patch): the RAW nearest master distance and the nearest
+    // one belonging to a DIFFERENT road. UV ownership in this shader is decided by comparing
+    // segDist, so |jd1 - jd2| == 0 is EXACTLY the surface where the UV frame flips (the SDF
+    // medial axis), and jd2 < 0 means "this texel is inside a second road too" = the real
+    // intersection area. Both are used instead of a radius to shape the patch.
+    float jd1 = 10000.0f, jd2 = 10000.0f;
+    uint  jr1 = 0xFFFFFFFFu;              // roadID of the nearest (the only one compared against)
+    float jt1 = 0.0f, jt2 = 0.0f;         // their road TYPES (jt2 = the crossing coverage)
 
     for (uint i = 0; i < push.segmentCount; ++i)
     {
@@ -301,11 +312,10 @@ void main(uint3 DTid : SV_DispatchThreadID)
             float laneWidth = data2.x;          // total road width stored in data2.x for master
 
             float  segLongExt;
-            float2 segTangent;
             float4 result = CalculateSegmentSDF(
                 worldXZ, startXZ, endXZ, ctrl1XZ, ctrl2XZ,
                 startY, endY, ctrl1Y, ctrl2Y,
-                halfWidth, curveStrength, segLongExt, segTangent
+                halfWidth, curveStrength, segLongExt
             );
 
             float segDist   = result.x;
@@ -341,6 +351,19 @@ void main(uint3 DTid : SV_DispatchThreadID)
             // gnawing the road edge. Always keeping the real minimum here removes that.
             bestMinDist = min(bestMinDist, segDist);
 
+            // Two-nearest tracking by ROAD (not by segment: consecutive segments of one road
+            // meet at shared nodes and would otherwise register as a false "second road").
+            uint segRoadID = (uint)(data4.x + 0.5f);
+            if (segDist < jd1)
+            {
+                if (segRoadID != jr1) { jd2 = jd1; jt2 = jt1; }
+                jd1 = segDist; jr1 = segRoadID; jt1 = roadType;
+            }
+            else if (segRoadID != jr1 && segDist < jd2)
+            {
+                jd2 = segDist; jt2 = roadType;
+            }
+
             // Prefer the LOWER road on a near-tie. Where a bridge passes directly over a
             // ground road both centerlines project to ~the same texel (2-D distance ≈ equal);
             // keeping the ground (lower) road here preserves its SDF footprint so it is not
@@ -358,7 +381,6 @@ void main(uint3 DTid : SV_DispatchThreadID)
                 bestLaneCount = lnCount;
                 bestLaneWidth = laneWidth;
                 bestType      = roadType;
-                bestTangent   = segTangent;
             }
         }
 
@@ -388,49 +410,93 @@ void main(uint3 DTid : SV_DispatchThreadID)
     );
 
     // =========================================================================
-    // Junction blend field (outputSDF2) — DIRECTIONAL patch baked in the SDF.
+    // Junction patch field (outputSDF2) — SHAPED BY THE SDF, not a disk.
     //
-    // A 0..1 disk around each real junction node (degree >= 3, from the road graph) marks
-    // where the per-segment UV is incoherent (the swirl). Instead of a planar world-space
-    // crossfade ("spots"), we also bake a ROAD-ALIGNED coordinate: the nearest road's
-    // tangent (bestTangent) defines along/across axes, anchored at the nearest junction
-    // node, so the PS can texture the disk with asphalt whose grain runs ALONG the road —
-    // a directional patch through the crossing, with no CPU geometry. Anchoring at the node
-    // (not absolute worldXZ) keeps the coordinate stable so it never amplifies into a swirl.
-    //   R = jb (0..1) ; G = along-road metres ; B = across-road metres
+    // The per-segment UV (U = arc length of the nearest segment, V = its lateral) is only C0
+    // WITHIN one road, so at a crossing the nearest-segment assignment flips between texels and
+    // the tiling swirls (the classic SDF-junction artifact). A radius-based patch is a crude
+    // over-approximation of "UV is bad around here": it also covers plenty of perfectly clean
+    // road, which reads as a big stamp over the crossing. Two exact scalars replace it:
+    //
+    //   |d1 - d2| ~ 0  → the SDF MEDIAL AXIS between two roads. Ownership is decided by comparing
+    //                    those very distances, so this IS the discontinuity surface — a thin
+    //                    organic ribbon that follows wherever the two distance functions meet.
+    //   d2 < 0         → the texel is inside a SECOND road as well = the true intersection area
+    //                    (an exact "blob" of the crossing outline, whatever the road widths).
+    //
+    // Rather than baking the two masks here, the RAW d2 is stored: the PS already has d1
+    // (sdfSample.r), so it derives both masks itself — which frees a channel for the crossing
+    // road's TYPE and, more importantly, makes the coverage boundary a smooth interpolated
+    // isoline (d1 == d2) instead of a point-sampled texel staircase.
+    //
+    // Channels:
+    //   R = d2, the crossing road's SDF in metres (ROAD_JUNCTION_FAR = none)  [linear]
+    //   G/B = affine road-aligned coordinate in ROAD TILE units (never swirls) [linear]
+    //   A = jt1 + jt2*8: types of the nearest and of the crossing road         [POINT sample only]
+    //
+    // The clustered junction circle from the CPU survives only as an outer GATE (so two roads
+    // merely running side by side don't grow a ribbon along their whole length), never as shape;
+    // it is folded into d2 so no separate channel is needed.
     // Gated by bestMinDist < kMaxJunctionReach so off-road texels skip the node loop.
     // =========================================================================
     if (slice == 0u)
     {
-        const float kMaxJunctionReach   = 90.0f; // m: cull texels far from any road
-        const float kJunctionRadiusMul  = 2.20f; // disk radius = maxRoadWidth * this
-        const float kJunctionFeatherMul = 0.80f; // feathered fade band (× maxRoadWidth)
-        // → jb=1 within (1-0.5)*W of the node, fading to 0 at 1.0*W (W = widest road).
+        const float kMaxJunctionReach = 90.0f; // m: cull texels far from any road
 
-        float  jb         = 0.0f;
-        float2 nearNodeXZ = worldXZ;  // anchor of the road-aligned coordinate (nearest junction)
+        float  gate      = 0.0f;       // outer limiter from the clustered junction circles
+        float2 patchXZ   = worldXZ;    // centre of the owning junction
+        float  patchAng  = 0.0f;       // its orientation (rad)
+        float  patchTile = 3.0f;       // its tile size (m) = dominant road per-lane width
+
         if (bestMinDist < kMaxJunctionReach)
         {
-            float bestNodeDist = 1e9f;
+            // Owner = the junction whose NORMALISED distance is smallest. The CPU keeps the
+            // circles disjoint, so inside a circle this is unambiguous and the UV frame is stable.
+            float bestScore = 1e9f;
             for (uint n = 0u; n < push.nodeCount; ++n)
             {
                 RoadNodeData nd = nodeBuffer[n];
                 float2 nodeXZ = nd.positionAndType.xz;
-                float  maxW   = max(nd.connectionData.y, 1.0f);   // widest connected road
-                float  R      = maxW * kJunctionRadiusMul;
-                float  feath  = max(maxW * kJunctionFeatherMul, 0.5f);
+                float  rFull  = max(nd.junctionData.x, 0.01f);
+                float  rFade  = max(nd.junctionData.y, rFull + 0.01f);
                 float  dNode  = distance(worldXZ, nodeXZ);
-                jb = max(jb, 1.0f - smoothstep(R - feath, R, dNode));
-                if (dNode < bestNodeDist) { bestNodeDist = dNode; nearNodeXZ = nodeXZ; }
+
+                gate = max(gate, 1.0f - smoothstep(rFull, rFade, dNode));
+
+                float score = dNode / rFade;
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    patchXZ   = nodeXZ;
+                    patchAng  = nd.junctionData.z;
+                    patchTile = max(nd.junctionData.w, 0.1f);
+                }
             }
         }
 
-        // Road-aligned local coordinate at the nearest junction (along = bestTangent).
-        float2 dir   = bestTangent;
-        float2 perp  = float2(-dir.y, dir.x);
-        float2 rel   = worldXZ - nearNodeXZ;
-        float  along = dot(rel, dir);
-        float  acrs  = dot(rel, perp);
-        outputSDF2[texelId] = float4(jb, along, acrs, 0.0f);
+        // Fold the gate into the distance itself: outside the junction circles d2 is BIASED away,
+        // so every mask the PS derives from it fades out with no extra channel. Additive (not a
+        // lerp to FAR) so the fade is gradual instead of collapsing the moment the gate dips.
+        const float kGateBias = 30.0f; // m of extra distance at gate = 0
+        float d2Out = clamp(jd2 + (1.0f - gate) * kGateBias, -100.0f, ROAD_JUNCTION_FAR);
+
+        // Affine road-aligned frame of the owning junction, in TILE units (1 tile = one lane
+        // width of the dominant road = exactly one texture repeat at texScale 1, matching the
+        // road surface). Values stay small (a few tiles) → safe in the fp16 blend texture.
+        float2 dir     = float2(cos(patchAng), sin(patchAng));
+        float2 perp    = float2(-dir.y, dir.x);
+        float2 rel     = worldXZ - patchXZ;
+        float  invTile = 1.0f / patchTile;
+        float  uTiles  = dot(rel, dir)  * invTile;
+        // Negated to match the road's V convention (V = -signedLateral / width + 0.5).
+        float  vTiles  = -dot(rel, perp) * invTile;
+
+        // Both coverage types packed as jt1 + jt2*8 (each 0..6 → exact in fp16 up to 2048).
+        // BOTH must come from this RAW two-nearest tracking, not from bestType: bestType goes
+        // through the bridge tie-break (kTieEps + "prefer lower"), so within ~0.5 m of the medial
+        // line it flips per texel while the blend weight (derived from d1/d2) does not. That
+        // mismatch cancelled the blend in scattered texels = the mosaic at coverage changes.
+        float typePack = jt1 + jt2 * 8.0f;
+        outputSDF2[texelId] = float4(d2Out, uTiles, vTiles, typePack);
     }
 }

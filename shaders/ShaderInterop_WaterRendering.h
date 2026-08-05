@@ -50,7 +50,25 @@ CBUFFER(WaterSurfaceParams, CBSLOT_RENDERER_WATER_SURFACE)
     int waterFlowTextureIndex;      // Bindless texture index for water flow
     int terrainDepthTextureIndex;   // Bindless texture index for terrain depth
     float surfacePadding0;
+
+    // --- Per-pixel shoreline (see waterSurfacePS) ---------------------------------
+    // The CDLOD heightfield itself, so the PS can compute the REAL depth at every pixel
+    // (surfaceY - terrainY) instead of trusting the per-cell depth of the simulation
+    // grid. Without it the water edge is quantised to sim cells — which shows up as
+    // visible squares as soon as the terrain is edited under an existing pool.
     uint biomeType;
+    int   terrainHeightmapIndex;    // bindless SRV of the CDLOD heightmap (-1 = unavailable)
+    float terrainHeightMin;         // world Y of heightmap value 0
+    float terrainHeightMax;         // world Y of heightmap value 1
+
+    // Prefixed `water*` on purpose: HLSL cbuffer members live in the GLOBAL namespace, so two
+    // CBUFFERs visible in the same translation unit may not share member names (same reason
+    // WATER_FREEZE_FIELD_DIM is duplicated above instead of including ShaderInterop_Water.h).
+    // Plain `terrainWorldMin`/`terrainWorldSize` collided with CDLODTerrainCB
+    // (ShaderInterop_CDLODTerrain.h) and CDLODWetmapCB — oceanCDLOD_VS/PS pull in both this
+    // header (via waterSurfaceHF.hlsli) and the CDLOD terrain interop (via ShaderInterop_CDLODOcean.h).
+    float2 waterTerrainWorldMin;    // world XZ of heightmap uv (0,0)
+    float2 waterTerrainWorldSize;   // world XZ extents covered by the heightmap
     // NOTE: freezing is per-cell now (waterFreezeField buffer at register t2), not a
     // global scalar — see iceSurfaceHF.hlsli / waterSimulationCS.hlsl.
 };

@@ -81,6 +81,26 @@ struct alignas(16) ShaderScene
 	};
 	RSIV rsiv;
 
+	// RC3D — World-space Radiance Cascades (socrep). Same L1-SH irradiance-volume shape as RSIV, but
+	// produced by voxelizing the scene and building/merging 3D radiance cascades. Sampled in shadingHF.
+	struct alignas(16) RC3D
+	{
+		uint3 grid_dimensions;
+		float intensity;
+
+		float3 grid_min;
+		float pad_a;
+
+		float3 cell_size;
+		float pad_b;
+
+		float3 cell_size_rcp;
+		float pad_c;
+
+		int4 irradiance_texture;	// 4 bindless SRV indices, one Texture3D per L1 SH coefficient (-1 = none)
+	};
+	RC3D rc3d;
+
 	ShaderTerrain terrain;
 
 	ShaderVoxelGrid voxelgrid;

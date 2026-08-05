@@ -37,6 +37,7 @@ namespace wi
 		rtBloom = {};
 		rtBloom_tmp = {};
 		rtAO = {};
+		rtAO_Full = {};
 		rtShadow = {};
 		rtSun[0] = {};
 		rtSun[1] = {};
@@ -485,6 +486,7 @@ namespace wi
 		if (getAO() == AO_DISABLED)
 		{
 			rtAO = {};
+		rtAO_Full = {};
 		}
 
 		if (wi::renderer::GetRaytracedShadowsEnabled() && device->CheckCapability(GraphicsDeviceCapability::RAYTRACING))
@@ -768,7 +770,9 @@ namespace wi
 		camera->texture_reflection_depth_index = device->GetDescriptorIndex(&depthBuffer_Reflection_resolved, SubresourceType::SRV);
 		camera->texture_refraction_index = device->GetDescriptorIndex(&rtSceneCopy, SubresourceType::SRV);
 		camera->texture_waterriples_index = device->GetDescriptorIndex(&rtWaterRipple, SubresourceType::SRV);
-		camera->texture_ao_index = device->GetDescriptorIndex(&rtAO, SubresourceType::SRV);
+		// Consumers sample the full-res upsampled AO when it exists (SSAO/HBAO), else rtAO
+		// directly (MSAO/RTAO are already full-res, or AO is disabled and rtAO is invalid).
+		camera->texture_ao_index = device->GetDescriptorIndex(rtAO_Full.IsValid() ? &rtAO_Full : &rtAO, SubresourceType::SRV);
 		camera->texture_ssr_index = device->GetDescriptorIndex(&rtSSR, SubresourceType::SRV);
 		camera->texture_ssgi_index = device->GetDescriptorIndex(&rtSSGI, SubresourceType::SRV);
 		if (rtShadow.IsValid())
@@ -965,6 +969,13 @@ namespace wi
 			if (getSceneUpdateEnabled())
 			{
 				wi::renderer::ProcessRSIVUpdate(cmd);
+			}
+
+			// RC3D (socrep): world-space Radiance Cascades — voxelize + build/merge cascades + resolve
+			// to the irradiance volume. Same injection point as RSIV (mutually exclusive GI).
+			if (getSceneUpdateEnabled())
+			{
+				wi::renderer::ProcessRC3DUpdate(cmd);
 			}
 
 		});
@@ -2078,6 +2089,16 @@ namespace wi
 			case AO_DISABLED:
 				break;
 			}
+
+			// SSAO/HBAO just wrote rtAO at HALF resolution. Upsample it to full res with a
+			// joint-bilateral (depth-aware) pass so consumers get per-pixel AO instead of the
+			// half-res 2x2 granularity (surface-sticking dots, stair-stepped silhouettes).
+			// Consumers sample rtAO_Full via camera.texture_ao_index when it is valid.
+			if (rtAO_Full.IsValid() && rtAO.IsValid() && rtLinearDepth.IsValid() &&
+				(getAO() == AO_SSAO || getAO() == AO_HBAO))
+			{
+				wi::renderer::Postprocess_AO_Upsample(rtAO, rtLinearDepth, rtAO_Full, cmd);
+			}
 		}
 		else if (wi::renderer::g_aoDebugLog)
 		{
@@ -2102,7 +2123,30 @@ namespace wi
 	}
 	void RenderPath3D::RenderSSGI(CommandList cmd) const
 	{
-		if (getSSGIEnabled())
+		// Screen-space Radiance Cascades take over the SSGI slot when enabled: they fill rtSSGI (which
+		// shading samples via texture_ssgi_index) from the same inputs Wicked's SSGI uses.
+		if (wi::renderer::GetRCScreenEnabled() && rtSSGI.IsValid())
+		{
+			GraphicsDevice* device = wi::graphics::GetDevice();
+			const XMUINT2 res = GetInternalResolution();
+			wi::renderer::RCScreenFrame frame;
+			frame.cmd = cmd;
+			frame.lineardepth_srv = device->GetDescriptorIndex(&rtLinearDepth, SubresourceType::SRV);
+			frame.normal_srv = device->GetDescriptorIndex(&visibilityResources.texture_normals, SubresourceType::SRV);
+			frame.color_srv = device->GetDescriptorIndex(&rtSceneCopy, SubresourceType::SRV);
+			frame.output_uav = device->GetDescriptorIndex(&rtSSGI, SubresourceType::UAV);
+			frame.width = res.x;
+			frame.height = res.y;
+
+			// The screen-space cascades write rtSSGI as a UAV; transition it here (the callback only
+			// receives descriptors, not the resource) and back to the sampled state afterwards.
+			GPUBarrier toUAV = GPUBarrier::Image(&rtSSGI, rtSSGI.desc.layout, ResourceState::UNORDERED_ACCESS);
+			device->Barrier(&toUAV, 1, cmd);
+			wi::renderer::ProcessRCScreenUpdate(frame);
+			GPUBarrier toSRV = GPUBarrier::Image(&rtSSGI, ResourceState::UNORDERED_ACCESS, rtSSGI.desc.layout);
+			device->Barrier(&toSRV, 1, cmd);
+		}
+		else if (getSSGIEnabled())
 		{
 			wi::renderer::Postprocess_SSGI(
 				ssgiResources,
@@ -3119,6 +3163,7 @@ namespace wi
 			return; // ResizeBuffers hasn't been called yet
 
 		rtAO = {};
+		rtAO_Full = {};
 		ssaoResources = {};
 		msaoResources = {};
 		rtaoResources = {};
@@ -3185,6 +3230,21 @@ namespace wi
 		assert(ComputeTextureMemorySizeInBytes(desc) <= ComputeTextureMemorySizeInBytes(rtParticleDistortion.desc)); // aliasing check
 		device->CreateTexture(&desc, nullptr, &rtAO, &rtParticleDistortion); // aliasing!
 		device->SetName(&rtAO, "rtAO");
+
+		// SSAO/HBAO write rtAO at half resolution — allocate the full-res target for the
+		// joint-bilateral upsample (Postprocess_AO_Upsample) that consumers actually sample
+		// via camera.texture_ao_index. MSAO/RTAO already produce full-res AO directly.
+		if (ao == AO_SSAO || ao == AO_HBAO)
+		{
+			TextureDesc fulldesc;
+			fulldesc.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS;
+			fulldesc.format = Format::R8_UNORM;
+			fulldesc.layout = ResourceState::SHADER_RESOURCE_COMPUTE;
+			fulldesc.width = internalResolution.x;
+			fulldesc.height = internalResolution.y;
+			device->CreateTexture(&fulldesc, nullptr, &rtAO_Full);
+			device->SetName(&rtAO_Full, "rtAO_Full");
+		}
 	}
 	void RenderPath3D::setSSREnabled(bool value)
 	{
