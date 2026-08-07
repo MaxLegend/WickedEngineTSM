@@ -131,6 +131,40 @@ namespace wi::renderer
 	// directional light (this project's sun); with several, only the first is prepared.
 	using CDLODTerrainShadowPrepareCallback = std::function<void(graphics::CommandList, const wi::primitive::Frustum* cascadeFrustums, uint32_t cascadeCount)>;
 	void SetCDLODTerrainShadowPrepareCallback(CDLODTerrainShadowPrepareCallback callback);
+	// Runtime switch for the two callbacks above ("Terrain Shadows" in Graphics Settings). When off,
+	// BOTH the per-cascade prepare (node culling + buffer upload) and the per-cascade draw are
+	// skipped, so hills stop casting cascade shadows and the whole cost disappears. Objects
+	// (buildings/trees/vehicles) keep casting — they go through RenderMeshes, not these hooks.
+	void SetCDLODTerrainShadowsEnabled(bool value);
+	bool GetCDLODTerrainShadowsEnabled();
+
+	// MODIFY: master switch for WATER PLANAR REFLECTIONS ("Water Planar Reflections" in Graphics
+	// Settings). The engine only raises visibility_main.planar_reflection_visible for its own
+	// ocean (weather.IsOceanEnabled()) or for objects flagged IsRequestPlanarReflection — this
+	// project has neither, so the whole planar pass and rtReflection stayed dead and water could
+	// never reflect real geometry. When this is on, RenderPath3D::Update forces the request with
+	// the water plane supplied by the game (customReflectionPlane), which enables the engine's
+	// existing reflection Z-prepass + colour pass, and the water shaders sample
+	// camera.texture_reflection_index. Costs a second (quarter-resolution) scene pass, so it is
+	// a user-facing setting rather than always-on.
+	void SetWaterPlanarReflectionsEnabled(bool value);
+	bool GetWaterPlanarReflectionsEnabled();
+
+	// Publishes the custom CDLOD terrain's heightfield to ShaderScene::cdlod_ground, so ordinary object
+	// shaders can query the ground height at a world XZ (the terrain's own constant buffer is not bound
+	// during the object passes). Consumer: objectHF's "clip below terrain" branch, opted into per
+	// material through userdata.x == MATERIAL_USERDATA_CLIP_BELOW_TERRAIN — used by building
+	// foundations. heightmap = -1 (default) disables every consumer branch.
+	struct CDLODGroundParams
+	{
+		XMFLOAT2 world_min = XMFLOAT2(0, 0);   // terrain XZ origin, metres
+		XMFLOAT2 world_size = XMFLOAT2(0, 0);  // terrain XZ extents, metres
+		float height_min = 0.0f;               // heightmap 0.0 -> this world Y
+		float height_max = 0.0f;               // heightmap 1.0 -> this world Y
+		int heightmap = -1;                    // bindless SRV descriptor index of the R32F heightfield
+	};
+	void SetCDLODGroundParams(const CDLODGroundParams& params);
+	const CDLODGroundParams& GetCDLODGroundParams();
 
 	// RSIV — Relightable Static Irradiance Volume (socrep). Shader-facing parameters for the
 	// game-owned probe volume. Published by the game once its 4 SH-coefficient volume textures
@@ -363,6 +397,7 @@ namespace wi::renderer
 		DRAWSCENE_SKIP_PLANAR_REFLECTION_OBJECTS = 1 << 7, // don't draw subsets which have planar reflection material
 		DRAWSCENE_FOREGROUND_ONLY = 1 << 8, // only include objects that are tagged as foreground
 		DRAWSCENE_MAINCAMERA = 1 << 9, // If this is active, then ObjectComponent with SetNotVisibleInMainCamera(true) won't be drawn
+		DRAWSCENE_ROADS = 1 << 10, // include FILTER_ROAD objects (road decks drawn after the custom terrain, sorted like opaque)
 	};
 
 	// Draw the world from a camera. You must call BindCameraCB() at least once in this command list prior to this
@@ -826,6 +861,14 @@ namespace wi::renderer
 		wi::graphics::Texture lowres;
 	};
 	void CreateScreenSpaceShadowResources(ScreenSpaceShadowResources& res, XMUINT2 resolution);
+	// MODIFY: thickness/depthbias/strength were hardcoded inside screenspaceshadowCS.hlsl; exposed so
+	// contact shadows can be tuned live (Graphics Settings + terrain debug panel).
+	//   thickness  — max depth difference (m) behind a depth sample still treated as an occluder
+	//   depthbias  — min depth difference (m) before a hit counts (self-occlusion guard)
+	//   strength   — 0..1 scale on the occlusion term (1 = full black contact shadow)
+	//   normalbias — ray start pushed off the surface along its normal, in depth-texel units
+	//                (kills grazing-angle self-occlusion, the dotted grid on flat walls)
+	//   jitter     — 0..1 amount of the Bayer start dither; only useful with TAA/denoise, 0 = smooth
 	void Postprocess_ScreenSpaceShadow(
 		const ScreenSpaceShadowResources& res,
 		const wi::graphics::GPUBuffer& entityTiles_Opaque,
@@ -833,7 +876,12 @@ namespace wi::renderer
 		const wi::graphics::Texture& output,
 		wi::graphics::CommandList cmd,
 		float range = 1,
-		uint32_t samplecount = 16
+		uint32_t samplecount = 16,
+		float thickness = 0.5f,
+		float depthbias = 0.02f,
+		float strength = 1.0f,
+		float normalbias = 1.0f,
+		float jitter = 0.0f
 	);
 	void Postprocess_LightShafts(
 		const wi::graphics::Texture& input,

@@ -1,3 +1,13 @@
+// CONTACT SHADOWS (screen-space shadow mask) — the terrain is a RECEIVER.
+// This is what puts the short, sharp darkening at the foot of every wall / wheel / trunk that the
+// cascade shadow map is far too coarse to resolve; without it placed objects read as "floating".
+// Requirements, all satisfied here: the terrain writes real depth in the Z-prepass
+// (RenderCDLODPrepass -> depthBuffer_Main, merged into rtLinearDepth by TerrainDepth_Patch) and
+// screenspaceshadowCS now rebuilds a geometric normal for pixels without a primitiveID — the
+// terrain has none, and without that fix its mask would come back 0 (= pitch black), which is the
+// reason this define used to be absent. Runtime switch is the global "Contact Shadows" setting
+// (GraphicsConfig::contact_shadows -> OPTION_BIT_SHADOW_MASK); with it off the mask stays 1 here.
+#define SHADOW_MASK_ENABLED
 #include "globals.hlsli"
 #include "shadingHF.hlsli"   // provides TiledLighting, GetFlatTileIndex, ApplyFog (includes lightingHF)
 #include "ShaderInterop_Renderer.h"
@@ -24,6 +34,9 @@ struct PixelInput
     float2 terrainUV : TEXCOORD1;
     float3 normal    : NORMAL;
     nointerpolation uint lodLevel : TEXCOORD2; // CDLOD quadtree level (0=finest..7=coarsest); DIAG 20
+    // Mirrors terrainCDLOD_VS::PixelInput — see the note there. Consumed by the rasterizer, not
+    // read here, but the VS output and PS input signatures have to line up.
+    float clip       : SV_ClipDistance;
 };
 
 // Resolved VT atlas coordinates — SHARED across the 3 atlas maps (albedo/normal/surface).

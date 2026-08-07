@@ -1377,6 +1377,23 @@ inline float3 reconstruct_position(in float2 uv, in float z)
 	return reconstruct_position(uv, z, GetCamera().inverse_view_projection);
 }
 
+// MODIFY (socrep): world-space ground height from the custom CDLOD heightfield published in
+// ShaderScene::cdlod_ground. Mirrors terrainCDLOD_VS.hlsl::SampleHeight (bilinear, clamped, decoded
+// with lerp(height_min, height_max, h)) so callers agree with the drawn terrain surface. Returns
+// false when the game has not published a heightfield — callers must then skip their branch.
+inline bool cdlod_ground_height(in float2 worldXZ, out float height)
+{
+	height = 0;
+	const int heightmap = GetScene().cdlod_ground.heightmap;
+	[branch]
+	if (heightmap < 0)
+		return false;
+	const float2 uv = saturate((worldXZ - GetScene().cdlod_ground.world_min) / GetScene().cdlod_ground.world_size);
+	const float h = bindless_textures_float[descriptor_index(heightmap)].SampleLevel(sampler_linear_clamp, uv, 0);
+	height = lerp(GetScene().cdlod_ground.height_min, GetScene().cdlod_ground.height_max, h);
+	return true;
+}
+
 inline float find_max_depth(in float2 uv, in int radius, in float lod)
 {
 	uint2 dim;

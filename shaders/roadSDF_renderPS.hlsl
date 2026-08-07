@@ -9,7 +9,18 @@
 //          bug); it still receives screen-space AO at full strength (section 9 below) via
 //          the depth the terrain writes at the same XZ. The gravel-shoulder blendmap paint
 //          that used to visually ground the road edge was removed (VT tile resolution
-//          didn't match the road curve → blocky stepped patches); no replacement in place.
+//          didn't match the road curve → blocky stepped patches); it is replaced by the
+//          GRAVEL BASE PAD below (SampleRoadGravel + section 8d): one continuous gravel
+//          surface running under the whole road, with the paved deck composited on top of it.
+//
+// DRAW ORDER (hard requirement — the skirt is a real destination-read alpha blend):
+//          road decks are NOT in the opaque batch. They are registered under FILTER_ROAD
+//          (RoadSDFRenderer::Initialize) and drawn by their own DrawScene(DRAWSCENE_ROADS) issued
+//          AFTER the custom CDLOD terrain callback (wiRenderPath3D.cpp), so rtMain already holds
+//          the shaded ground here and a fading fragment composites into real terrain. If roads ever
+//          fall back into DrawScene(OPAQUE) — which runs before the terrain, against a CLEARed
+//          rtMain — the shoulder becomes an opaque black band again. (Making the TERRAIN draw
+//          earlier instead was tried and crashes the device: D3D12 CopyTextureRegion corruption.)
 //
 // SDF DATA: two bindless textures via material.userdata:
 //   userdata.x (int)          = primary SDF texture index
@@ -27,15 +38,18 @@
 //   TRANSMISSIONMAP(7) = (reserved)
 // =============================================================================
 
+// CONTACT SHADOWS (screen-space shadow mask) — the road deck is a RECEIVER, gated by depth.
 // The road's custom-shader PSO only registers RENDERPASS_MAIN (RoadSDFRenderer::Initialize) — it
 // never draws into the Z-prepass / primitiveID visibility buffer (same gap already worked around
-// below for SSAO/SSGI: "rtLinearDepth lacks it"). Screen-space contact shadows ray-march that same
-// prepass depth, so once "Contact Shadows" is enabled (GraphicsConfig::contact_shadows) the road
-// inherited a depth-mismatch artifact from objectHF.hlsli's SHADOW_MASK_ENABLED: bright/dark halo
-// rings exactly at nearby object silhouettes (cars/buildings/bridge pillars), looking like inverted
-// self-shadowing. Cascade shadow receiving (section 9's TiledLighting + manual lift) doesn't depend
-// on the prepass and is unaffected — only the screen-space contact term is opted out here.
-#define DISABLE_CONTACT_SHADOW
+// below for SSAO/SSGI: "rtLinearDepth lacks it"). Contact shadows ray-march that prepass depth, so
+// the mask sampled at a road pixel really describes whatever the prepass holds there: the TERRAIN.
+// For a ground deck that is the same surface ~5 cm below and the mask is exactly what we want (a
+// car/lamp post/building standing on the road gets its contact shadow). For an ELEVATED deck
+// (bridge, ramp) or right at a nearby silhouette it is a different surface entirely — that mismatch
+// is what previously produced bright/dark halo rings and forced DISABLE_CONTACT_SHADOW here.
+// SHADOW_MASK_DEPTH_GATE (shadingHF.hlsli::GetShadowMask) drops the mask back to 1 wherever the
+// prepass depth disagrees with this fragment, which keeps the ground case and kills the artifact.
+#define SHADOW_MASK_DEPTH_GATE
 #define OBJECTSHADER_LAYOUT_COMMON
 #include "objectHF.hlsli"
 #include "ShaderInterop_RoadSDF.h"
@@ -131,43 +145,32 @@ float2 RoadPOM(Texture2D<float4> dispTex, float2 baseUV, float2 dx, float2 dy,
 }
 
 // =============================================================================
-// SHOULDER SKIRT — thin alpha-blended "disturbed ground" band beyond the paved road
-// edge, fading smoothly out to nothing. Replaces the old blendmap-painted gravel
-// shoulder (removed: VT tile resolution didn't match the road curve → blocky stepped
-// patches) and the even older dark contact-AO skirt (removed together with the road's
-// Z-prepass participation, CLAUDE_AO.md §3.2).
+// GRAVEL BASE PAD — the material layer every road fragment starts from.
 //
-// This is a pure alpha-blend trick, nothing more: the PSO already blends
-// SRC_ALPHA/INV_SRC_ALPHA (RoadSDFRenderer::Initialize) and the terrain draws before
-// roads in RENDERPASS_MAIN, so a fading-out fragment here composites directly over
-// whatever the terrain VT already rendered at this pixel — no VT sampling, no VT
-// painting, so no dependency on VT tile resolution (that dependency is exactly what
-// produced the stepping in the old approach; an analytic SDF distance has no tile grid
-// to step across). Shares the file-wide #define DISABLE_CONTACT_SHADOW and writes no
-// prepass depth (same PSO as the road body), so it does not reopen the raised-sliver
-// AO/Contact-Shadow bug — see CLAUDE_AO.md §3.2 for that history.
+// This used to be a separate "shoulder skirt" shading function with its own lighting, taken
+// through an early return for pixels beyond the paved edge. That made the road two adjacent
+// SURFACES meeting at a seam, and the seam leaked: deck coverage (roadMask, from fwidth(d1))
+// and skirt coverage (the alpha ramp) are different functions of distance, so once the edge
+// went sub-pixel with distance neither side covered the pixel fully and the terrain showed
+// through as a thin bright line along both sides of the road.
 //
-// Textures are reused from the GRAVEL road-type entry in the per-type buffer (no new
-// assets); falls back to a flat dirt tint if GRAVEL has none configured.
+// Now gravel is a PAD that runs continuously UNDER the whole road — deck included — and the
+// paved surface is composited on top of it with roadMask (see section 8d). One surface, one
+// coverage value, no seam to leak through. Cost: this function only fetches material inputs;
+// lighting still runs once, in section 9.
+//
+// Textures are reused from the GRAVEL road-type entry in the per-type buffer (no new assets);
+// falls back to a flat dirt tint if GRAVEL has none configured. World-planar UV, not the
+// lane-relative U1/V1 — those swirl badly off the road body.
 // =============================================================================
-float4 ShadeRoadShoulder(PixelInput input, float3 worldPos, float3 N_geom, float d1,
-                          float innerD, float fadeD, int roadTypeBufferIdx)
+void SampleRoadGravel(int roadTypeBufferIdx, float3 worldPos,
+                      out float3 gravelAlbedo, out float gravelRoughness, out float gravelAO)
 {
-    // 1 at the paved edge (fully opaque dirt), 0 at fadeD (fully terrain). The geometric
-    // discard in main() sits kShoulderHardMargin metres past fadeD — alpha is already
-    // pinned at 0 for a stretch BEFORE the mesh actually stops drawing, so the hard `discard`
-    // boundary never coincides with a still-visible fragment. Coincident alpha-fade-to-zero
-    // and hard discard is a known bad combo under TAA (history has nothing to reproject
-    // against right where the current frame's coverage disappears) — this decouples them.
-    float shoulderAlpha = 1.0f - smoothstep(innerD, fadeD, d1);
-    if (shoulderAlpha < 0.004f)
-        discard;
+    gravelAlbedo    = float3(0.30f, 0.24f, 0.17f); // flat dirt fallback
+    gravelRoughness = 0.92f;
+    gravelAO        = 0.85f;
 
-    float3 albedo    = float3(0.30f, 0.24f, 0.17f); // flat dirt fallback
-    float  roughness = 0.92f;
-    float  ao        = 0.85f;
-    // World-planar UV (not lane-relative U1/V1, which swirl badly off the road body).
-    float2 worldUV   = worldPos.xz * 0.15f;
+    float2 worldUV = worldPos.xz * 0.15f;
 
     [branch]
     if (roadTypeBufferIdx >= 0)
@@ -178,60 +181,17 @@ float4 ShadeRoadShoulder(PixelInput input, float3 worldPos, float3 N_geom, float
         int surfaceIdx = (int)entry.z;
         [branch]
         if (albedoIdx >= 0)
-            albedo = bindless_textures[descriptor_index(albedoIdx)]
-                        .Sample(sampler_objectshader, float4(worldUV, 0, 0)).rgb;
+            gravelAlbedo = bindless_textures[descriptor_index(albedoIdx)]
+                            .Sample(sampler_objectshader, float4(worldUV, 0, 0)).rgb;
         [branch]
         if (surfaceIdx >= 0)
         {
-            float4 s  = bindless_textures[descriptor_index(surfaceIdx)]
-                            .Sample(sampler_objectshader, float4(worldUV, 0, 0));
-            ao        = s.r;
-            roughness = s.g;
+            float4 s        = bindless_textures[descriptor_index(surfaceIdx)]
+                                .Sample(sampler_objectshader, float4(worldUV, 0, 0));
+            gravelAO        = s.r;
+            gravelRoughness = s.g;
         }
     }
-
-    ShaderCamera camera = GetCamera();
-
-    Surface surface;
-    surface.init();
-    surface.P          = worldPos;
-    surface.N          = N_geom;
-    surface.V          = normalize(camera.position - worldPos);
-    surface.pixel      = (min16uint2)input.pos.xy;
-    surface.screenUV   = input.pos.xy * camera.internal_resolution_rcp;
-    surface.baseColor  = half4((half3)albedo, (half)shoulderAlpha);
-    surface.albedo     = (half3)albedo;
-    surface.f0         = (half3)0.04f;
-    surface.roughness  = (half)roughness;
-    surface.occlusion  = (half)ao;
-    surface.opacity    = (half)shoulderAlpha;
-    surface.facenormal = (half3)N_geom;
-    surface.update();
-
-    // Same screen AO sampling as the road body (roadSDF_renderPS section 9) — the
-    // terrain already donated genuine ground-occlusion depth at this pixel.
-    [branch]
-    if (camera.texture_ao_index >= 0)
-    {
-        half screenAO = bindless_textures_half4[descriptor_index(camera.texture_ao_index)]
-                        .SampleLevel(sampler_linear_clamp, surface.screenUV, 0).r;
-        surface.occlusion *= screenAO;
-    }
-
-    half3 skyAmbient = GetAmbient(N_geom);
-    Lighting lighting;
-    lighting.create(0, 0, skyAmbient, 0);
-    TiledLighting(surface, lighting, GetFlatTileIndex(surface.pixel));
-    lighting.indirect.diffuse = max(lighting.indirect.diffuse, skyAmbient);
-
-    half4 color = half4((half3)albedo, (half)shoulderAlpha);
-    ApplyLighting(surface, lighting, color);
-
-    float dist = length(worldPos - camera.position);
-    ApplyFog(dist, surface.V, color);
-
-    color.a = (half)shoulderAlpha;
-    return saturateMediump(color);
 }
 
 // =============================================================================
@@ -317,39 +277,27 @@ float4 main(PixelInput input) : SV_TARGET
 
     float3 worldPos = input.GetPos3D();
 
-    // Past the paved edge (+ its AA fringe) is the SHOULDER SKIRT: a thin dirt band that
-    // fades out to nothing over kShoulderWidth metres, alpha-blended over the terrain
-    // (ShadeRoadShoulder above). kShoulderFade is where the alpha math actually reaches 0;
-    // the hard mesh discard sits kShoulderHardMargin further out still, so the geometry never
-    // vanishes at the exact instant it stops being visible (ShadeRoadShoulder's own
-    // alpha-threshold discard is what really terminates the fade — see its comment).
+    // GRAVEL PAD EXTENT. The pad is ONE continuous surface: solid from the road centre out to
+    // kShoulderInner (so it also runs UNDERNEATH the asphalt), then fading to nothing over
+    // kShoulderWidth metres. padCoverage is the only alpha this shader writes — the paved
+    // surface is not a second surface, just a material blended on top of the pad by roadMask
+    // (section 8d). Previously the beyond-the-edge band was shaded by a separate early-return
+    // function, which made deck and shoulder two surfaces with two independent coverage ramps;
+    // at distance the shared edge went sub-pixel and neither covered the pixel, so the terrain
+    // showed through as a bright hairline along the road. A single surface cannot do that.
+    // The hard mesh discard sits kShoulderHardMargin past the fade end, so geometry never
+    // vanishes at the exact instant coverage reaches 0 (bad combo under TAA).
     const float kShoulderInner     = edgeAA * 2.0f;
-    const float kShoulderWidth     = 2.5f; // metres of dirt fade beyond the paved edge
+    const float kShoulderWidth     = 2.5f; // metres of gravel fade beyond the paved edge
     const float kShoulderFade      = kShoulderInner + kShoulderWidth;
     const float kShoulderHardMargin = 1.0f;
     const float kShoulderOuter     = kShoulderFade + kShoulderHardMargin;
 
+    float padCoverage = 1.0f - smoothstep(kShoulderInner, kShoulderFade, d1);
+
     [branch]
-    if (d1 > kShoulderOuter)
+    if (d1 > kShoulderOuter || padCoverage < 0.004f)
         discard;
-
-    [branch]
-    if (d1 > kShoulderInner)
-    {
-        // Ground texel under an elevated deck (this slice's SDF ghosts the deck's height
-        // here) — same ghost-ramp gate as section 5 below, kept out of the skirt too.
-        [branch]
-        if (roadHeight1 - worldPos.y > 1.5f)
-            discard;
-
-        float3 N_geom_skirt = normalize(input.nor);
-        if (N_geom_skirt.y < 0.0f)
-            N_geom_skirt = -N_geom_skirt;
-
-        int rtbIdxSkirt = (int)material.userdata.w;
-        return ShadeRoadShoulder(input, worldPos, N_geom_skirt, d1,
-                                  kShoulderInner, kShoulderFade, rtbIdxSkirt);
-    }
 
     // =========================================================================
     // 3. CURB HEIGHT OFFSET
@@ -812,6 +760,30 @@ float4 main(PixelInput input) : SV_TARGET
     }
 
     // =========================================================================
+    // 8d. GRAVEL BASE PAD — composite the paved surface ON TOP of the gravel pad
+    //
+    // Everything sampled above (asphalt/per-type coverage, curb+sidewalk tinting, lane
+    // markings, POM) describes the PAVED surface. It only exists where roadMask > 0; outside
+    // that the same fragment is bare pad. Blending here — before lighting — means one Surface,
+    // one TiledLighting call and, crucially, ONE coverage value for the whole road (padCoverage),
+    // so there is no deck/shoulder seam for the terrain to leak through at distance.
+    // Off the deck roadMask is 0, so the swirling off-road V1 (which would read as "sidewalk"
+    // there) contributes nothing.
+    // =========================================================================
+    {
+        float3 gravelAlbedo;
+        float  gravelRoughness;
+        float  gravelAO;
+        SampleRoadGravel(roadTypeBufferIdx, worldPos, gravelAlbedo, gravelRoughness, gravelAO);
+
+        albedo    = lerp(gravelAlbedo,    albedo,    roadMask);
+        roughness = lerp(gravelRoughness, roughness, roadMask);
+        ao        = lerp(gravelAO,        ao,        roadMask);
+        metalness *= roadMask;                                  // gravel is never metallic
+        N_surface  = normalize(lerp(N_geom, N_surface, roadMask)); // pad is flat-shaded
+    }
+
+    // =========================================================================
     // 8b. DEBUG: INPUT OVERRIDES — modify albedo/normal/surface before lighting
     // =========================================================================
 
@@ -990,12 +962,12 @@ float4 main(PixelInput input) : SV_TARGET
     surface.V           = normalize(camera.position - worldPos);
     surface.pixel       = (min16uint2)input.pos.xy;
     surface.screenUV    = input.pos.xy * camera.internal_resolution_rcp;
-    surface.baseColor   = half4((half3)albedo, (half)roadMask);
+    surface.baseColor   = half4((half3)albedo, (half)padCoverage);
     surface.albedo      = (half3)albedo;
     surface.f0          = lerp((half3)0.04f, (half3)albedo, (half)metalness);
     surface.roughness   = (half)roughness;
     surface.occlusion   = (half)ao;
-    surface.opacity     = (half)roadMask;
+    surface.opacity     = (half)padCoverage;
     surface.facenormal  = (half3)N_geom;
     surface.update(); // computes NdotV, R, F
 
@@ -1109,14 +1081,17 @@ float4 main(PixelInput input) : SV_TARGET
         lighting.indirect.specular = (half3)0;
     }
 
-    half4 color = half4((half3)albedo, (half)roadMask);
+    half4 color = half4((half3)albedo, (half)padCoverage);
     ApplyLighting(surface, lighting, color);
 
     // =========================================================================
     // 10. EDGE DARKENING + CURB FACE SHADOW
     // =========================================================================
 
-    color.rgb *= (half)(0.92f + smoothstep(0.0f, 0.5f, -d1) * 0.08f);
+    // Paved-edge darkening only — the gravel pad extends past the deck now, and darkening it
+    // would redraw the very seam line this layout removes. Weighted by roadMask so it fades out
+    // with the asphalt itself.
+    color.rgb *= (half)lerp(1.0f, 0.92f + smoothstep(0.0f, 0.5f, -d1) * 0.08f, roadMask);
 
     if (curbMask > 0.01f)
         color.rgb *= (half)lerp(1.0f, 0.65f, (1.0f - abs(N_surface.y)) * curbMask);
@@ -1132,11 +1107,9 @@ float4 main(PixelInput input) : SV_TARGET
     // 12. OUTPUT
     // =========================================================================
 
-    color.a = (half)roadMask;
-
-    [branch]
-    if (color.a < 0.01h)
-        discard;
+    // Pad coverage, NOT roadMask: the fragment is opaque wherever the gravel pad is solid
+    // (which includes the whole paved deck) and only fades at the pad's outer edge.
+    color.a = (half)padCoverage;
 
     return saturateMediump(color);
 }

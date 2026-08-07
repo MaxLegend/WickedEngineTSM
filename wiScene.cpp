@@ -1050,6 +1050,19 @@ namespace wi::scene
 				active ? rc.irradiance_texture[3] : -1);
 		}
 
+		// CDLOD_GROUND (socrep): mirror the custom terrain's heightfield so ordinary object shaders can
+		// query ground height (objectHF "clip below terrain"). Invalid until the game publishes it.
+		{
+			const wi::renderer::CDLODGroundParams& ground = wi::renderer::GetCDLODGroundParams();
+			const bool active = ground.heightmap >= 0 && ground.world_size.x > 0.0f && ground.world_size.y > 0.0f;
+			shaderscene.cdlod_ground.world_min = ground.world_min;
+			shaderscene.cdlod_ground.world_size = ground.world_size;
+			shaderscene.cdlod_ground.height_min = ground.height_min;
+			shaderscene.cdlod_ground.height_max = ground.height_max;
+			shaderscene.cdlod_ground.heightmap = active ? ground.heightmap : -1;
+			shaderscene.cdlod_ground.pad = 0.0f;
+		}
+
 		shaderscene.terrain.init();
 		if (terrains.GetCount() > 0)
 		{

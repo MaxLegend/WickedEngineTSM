@@ -12,6 +12,15 @@ struct PixelInput
     float2 terrainUV  : TEXCOORD1; // [0,1] across whole terrain XZ
     float3 normal     : NORMAL;
     nointerpolation uint lodLevel : TEXCOORD2; // CDLOD quadtree level (0=finest..7=coarsest); DIAG 20
+    // Hardware clip against GetCamera().clip_plane. Zero (== no clipping) for the main camera;
+    // in the PLANAR REFLECTION pass CameraComponent::Reflect sets it to the water plane, and
+    // without this the terrain BELOW the water surface was rendered into the reflection. That
+    // submerged ground is drawn wet (terrainCDLOD_PS multiplies albedo by 0.15 under the wetmap),
+    // so it showed up as the large near-black patches floating on the water. Ordinary objects
+    // already clip this way through objectHF; the custom terrain was the only geometry that did
+    // not. Must be done in the VS, not clip() in the PS — the reflection Z-PREPASS has no pixel
+    // shader at all, and submerged depth left there would punch a hole in the reflection.
+    float clip        : SV_ClipDistance;
 };
 
 // Sample heightmap → world Y
@@ -74,6 +83,7 @@ PixelInput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
     {
         // Degenerate position: reversed-Z clip (z < 0 is clipped by near plane)
         output.pos = float4(0.0, 0.0, -1.0, 1.0);
+        output.clip = 0.0; // never negative — the near plane already kills this vertex
         return output;
     }
 
@@ -102,6 +112,8 @@ float worldY = SampleHeight(morphedXZ);
     output.terrainUV = terrainUV;
     output.normal    = normal;
     output.lodLevel  = node.lodLevel;
+    // 0 for the main camera (clip_plane defaults to all-zero => dot == 0, nothing clipped).
+    output.clip      = dot(float4(finalPos, 1.0), GetCamera().clip_plane);
 
     return output;
 }

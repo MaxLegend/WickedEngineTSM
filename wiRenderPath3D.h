@@ -48,6 +48,12 @@ namespace wi
 		float chromaticAberrationAmount = 2.0f;
 		uint32_t screenSpaceShadowSampleCount = 16;
 		float screenSpaceShadowRange = 1;
+		// MODIFY: contact-shadow shape controls (were hardcoded in screenspaceshadowCS.hlsl).
+		float screenSpaceShadowThickness = 0.5f; // occluder depth extent (m)
+		float screenSpaceShadowDepthBias = 0.02f; // min accepted depth delta (m)
+		float screenSpaceShadowStrength = 1.0f;  // 0..1 occlusion scale
+		float screenSpaceShadowNormalBias = 1.0f; // ray start offset along the normal, in depth texels
+		float screenSpaceShadowJitter = 0.0f;     // 0..1 Bayer start dither (needs TAA/denoise to pay off)
 		float eyeadaptionKey = 0.115f;
 		float eyeadaptionRate = 1;
 		float fsrSharpness = 1.0f;
@@ -67,6 +73,13 @@ namespace wi
 		bool raytracedReflectionsEnabled = false;
 		bool raytracedDiffuseEnabled = false;
 		bool reflectionsEnabled = true;
+		// MODIFY: planar reflection resolution = internal resolution / this. Was a hardcoded 4,
+		// which on a 4K-ish internal resolution puts the reflection at ~480p and is very visible
+		// once water actually reflects real geometry. Live-changeable: the setter re-runs
+		// setReflectionsEnabled, which recreates rtReflection/depthBuffer_Reflection and the
+		// planar tiled-light resources. NOTE the pass is 4xMSAA, so halving this divider costs
+		// roughly 4x the reflection rasterisation.
+		uint32_t reflectionResolutionDivider = 4;
 		bool shadowsEnabled = true;
 		bool bloomEnabled = true;
 		bool colorGradingEnabled = true;
@@ -245,6 +258,11 @@ namespace wi
 		constexpr float getChromaticAberrationAmount() const { return chromaticAberrationAmount; }
 		constexpr uint32_t getScreenSpaceShadowSampleCount() const { return screenSpaceShadowSampleCount; }
 		constexpr float getScreenSpaceShadowRange() const { return screenSpaceShadowRange; }
+		constexpr float getScreenSpaceShadowThickness() const { return screenSpaceShadowThickness; }
+		constexpr float getScreenSpaceShadowDepthBias() const { return screenSpaceShadowDepthBias; }
+		constexpr float getScreenSpaceShadowStrength() const { return screenSpaceShadowStrength; }
+		constexpr float getScreenSpaceShadowNormalBias() const { return screenSpaceShadowNormalBias; }
+		constexpr float getScreenSpaceShadowJitter() const { return screenSpaceShadowJitter; }
 		constexpr float getEyeAdaptionKey() const { return eyeadaptionKey; }
 		constexpr float getEyeAdaptionRate() const { return eyeadaptionRate; }
 		constexpr float getFSRSharpness() const { return fsrSharpness; }
@@ -264,6 +282,11 @@ namespace wi
 		constexpr bool getRaytracedReflectionEnabled() const { return raytracedReflectionsEnabled; }
 		constexpr bool getShadowsEnabled() const { return shadowsEnabled; }
 		constexpr bool getReflectionsEnabled() const { return reflectionsEnabled; }
+		constexpr uint32_t getReflectionResolutionDivider() const { return reflectionResolutionDivider; }
+		// Recreates the reflection targets when the value actually changes. Safe to call every
+		// frame (no-op when unchanged) and safe mid-frame-loop: texture destruction in this engine
+		// is deferred by the allocation handler.
+		void setReflectionResolutionDivider(uint32_t value);
 		constexpr bool getFXAAEnabled() const { return fxaaEnabled; }
 		constexpr bool getBloomEnabled() const { return bloomEnabled; }
 		constexpr bool getColorGradingEnabled() const { return colorGradingEnabled; }
@@ -303,6 +326,11 @@ namespace wi
 		constexpr void setChromaticAberrationAmount(float value) { chromaticAberrationAmount = value; }
 		constexpr void setScreenSpaceShadowSampleCount(uint32_t value) { screenSpaceShadowSampleCount = value; }
 		constexpr void setScreenSpaceShadowRange(float value) { screenSpaceShadowRange = value; }
+		constexpr void setScreenSpaceShadowThickness(float value) { screenSpaceShadowThickness = value; }
+		constexpr void setScreenSpaceShadowDepthBias(float value) { screenSpaceShadowDepthBias = value; }
+		constexpr void setScreenSpaceShadowStrength(float value) { screenSpaceShadowStrength = value; }
+		constexpr void setScreenSpaceShadowNormalBias(float value) { screenSpaceShadowNormalBias = value; }
+		constexpr void setScreenSpaceShadowJitter(float value) { screenSpaceShadowJitter = value; }
 		constexpr void setEyeAdaptionKey(float value) { eyeadaptionKey = value; }
 		constexpr void setEyeAdaptionRate(float value) { eyeadaptionRate = value; }
 		constexpr void setFSRSharpness(float value) { fsrSharpness = value; }
@@ -361,6 +389,22 @@ namespace wi
 		std::function<void(wi::graphics::CommandList)> cdlodTerrainShadowCallback;
 		std::function<void(wi::graphics::CommandList)> cdlodTerrainPrepareCallback; // buffer uploads before RenderPass
 		std::function<void(wi::graphics::CommandList)> cdlodTerrainPrepassCallback; // depth-only into depthBuffer_Main, in the Z-prepass (so AO/SSGI/SSR/VXGI see the terrain)
+		// MODIFY - the same two draws, but inside the PLANAR REFLECTION passes (mirrored camera).
+		// wi::renderer::DrawScene only knows ECS objects; the CDLOD terrain is drawn by a custom
+		// PSO, so without these the reflection would contain buildings and sky but no land — i.e.
+		// exactly the mountains the reflection exists to show. The PSOs are created without an
+		// explicit RenderPassInfo, so the backend compiles a variant for the MSAA reflection
+		// render pass on first use (one-off hitch) — no separate pipeline objects needed.
+		std::function<void(wi::graphics::CommandList)> cdlodTerrainReflectionPrepassCallback;
+		std::function<void(wi::graphics::CommandList)> cdlodTerrainReflectionRenderCallback;
+
+		// MODIFY - custom planar reflection request. The engine raises
+		// visibility_main.planar_reflection_visible only for its own ocean or for objects flagged
+		// IsRequestPlanarReflection; a game with a fully custom water/ocean has neither, so the
+		// planar pass never ran. Setting this (before RenderPath3D::Update) forces the request
+		// with the supplied plane. See wi::renderer::SetWaterPlanarReflectionsEnabled.
+		bool customPlanarReflectionEnabled = false;
+		XMFLOAT4 customReflectionPlane = XMFLOAT4(0, 1, 0, 0); // XMPlaneFromPointNormal form
 
 		// MODIFY - Terrain decal overlay rendering callbacks
 		std::function<void(wi::graphics::CommandList)> terrainDecalPrepareCallback;  // PrepareFrame + UpdateMasks

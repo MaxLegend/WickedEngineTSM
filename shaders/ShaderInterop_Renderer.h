@@ -101,10 +101,34 @@ struct alignas(16) ShaderScene
 	};
 	RC3D rc3d;
 
+	// CDLOD_GROUND (socrep): the custom CDLOD terrain's heightfield, published so ANY shader can ask
+	// "how high is the ground at this world XZ" without the terrain's own constant buffer being bound.
+	// Used by objectHF to clip geometry that is buried under the terrain (building foundations) — that
+	// removes it from the Z-prepass too, so screen-space passes (contact shadows / AO / SSGI) stop
+	// treating a buried surface as a real one. heightmap < 0 disables every consumer branch.
+	struct alignas(16) CDLODGround
+	{
+		float2 world_min;		// terrain XZ origin (metres)
+		float2 world_size;		// terrain XZ extents (metres)
+
+		float height_min;		// heightmap 0.0 maps to this world Y
+		float height_max;		// heightmap 1.0 maps to this world Y
+		int heightmap;			// bindless SRV index of the R32F heightfield (-1 = none)
+		float pad;
+	};
+	CDLODGround cdlod_ground;
+
 	ShaderTerrain terrain;
 
 	ShaderVoxelGrid voxelgrid;
 };
+
+// MODIFY (socrep): sentinel written into MaterialComponent::userdata.x to opt a material into the
+// "clip below terrain" branch in objectHF's shared pixel-shader entry (userdata.y = asfloat allowance
+// in metres). userdata is otherwise only read by custom shaders, so stock materials keep 0 = off.
+// Consumer: building foundations — the part sunk under the CDLOD terrain is discarded per-pixel in
+// every object pass INCLUDING the Z-prepass, which is what keeps it out of contact shadows / AO.
+static const uint MATERIAL_USERDATA_CLIP_BELOW_TERRAIN = 0xC1B7E44;
 
 enum SHADERMATERIAL_OPTIONS
 {

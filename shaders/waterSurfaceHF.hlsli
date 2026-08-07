@@ -140,6 +140,27 @@ float4 calculateWaterColor(float depth, float4 shallowColor, float4 deepColor, f
     return lerp(shallowColor, deepColor, depthFactor);
 }
 
+// Three-band water body colour: shore → shallow → deep.
+//
+// The two-colour version above biases HARD toward the deep colour: pow(d/maxDepth, 0.5) is
+// already at 0.2 after 1 m of a 25 m range, so the bright turquoise band that real water shows
+// over a sand shelf was gone within a metre of the waterline and the sea read as one flat slab
+// of blue from the shore out. Here the shore tint owns its own explicit depth band
+// (shoreDepth, metres) and the deep ramp only starts past it.
+//
+// shoreT is squared so the shore colour concentrates right at the waterline instead of
+// washing the whole shallow shelf; the deep ramp keeps a <1 exponent (0.65) so the open sea
+// still saturates to the deep colour well before maxDepth.
+float4 calculateWaterColor3(float depth, float3 shoreColor, float shoreDepth,
+                            float4 shallowColor, float4 deepColor, float maxDepth)
+{
+    const float shoreT = saturate(depth / max(shoreDepth, 0.01));
+    const float4 nearC = lerp(float4(shoreColor, shallowColor.a), shallowColor, shoreT * shoreT);
+
+    const float deepT = pow(saturate((depth - shoreDepth) / max(maxDepth - shoreDepth, 0.01)), 0.65);
+    return lerp(nearC, deepColor, deepT);
+}
+
 float3 calculateExtinction(float depth, float3 extColor)
 {
     return exp(-depth * extColor);

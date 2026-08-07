@@ -28,7 +28,13 @@ namespace wi::enums
 		FILTER_WATER = 1 << 2,
 		FILTER_NAVIGATION_MESH = 1 << 3,
 		FILTER_TERRAIN = 1 << 4,
-		FILTER_OBJECT_ALL = FILTER_OPAQUE | FILTER_TRANSPARENT | FILTER_WATER | FILTER_NAVIGATION_MESH | FILTER_TERRAIN,
+		// Ground-hugging road decks (SocialistRepublic RoadSDF). Their own filter so they can be
+		// drawn in a SEPARATE DrawScene(DRAWSCENE_ROADS) AFTER the custom CDLOD terrain callback:
+		// the road shader alpha-blends its gravel shoulder into the terrain, which is impossible
+		// while roads render in the opaque batch (that runs before the terrain, against a cleared
+		// rtMain). Roads are still "objects" for picking/rainblocker, hence FILTER_OBJECT_ALL.
+		FILTER_ROAD = 1 << 7,
+		FILTER_OBJECT_ALL = FILTER_OPAQUE | FILTER_TRANSPARENT | FILTER_WATER | FILTER_NAVIGATION_MESH | FILTER_TERRAIN | FILTER_ROAD,
 
 		// Other filtering types:
 		FILTER_COLLIDER = 1 << 5,

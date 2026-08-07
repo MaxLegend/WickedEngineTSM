@@ -25,6 +25,43 @@ inline void LightMapping(in int lightmap, in float2 ATLAS, inout Lighting lighti
 	}
 }
 
+// MODIFY (socrep): single fetch point for the screen-space / ray-traced shadow mask (contact
+// shadows). Was duplicated inline four times below (directional/spot/point/rect); factored out so
+// the depth gate can be added in ONE place.
+//
+// SHADOW_MASK_DEPTH_GATE — opt-in for shaders whose geometry is NOT in the Z-prepass, i.e. the SDF
+// road decks (roadSDF_renderPS registers a PSO only for RENDERPASS_MAIN, CLAUDE_AO.md §3.2). The
+// mask was ray-marched against the prepass depth, so at a road pixel it describes whatever the
+// prepass has there — the TERRAIN. For a ground road that is the same surface within ~5 cm and the
+// mask is valid; for an elevated deck (bridge/ramp) or right at a nearby object's silhouette it is
+// a completely different surface, which is what produced the bright/dark halo rings. Trust the mask
+// only where the prepass depth agrees with this fragment's depth.
+inline half GetShadowMask(in Surface surface, in uint entity_index)
+{
+	half mask = 1;
+	const uint shadow_index = entity_index - lights().first_item();
+	[branch]
+	if (shadow_index < 16)
+	{
+		mask = bindless_textures2DArray_half4[descriptor_index(GetCamera().texture_rtshadow_index)][uint3(surface.pixel, shadow_index)].r;
+
+#ifdef SHADOW_MASK_DEPTH_GATE
+		[branch]
+		if (GetCamera().texture_lineardepth_index >= 0)
+		{
+			const float prepass_depth = texture_lineardepth[uint2(surface.pixel)] * GetCamera().z_far;
+			const float frag_depth = mul(GetCamera().view, float4(surface.P, 1)).z;
+			// Absolute floor keeps the ~5 cm road-over-terrain offset (plus depth-buffer precision)
+			// inside the tolerance; the relative term keeps it usable at km distances.
+			const float tolerance = max(0.35, abs(frag_depth) * 0.01);
+			if (abs(frag_depth - prepass_depth) > tolerance)
+				mask = 1;
+		}
+#endif // SHADOW_MASK_DEPTH_GATE
+	}
+	return mask;
+}
+
 inline half3 PlanarReflection(in Surface surface, in half2 bumpColor)
 {
 	[branch]
@@ -446,11 +483,7 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 			[branch]
 			if (surface.IsReceiveShadow() && light.IsCastingShadow() && (GetFrame().options & OPTION_BIT_SHADOW_MASK) && (GetCamera().options & SHADERCAMERA_OPTION_USE_SHADOW_MASK) && GetCamera().texture_rtshadow_index >= 0)
 			{
-				uint shadow_index = entity_index - lights().first_item();
-				if (shadow_index < 16)
-				{
-					shadow_mask = bindless_textures2DArray_half4[descriptor_index(GetCamera().texture_rtshadow_index)][uint3(surface.pixel, shadow_index)].r;
-				}
+				shadow_mask = GetShadowMask(surface, entity_index);
 			}
 #endif // SHADOW_MASK_ENABLED && !TRANSPARENT
 
@@ -488,11 +521,7 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 				[branch]
 				if (light.IsCastingShadow() && (GetFrame().options & OPTION_BIT_SHADOW_MASK) && (GetCamera().options & SHADERCAMERA_OPTION_USE_SHADOW_MASK) && GetCamera().texture_rtshadow_index >= 0)
 				{
-					uint shadow_index = entity_index - lights().first_item();
-					if (shadow_index < 16)
-					{
-						shadow_mask = bindless_textures2DArray_half4[descriptor_index(GetCamera().texture_rtshadow_index)][uint3(surface.pixel, shadow_index)].r;
-					}
+					shadow_mask = GetShadowMask(surface, entity_index);
 				}
 #endif // SHADOW_MASK_ENABLED && !TRANSPARENT
 
@@ -532,11 +561,7 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 				[branch]
 				if (light.IsCastingShadow() && (GetFrame().options & OPTION_BIT_SHADOW_MASK) && (GetCamera().options & SHADERCAMERA_OPTION_USE_SHADOW_MASK) && GetCamera().texture_rtshadow_index >= 0)
 				{
-					uint shadow_index = entity_index - lights().first_item();
-					if (shadow_index < 16)
-					{
-						shadow_mask = bindless_textures2DArray_half4[descriptor_index(GetCamera().texture_rtshadow_index)][uint3(surface.pixel, shadow_index)].r;
-					}
+					shadow_mask = GetShadowMask(surface, entity_index);
 				}
 #endif // SHADOW_MASK_ENABLED && !TRANSPARENT
 
@@ -576,11 +601,7 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 				[branch]
 				if (light.IsCastingShadow() && (GetFrame().options & OPTION_BIT_SHADOW_MASK) && (GetCamera().options & SHADERCAMERA_OPTION_USE_SHADOW_MASK) && GetCamera().texture_rtshadow_index >= 0)
 				{
-					uint shadow_index = entity_index - lights().first_item();
-					if (shadow_index < 16)
-					{
-						shadow_mask = bindless_textures2DArray_half4[descriptor_index(GetCamera().texture_rtshadow_index)][uint3(surface.pixel, shadow_index)].r;
-					}
+					shadow_mask = GetShadowMask(surface, entity_index);
 				}
 #endif // SHADOW_MASK_ENABLED && !TRANSPARENT
 

@@ -71,6 +71,30 @@ CBUFFER(WaterSurfaceParams, CBSLOT_RENDERER_WATER_SURFACE)
     float2 waterTerrainWorldSize;   // world XZ extents covered by the heightmap
     // NOTE: freezing is per-cell now (waterFreezeField buffer at register t2), not a
     // global scalar — see iceSurfaceHF.hlsli / waterSimulationCS.hlsl.
+
+    // --- Reflections (see waterReflectionHF.hlsli) ---------------------------------
+    // Same `water*` prefix rule as above: oceanCDLOD_PS sees this CB and CDLODOceanCB at
+    // once, so unprefixed names would collide with the ocean's own SSR fields.
+    float waterSpecularStrength;    // sun/moon glint scale, split off from reflectionStrength
+    float waterSSRMaxDistance;      // world metres the reflection ray may travel
+    float waterSSRThickness;        // world metres behind the depth buffer that count as a hit
+    int   waterSSRSteps;            // march steps; 0 disables screen-space reflections
+
+    // rgb = waterline tint, a = its depth band in metres. Same meaning as oceanShoreColor —
+    // the two water systems share one colour model now, which is why they no longer disagree.
+    float4 waterShoreColor;
+
+    // --- Wave anti-tiling / anti-aliasing (see waterWavesHF.hlsli) ---
+    float waterWaveWarpAmount;
+    float waterWaveWarpFrequency;
+    float waterWaveDualRatio;
+    float waterWaveDualAmount;
+
+    // --- Planar reflection ---
+    float waterPlanarStrength;      // 0 = off
+    float waterPlanarDistortion;
+    float waterWaveLodScale;
+    float waterFreshTint;           // blend toward the green-teal freshwater tint [0..1]
 };
 // Push constants for water surface rendering
 // struct WaterSurfacePushConstants

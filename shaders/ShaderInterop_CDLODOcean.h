@@ -60,6 +60,28 @@ CBUFFER(CDLODOceanCB, CBSLOT_RENDERER_OCEAN_SURFACE)
     int    oceanFreezeFieldDim;    // temperature-field resolution (square)
     float  oceanFreezePoint;       // °C at/below which the sea is fully frozen (e.g. -20)
     float  oceanFreezeBand;        // °C transition band
+
+    // --- Shore band + reflections (see oceanCDLOD_PS / waterReflectionHF.hlsli) ---
+    float4 oceanShoreColor;        // rgb = waterline tint, a = shore band DEPTH in metres
+
+    float  oceanSpecularStrength;  // sun/moon glint scale. Split off from oceanReflectionStrength
+                                   // so the Fresnel blend can go to a physical 1.0 without also
+                                   // making the sun glitter 40 % brighter.
+    float  oceanSSRMaxDistance;    // world metres the screen-space reflection ray may travel
+    float  oceanSSRThickness;      // world metres behind the depth buffer that count as a hit
+    int    oceanSSRSteps;          // march steps; 0 disables screen-space reflections
+
+    // --- Wave anti-tiling / anti-aliasing (see waterWavesHF.hlsli) ---
+    float  oceanWaveWarpAmount;    // world metres of low-frequency domain warp (0 = off)
+    float  oceanWaveWarpFrequency; // 1/metres of that warp field
+    float  oceanWaveDualRatio;     // second (non-harmonic) wave scale; 1.0 = off
+    float  oceanWaveDualAmount;    // blend weight toward the second scale [0..1]
+
+    // --- Planar reflection (rtReflection, rendered from the mirrored camera) ---
+    float  oceanPlanarStrength;    // 0 = off, 1 = fully replace the SSR/sky reflection
+    float  oceanPlanarDistortion;  // world-normal driven UV distortion, in reflection-UV units
+    float  oceanWaveLodScale;      // per-octave LOD cutoff multiplier; >1 softer, <1 crisper
+    float  _oceanPad2;
 };
 
 #ifdef __cplusplus
@@ -115,8 +137,25 @@ struct CDLODOceanCB_Data
     int32_t   oceanFreezeFieldDim;
     float     oceanFreezePoint;
     float     oceanFreezeBand;
+
+    XMFLOAT4 oceanShoreColor;
+
+    float     oceanSpecularStrength;
+    float     oceanSSRMaxDistance;
+    float     oceanSSRThickness;
+    int32_t   oceanSSRSteps;
+
+    float     oceanWaveWarpAmount;
+    float     oceanWaveWarpFrequency;
+    float     oceanWaveDualRatio;
+    float     oceanWaveDualAmount;
+
+    float     oceanPlanarStrength;
+    float     oceanPlanarDistortion;
+    float     oceanWaveLodScale;
+    float     _oceanPad2;
 };
-static_assert(sizeof(CDLODOceanCB_Data) == 224, "CDLODOceanCB_Data size mismatch with HLSL");
+static_assert(sizeof(CDLODOceanCB_Data) == 288, "CDLODOceanCB_Data size mismatch with HLSL");
 #endif
 
 #endif // WI_SHADERINTEROP_CDLOD_OCEAN_H

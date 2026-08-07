@@ -408,6 +408,19 @@ namespace wi
 		}
 		wi::renderer::UpdateVisibility(visibility_main);
 
+		// MODIFY: force the planar reflection request for a game-supplied water plane.
+		// UpdateVisibility only raises planar_reflection_visible for the engine ocean or for an
+		// object flagged IsRequestPlanarReflection. With a fully custom ocean/water (this project)
+		// neither exists, so the whole planar pass below was dead code and rtReflection was never
+		// written — which is why water could only ever reflect the sky. Must sit between
+		// UpdateVisibility and the camera_reflection setup right below, because that block is what
+		// mirrors the camera through the plane.
+		if (customPlanarReflectionEnabled && wi::renderer::GetWaterPlanarReflectionsEnabled())
+		{
+			visibility_main.planar_reflection_visible = true;
+			visibility_main.reflectionPlane = customReflectionPlane;
+		}
+
 		if (visibility_main.planar_reflection_visible)
 		{
 			// Frustum culling for planar reflections:
@@ -1278,7 +1291,12 @@ namespace wi
 					rtShadow,
 					cmd,
 					getScreenSpaceShadowRange(),
-					getScreenSpaceShadowSampleCount()
+					getScreenSpaceShadowSampleCount(),
+					getScreenSpaceShadowThickness(),
+					getScreenSpaceShadowDepthBias(),
+					getScreenSpaceShadowStrength(),
+					getScreenSpaceShadowNormalBias(),
+					getScreenSpaceShadowJitter()
 				);
 			}
 
@@ -1467,6 +1485,15 @@ namespace wi
 					wi::renderer::DRAWSCENE_SKIP_PLANAR_REFLECTION_OBJECTS
 				);
 
+				// MODIFY: the custom CDLOD terrain writes its depth here too, exactly as it does in
+				// the main Z-prepass. Without it the colour pass below (GREATER_EQUAL against the
+				// loaded prepass depth) would have no ground depth to test against and the land
+				// would punch through the objects already drawn in front of it.
+				if (cdlodTerrainReflectionPrepassCallback)
+				{
+					cdlodTerrainReflectionPrepassCallback(cmd);
+				}
+
 				device->RenderPassEnd(cmd);
 
 				wi::renderer::ResolveMSAADepthBuffer(depthBuffer_Reflection_resolved, depthBuffer_Reflection, cmd);
@@ -1553,10 +1580,22 @@ namespace wi
 					RENDERPASS_MAIN,
 					cmd,
 					wi::renderer::DRAWSCENE_OPAQUE |
+					wi::renderer::DRAWSCENE_ROADS | // roads left FILTER_OPAQUE — keep them in reflections
 					wi::renderer::DRAWSCENE_IMPOSTOR |
 					wi::renderer::DRAWSCENE_HAIRPARTICLE |
 					wi::renderer::DRAWSCENE_SKIP_PLANAR_REFLECTION_OBJECTS
 				);
+
+				// MODIFY: custom CDLOD terrain into the reflection colour pass. Placed between the
+				// opaque scene and the sky, mirroring the main frame's order (terrain draws after
+				// DrawScene there too) — its GREATER_EQUAL depth state re-tests against the
+				// reflection Z-prepass above, so objects standing in front of the land still win.
+				// This is what actually puts mountains INTO the water reflection.
+				if (cdlodTerrainReflectionRenderCallback)
+				{
+					cdlodTerrainReflectionRenderCallback(cmd);
+				}
+
 				wi::renderer::DrawSky(*scene, cmd);
 
 
@@ -1815,6 +1854,12 @@ namespace wi
 			// MODIFY DRAW MOON
 			wi::renderer::DrawMoon(cmd);
 
+			// NOTE (do not reorder): moving these three callbacks ABOVE DrawScene was tried (so that
+			// alpha-blended object fragments would composite against the shaded ground instead of the
+			// cleared rtMain) and it CRASHED the device on world load — D3D12 CORRUPTION on
+			// CopyTextureRegion, then DXGI_ERROR_DEVICE_REMOVED. The custom terrain's virtual-texture
+			// work is sequenced against the object scene, so the ground must stay AFTER it. What needs
+			// to blend with the terrain is drawn AFTER the terrain instead — see DRAWSCENE_ROADS below.
 			if (cdlodTerrainRenderCallback)
 			{
 				cdlodTerrainRenderCallback(cmd);
@@ -1830,6 +1875,22 @@ namespace wi
 			{
 				oreOverlayRenderCallback(cmd);
 			}
+
+			// Road decks (FILTER_ROAD) — deliberately NOT part of the opaque batch above.
+			// They hug the terrain and fade their gravel shoulder into it with a real alpha blend,
+			// which only works once the ground is already shaded in rtMain. The terrain is a custom
+			// callback that cannot be moved earlier (device-removed crash, see the note above), so
+			// the roads are moved later instead: same RENDERPASS_MAIN, same opaque front-to-back
+			// sorting, just issued here. Depth from the object prepass is already in place, so cars,
+			// buildings and pedestrians standing on the road still occlude it correctly.
+			wi::renderer::DrawScene(
+				visibility_main,
+				RENDERPASS_MAIN,
+				cmd,
+				wi::renderer::DRAWSCENE_ROADS |
+				wi::renderer::DRAWSCENE_OCCLUSIONCULLING | // parity with drawscene_flags above
+				wi::renderer::DRAWSCENE_MAINCAMERA
+			);
 
 			if (citizensRenderCallback)
 			{
@@ -2407,11 +2468,17 @@ namespace wi
 			);
 		}
 
+		// MODIFY: tracks whether rtSceneCopy already holds THIS frame's opaque scene, so the
+		// custom-ocean block below does not pay for a second downsample when the engine ocean
+		// (which does its own) also ran.
+		bool sceneCopyFresh = false;
+
 		// Draw only the ocean first, fog and lightshafts will be blended on top:
 		if (scene->weather.IsOceanEnabled() && scene->ocean.IsValid() && (!scene->ocean.IsOccluded() || !wi::renderer::GetOcclusionCullingEnabled()))
 		{
 			device->EventBegin("Copy scene tex only mip0 for ocean", cmd);
 			wi::renderer::Postprocess_Downsample4x(rtMain, rtSceneCopy, cmd);
+			sceneCopyFresh = true;
 			device->EventEnd(cmd);
 
 			device->RenderPassBegin(rp, rp_count, cmd);
@@ -2428,6 +2495,21 @@ namespace wi
 
 		if (oceanRenderCallback)
 		{
+			// MODIFY: refresh rtSceneCopy for the CUSTOM ocean too.
+			// The downsample above lives inside the engine-ocean branch, which never runs when
+			// the game supplies its own ocean (weather.IsOceanEnabled() == false). The custom
+			// ocean PS still reads camera.texture_refraction_index (== rtSceneCopy) for
+			// refraction — and now for screen-space reflections as well — so without this it
+			// sampled the copy made for the WATER pass further down, i.e. a full frame old and
+			// already containing last frame's water/ocean surface.
+			if (!sceneCopyFresh)
+			{
+				device->EventBegin("Copy scene for custom ocean refraction/SSR", cmd);
+				wi::renderer::Postprocess_Downsample4x(rtMain, rtSceneCopy, cmd);
+				sceneCopyFresh = true;
+				device->EventEnd(cmd);
+			}
+
 			device->EventBegin("Update Ocean Constants", cmd);
 			if (oceanUpdateCallback)
 				oceanUpdateCallback(cmd);
@@ -3486,8 +3568,10 @@ namespace wi
 			desc.sample_count = 4;
 			desc.bind_flags = BindFlag::RENDER_TARGET;
 			desc.format = wi::renderer::format_rendertarget_main;
-			desc.width = internalResolution.x / 4;
-			desc.height = internalResolution.y / 4;
+			// MODIFY: divider is configurable (was a hardcoded /4) — see reflectionResolutionDivider.
+			const uint32_t reflDiv = std::max(1u, reflectionResolutionDivider);
+			desc.width = std::max(1u, internalResolution.x / reflDiv);
+			desc.height = std::max(1u, internalResolution.y / reflDiv);
 			desc.misc_flags = ResourceMiscFlag::TRANSIENT_ATTACHMENT;
 			desc.layout = ResourceState::RENDERTARGET;
 			device->CreateTexture(&desc, nullptr, &rtReflection);
@@ -3519,6 +3603,24 @@ namespace wi
 			rtReflection = {};
 			depthBuffer_Reflection = {};
 			tiledLightResources_planarReflection = {};
+		}
+	}
+	// MODIFY: live planar-reflection resolution. Recreating the targets is the only way to change
+	// it, so the call is gated on an actual change — the Graphics Settings apply path and the
+	// debug panel both push this every time they run.
+	void RenderPath3D::setReflectionResolutionDivider(uint32_t value)
+	{
+		value = std::min(8u, std::max(1u, value));
+		if (value == reflectionResolutionDivider)
+			return;
+		reflectionResolutionDivider = value;
+		if (reflectionsEnabled)
+		{
+			setReflectionsEnabled(true); // recreates rtReflection + depth + planar tile resources
+			wi::backlog::post("[RenderPath3D::setReflectionResolutionDivider] Planar reflection targets recreated at 1/" +
+				std::to_string(value) + " internal resolution (" +
+				std::to_string(rtReflection.desc.width) + "x" + std::to_string(rtReflection.desc.height) + ")",
+				wi::backlog::LogLevel::Default);
 		}
 	}
 	void RenderPath3D::setBloomEnabled(bool value)

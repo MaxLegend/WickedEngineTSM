@@ -4,11 +4,13 @@
 #ifdef TRANSPARENT
 #define TRANSPARENT_SHADOWMAP_SECONDARY_DEPTH_CHECK
 #elif !defined(DISABLE_CONTACT_SHADOW)
-// DISABLE_CONTACT_SHADOW: opt-out for shaders whose geometry never enters the Z-prepass /
-// primitiveID visibility buffer (e.g. roadSDF_renderPS). Screen-space contact shadows ray-march
-// the prepass depth buffer; a surface missing from it reads whatever is behind/under it there,
-// producing halo/inverted-shadow artifacts at nearby occluder silhouettes once contact shadows
-// are enabled. Cascade shadow receiving (TiledLighting's shadow_2D path) is unaffected.
+// DISABLE_CONTACT_SHADOW: hard opt-out from the screen-space/RT shadow mask (contact shadows).
+// Currently unused — roadSDF_renderPS used to need it because its geometry never enters the
+// Z-prepass / primitiveID visibility buffer, so the mask it sampled belonged to whatever surface
+// the prepass had at that pixel (halo/inverted-shadow rings at nearby occluder silhouettes). That
+// case is now handled precisely by SHADOW_MASK_DEPTH_GATE (shadingHF.hlsli::GetShadowMask), which
+// keeps the mask where the prepass depth matches the fragment and neutralises it where it doesn't.
+// Kept as the blunt escape hatch. Cascade shadow receiving (shadow_2D) is unaffected either way.
 #define SHADOW_MASK_ENABLED
 #endif // TRANSPARENT
 
@@ -548,6 +550,36 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 
 	ShaderMaterial material = GetMaterial();
 
+	// MODIFY (socrep): CLIP BELOW TERRAIN — opt-in per material via userdata.x == MATERIAL_USERDATA_CLIP_BELOW_TERRAIN
+	// (userdata is otherwise only read by custom shaders, so every stock material keeps 0 = off and this
+	// branch is scalar-uniform per draw). Used by building foundations: they are boxes sunk into the
+	// ground, and the part below the terrain surface must not exist at all. Killing it HERE — in the
+	// shared PS entry, which every object variant including the Z-prepass goes through — means the
+	// buried part writes neither depth nor primitiveID, so screen-space passes that march the prepass
+	// depth (contact shadows, AO, SSGI) stop treating a buried surface as a real occluder/receiver.
+	// Per-pixel against the heightfield, not per-vertex: the terrain is morphed/LOD'd and a cell-sized
+	// foundation quad would otherwise cut along its own coarse triangles.
+	// Excluded from the shadow layouts: there GetPos3D() reconstructs against the CASCADE camera, whose
+	// screen_to_world is not the main view's — the clip would be meaningless (and foundations are
+	// SetCastShadow(false) anyway).
+#if !defined(OBJECTSHADER_LAYOUT_SHADOW) && !defined(OBJECTSHADER_LAYOUT_SHADOW_TEX)
+	[branch]
+	if (material.userdata.x == MATERIAL_USERDATA_CLIP_BELOW_TERRAIN)
+	{
+		float ground_height;
+		[branch]
+		if (cdlod_ground_height(input.GetPos3D().xz, ground_height))
+		{
+			// asfloat(userdata.y) = signed offset from the ground surface, in metres. 0 cuts exactly
+			// at the ground line (no gap under the walls). POSITIVE also keeps that much of the
+			// buried geometry — which is how the foundation's top cap, sitting 1 cm under the
+			// flattened ground, used to survive and z-fight through as a rim of stray pixels.
+			const float allowance = asfloat(material.userdata.y);
+			if (input.GetPos3D().y < ground_height - allowance)
+				discard;
+		}
+	}
+#endif // !SHADOW layouts
 
 #ifdef OBJECTSHADER_USE_NORMAL
 	if (is_frontface == false)

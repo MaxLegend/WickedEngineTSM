@@ -2,6 +2,8 @@
 #define WATER
 #include "globals.hlsli"
 #include "waterSurfaceHF.hlsli"
+#include "waterWavesHF.hlsli"
+#include "waterReflectionHF.hlsli"
 #include "lightingHF.hlsli"
 #include "iceSurfaceHF.hlsli"
 
@@ -10,69 +12,31 @@ Texture2D<float>  texture_waterHeight : register(t0);
 
 // =============================================================================
 // SEASCAPE WAVE SYSTEM
+// The octave chain itself now lives in waterWavesHF.hlsli, shared with oceanCDLOD_PS — the two
+// copies had already drifted apart (different iteration counts, amplitudes and frequencies), so
+// a lake and the sea a hundred metres away read as two unrelated materials. Only the tuning
+// constants stay local.
 // =============================================================================
 static const int      WTR_ITER   = 4;
-static const float    WTR_HEIGHT = 2.0; // TEST: extreme (was 0.35)
+static const float    WTR_HEIGHT = 0.35;
 static const float    WTR_CHOPPY = 3.0;
 static const float    WTR_SPEED  = 0.7;
 static const float    WTR_FREQ   = 0.35;
 static const float    WTR_PI     = 3.141592653;
-static const float2x2 WTR_OCT_M  = float2x2(1.6, 1.2, -1.2, 1.6);
 
-float wtrHash(float2 p)
+WaterWaveParams FreshWaveParams(float pixelWorld, float2 warpOffset)
 {
-    return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453123);
-}
-
-float wtrNoise(float2 p)
-{
-    float2 i = floor(p);
-    float2 f = frac(p);
-    float2 u = f * f * (3.0 - 2.0 * f);
-    return -1.0 + 2.0 * lerp(
-        lerp(wtrHash(i),                wtrHash(i + float2(1, 0)), u.x),
-        lerp(wtrHash(i + float2(0, 1)), wtrHash(i + float2(1, 1)), u.x), u.y);
-}
-
-float wtrOctave(float2 uv, float choppy)
-{
-    uv += wtrNoise(uv);
-    float2 wv  = 1.0 - abs(sin(uv));
-    float2 swv = abs(cos(uv));
-    wv = lerp(wv, swv, wv);
-    return pow(1.0 - pow(wv.x * wv.y, 0.65), choppy);
-}
-
-float wtrWaveHeight(float2 xz)
-{
-    float  t      = 1.0 + time * WTR_SPEED;
-    float  freq   = WTR_FREQ;
-    float  amp    = WTR_HEIGHT;
-    float  choppy = WTR_CHOPPY;
-    float2 uv     = xz;
-    uv.x         *= 0.75;
-
-    float h = 0.0;
-    [unroll]
-    for (int i = 0; i < WTR_ITER; ++i)
-    {
-        float d  = wtrOctave((uv + t) * freq, choppy);
-              d += wtrOctave((uv - t) * freq, choppy);
-        h       += d * amp;
-        uv       = mul(uv, WTR_OCT_M);
-        freq    *= 1.9;
-        amp     *= 0.22;
-        choppy   = lerp(choppy, 1.0, 0.2);
-    }
-    return h;
-}
-
-float3 wtrGetNormal(float2 xz, float eps)
-{
-    float h0 = wtrWaveHeight(xz);
-    float hx = wtrWaveHeight(xz + float2(eps, 0)) - h0;
-    float hz = wtrWaveHeight(xz + float2(0, eps)) - h0;
-    return normalize(float3(-hx, eps, -hz));
+    WaterWaveParams p;
+    p.iterations = WTR_ITER;
+    p.height     = WTR_HEIGHT;
+    p.choppy     = WTR_CHOPPY;
+    p.freq       = WTR_FREQ;
+    p.warpOffset = warpOffset;
+    p.dualRatio  = waterWaveDualRatio;
+    p.dualAmount = waterWaveDualAmount;
+    p.pixelWorld = pixelWorld;
+    p.lodScale   = waterWaveLodScale;
+    return p;
 }
 
 // =============================================================================
@@ -83,12 +47,15 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
     float2 pixelUV = input.uv;
     float  edgeBlend = smoothstep(0.0, 1.0, saturate(ppDepth / 0.2));
 
-    // Freshwater (river/lake) look: PALER + shifted toward GREEN vs the configured blue
-    // by lerping 50% toward a muted green-teal target. ONLY the colour is changed; the sea
-    // keeps its own blue (handled in the ocean PS).
-    const float3 freshWater = float3(0.10, 0.17, 0.14); // muted green-teal (river)
-    float4 wColor = float4(saturate(lerp(waterColor.rgb,     freshWater,        0.5)), waterColor.a);
-    float4 wDeep  = float4(saturate(lerp(deepWaterColor.rgb, freshWater * 0.55, 0.5)), deepWaterColor.a);
+    // Freshwater tint: a nudge toward muted green-teal so a river does not read as sea water.
+    // The blend used to be a hardcoded 0.5 toward a hardcoded target ON TOP of a completely
+    // different configured base colour, which is precisely why lakes and the ocean looked like
+    // two unrelated liquids. Both now start from the same dark palette in water.json and the
+    // blend is waterFreshTint (default 0.25), so the two only differ by the amount asked for.
+    const float3 freshWater = float3(0.030, 0.070, 0.055); // muted green-teal, same value range
+    const float  freshT = saturate(waterFreshTint);
+    float4 wColor = float4(saturate(lerp(waterColor.rgb,     freshWater,        freshT)), waterColor.a);
+    float4 wDeep  = float4(saturate(lerp(deepWaterColor.rgb, freshWater * 0.55, freshT)), deepWaterColor.a);
 
     float3 V    = input.GetViewDir();
     float  dist = input.GetDistance();
@@ -104,15 +71,26 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
     float3 moonColor = (float3)GetMoonColor();
 
     // ── Seascape normal with distance LOD ────────────────────────────────────
-    float  seaEps  = max(0.05, dist * 0.003);
-    float  seaLOD  = exp(-dist * 0.002);   // 1.0 at 0m → ~0.37 at 500m
-    float3 rawN    = wtrGetNormal(input.worldPos.xz, seaEps);
-    float3 waveN   = normalize(float3(rawN.x * seaLOD, rawN.y, rawN.z * seaLOD));
+    // Per-octave LOD replaces the old whole-normal distance fade — see the long note in
+    // oceanCDLOD_PS. pixelWorld and the warp offset are per-pixel and taken in uniform flow.
+    const float  pixelWorld = WaterWavePixelFootprint(input.worldPos);
+    const float2 waveWarp   = WaterWaveWarp(input.worldPos.xz, waterWaveWarpAmount, waterWaveWarpFrequency);
+    const WaterWaveParams waveParams = FreshWaveParams(pixelWorld, waveWarp);
+    const float  waveTime = 1.0 + time * WTR_SPEED;
+
+    float  seaEps  = max(0.05, pixelWorld * 1.5);
+    float3 waveN   = WaterWaveNormal(input.worldPos.xz, waveTime, seaEps, waveParams);
 
     float3 N = normalize(lerp(normalize(input.normal), waveN, 0.5 * edgeBlend));
 
     // ── Ambient ───────────────────────────────────────────────────────────────
-    float3 ambient = max(saturate((float3)GetAmbient(N)), 0.03);
+    // Sky-lit factor, NOT radiance — same latent bug as oceanCDLOD_PS.hlsl (see the long comment
+    // there). A bare saturate(GetAmbient()) was permanently pinned to 1.0 while the flat
+    // weather.ambient peaked at 0.65, so this term was a constant; after the ambient rebalance
+    // (noon 0.65 -> 0.21) it stopped saturating and placed water went flat and dark. Normalise
+    // against the same daylight reference so daylight saturates as before and dusk/night dim.
+    const float kWaterAmbientRef = 0.25;
+    float3 ambient = max(saturate((float3)GetAmbient(N) / kWaterAmbientRef), 0.03);
 
     // ── Shadow ────────────────────────────────────────────────────────────────
     float shadowTerm = 1.0;
@@ -142,13 +120,19 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
     }
 
     // ── Underwater color ──────────────────────────────────────────────────────
-    float4 baseWC      = calculateWaterColor(opticalDepth, wColor, wDeep, maxVisibleDepth);
+    // Same three-band model as the ocean (shore → shallow → deep) driven by the TRUE depth, so a
+    // lake shelf and a sea shelf shade identically instead of by two different formulas.
+    float4 baseWC      = calculateWaterColor3(ppDepth, waterShoreColor.rgb, waterShoreColor.a,
+                                              wColor, wDeep, maxVisibleDepth);
     float3 underwaterC = baseWC.rgb * ambient;
 
     [branch]
     if (refractionStrength > 0.001 && GetCamera().texture_refraction_index >= 0)
     {
-        float2 refrUV     = saturate(screenUV + N.xz * refractionStrength);
+        // Same 0.1 scale the ocean PS applies, so one refractionStrength value means the same
+        // physical offset in both systems (it was missing here — a lake at the shared default
+        // refracted 10x harder than the sea).
+        float2 refrUV     = saturate(screenUV + N.xz * refractionStrength * 0.1);
         float3 refracted  = bindless_textures[descriptor_index(GetCamera().texture_refraction_index)]
                                .SampleLevel(sampler_linear_clamp, refrUV, 2.0).rgb;
         float3 extinction = calculateExtinction(opticalDepth, extinctionColor);
@@ -156,8 +140,10 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
     }
 
     // ── Shading ───────────────────────────────────────────────────────────────
-    float fresnel = 1.0 - saturate(dot(N, V));
-    fresnel = min(fresnel * fresnel * fresnel, 0.5);
+    // PHYSICAL Schlick Fresnel (F0 = 0.02) — see the long note in oceanCDLOD_PS::seaGetColor.
+    // The old min(f^3, 0.5) pinned lakes/rivers to a few percent of sky at every practical
+    // camera angle and cut off exactly the grazing range where water becomes a mirror.
+    float fresnel = fresnelSchlick(saturate(dot(N, V)), 0.02);
 
     float3 R = reflect(-V, N);
     float3 reflected = GetDynamicSkyColor(R, true, false, false);
@@ -165,8 +151,34 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
     if (GetScene().globalprobe >= 0)
     {
         TextureCube<half4> cubemap = bindless_cubemaps_half4[descriptor_index(GetScene().globalprobe)];
-        half3 probeColor = cubemap.SampleLevel(sampler_linear_clamp, R, 2.0).rgb;
+        // Distance-driven probe mip — blur the REFLECTION with distance instead of the normal,
+        // so the per-octave wave LOD above can keep the long waves all the way out.
+        float probeMip = 2.0 + saturate(dist * 0.0015) * 3.0;
+        half3 probeColor = cubemap.SampleLevel(sampler_linear_clamp, R, probeMip).rgb;
         reflected = lerp(reflected, (float3)probeColor, 0.35);
+    }
+
+    // Screen-space reflection of the banks, buildings and trees around the water body.
+    // Misses fall back to the sky above.
+    [branch]
+    if (waterSSRSteps > 0)
+    {
+        WaterSSRResult ssr = WaterScreenSpaceReflection(
+            input.worldPos, R, input.pos.xy,
+            waterSSRMaxDistance, waterSSRThickness, (uint)waterSSRSteps);
+        reflected = lerp(reflected, ssr.color, ssr.confidence);
+    }
+
+    // Planar reflection, applied last so it wins over SSR. The reflection plane is the OCEAN
+    // level, and a simulated water surface can sit anywhere above it, so the sample is faded out
+    // by how far this pixel's surface is from that plane (planeTolerance) — an off-plane planar
+    // sample is geometrically wrong, not merely imprecise. Lakes near sea level get the full
+    // mirror; a mountain river falls back to SSR + sky.
+    [branch]
+    if (waterPlanarStrength > 0.001)
+    {
+        const float4 planar = WaterPlanarReflection(input.worldPos, N, waterPlanarDistortion, 4.0);
+        reflected = lerp(reflected, planar.rgb, planar.a * waterPlanarStrength);
     }
 
     float sunDiff  = pow(saturate(dot(N, sunDir)  * 0.4 + 0.6), 80.0) * shadowTerm;
@@ -177,20 +189,23 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
     litWater += sunDiff  * saturate(sunColor)  * seaWater * 0.12;
     litWater += moonDiff * saturate(moonColor) * seaWater * 0.06;
 
-    float3 finalColor = lerp(litWater, reflected, fresnel * reflectionStrength);
+    float3 finalColor = lerp(litWater, reflected, saturate(fresnel * reflectionStrength));
 
-    // Specular — tight Blinn-Phong, fades at distance to prevent aliased shimmer
+    // Specular — tight Blinn-Phong, fades at distance to prevent aliased shimmer.
+    // Scaled by waterSpecularStrength, NOT reflectionStrength: the latter is now the physical
+    // Fresnel multiplier and sits at 1.0, which would otherwise brighten the glint as a side
+    // effect of the reflection fix.
     float3 sunColorLDR = saturate(sunColor);
     float sPow  = max(specularPower * 8.0, 256.0);
     float sNrm  = (sPow + 8.0) / (WTR_PI * 8.0);
     float specDistFade = exp(-max(dist - 30.0, 0.0) * 0.01);
     finalColor += sunColorLDR * pow(max(dot(R, sunDir), 0.0), sPow) * sNrm * 0.15
-                  * shadowTerm * reflectionStrength * specDistFade;
+                  * shadowTerm * waterSpecularStrength * specDistFade;
 
     float mPow = max(sPow * 0.15, 32.0);
     float mNrm = (mPow + 8.0) / (WTR_PI * 8.0);
     finalColor += saturate(moonColor) * pow(max(dot(R, moonDir), 0.0), mPow) * mNrm * 0.05
-                  * reflectionStrength * 0.25 * specDistFade;
+                  * waterSpecularStrength * 0.25 * specDistFade;
 
     // ── Shore foam — осветляет мелководные края ──────────────────────────────
     static const float SHORE_FADE_WIDTH = 0.5; // м — плавный вход у берега
@@ -204,7 +219,7 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
         float  noiseA    = fbm(worldXZ * 0.20 + float2( ft,        ft * 0.55), 3);
         float  noiseB    = fbm(worldXZ * 0.45 + float2(-ft * 0.70, ft * 0.30), 2);
         float  foamNoise = saturate(noiseA * 0.55 + noiseB * 0.45 + 0.25);
-        float  waveH     = wtrWaveHeight(worldXZ);
+        float  waveH     = WaterWaveHeight(worldXZ, waveTime, waveParams);
         float  wavePulse = smoothstep(0.0, WTR_HEIGHT * 0.6, waveH);
         float  edgeSharp = smoothstep(0.0, 0.7, foamDepthFade)
                          * (1.0 + input.depthGradient * 2.0);
@@ -217,10 +232,16 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
     static const float WATER_EXTINCTION_SCALE = 3.0;
     float beerAlpha = 1.0 - exp(-opticalDepth / max(maxVisibleDepth, 0.001) * WATER_EXTINCTION_SCALE);
     float alpha     = saturate(beerAlpha);
+    alpha  = max(alpha, saturate(ppDepth / 1.0) * 0.3);
+    // Reflectance alpha floor — the surface reflects at the interface regardless of how
+    // shallow the puddle is (see oceanCDLOD_PS for the full note). Without it the restored
+    // grazing-angle reflection is multiplied away on every thin sheet of water.
+    alpha  = max(alpha, saturate(fresnel * reflectionStrength));
+    // Fades multiply AFTER the floors so the far plane and the grid border still close
+    // properly (the floors used to sit after them and re-opened both).
     alpha *= saturate(1.0 - (dist - GetCamera().z_far * 0.7) / (GetCamera().z_far * 0.3));
     alpha *= smoothstep(0.0, 0.05, pixelUV.x) * smoothstep(1.0, 0.95, pixelUV.x)
            * smoothstep(0.0, 0.05, pixelUV.y) * smoothstep(1.0, 0.95, pixelUV.y);
-    alpha  = max(alpha, saturate(ppDepth / 1.0) * 0.3);
     alpha *= smoothstep(0.0, SHORE_FADE_WIDTH, ppDepth);
     alpha  = max(alpha, foamAmt * foamDepthFade * 0.5);
 
@@ -293,7 +314,7 @@ float4 main(WaterPSInput input) : SV_TARGET
     if (freeze >= 0.999)
     {
         surf = ComputeIceSurface(input.worldPos, input.GetViewDir(), input.pos.xy, input.uv,
-                                 ppDepth, 1.0, fresnelPower, reflectionStrength, specularPower);
+                                 ppDepth, 1.0, fresnelPower, ICE_LEGACY_REFL_SCALE, specularPower);
     }
     else
     {
@@ -302,7 +323,7 @@ float4 main(WaterPSInput input) : SV_TARGET
         if (freeze > 0.001)
         {
             float4 ice = ComputeIceSurface(input.worldPos, input.GetViewDir(), input.pos.xy, input.uv,
-                                           ppDepth, freeze, fresnelPower, reflectionStrength, specularPower);
+                                           ppDepth, freeze, fresnelPower, ICE_LEGACY_REFL_SCALE, specularPower);
             surf = lerp(surf, ice, freeze);                     // boundary blend
         }
     }

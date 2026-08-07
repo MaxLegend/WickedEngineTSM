@@ -29,8 +29,20 @@ float2 MorphVertex(float2 gridUV, float2 worldXZ, float nodeSize, float morphK)
     return worldXZ - fracPart * nodeSize * morphK;
 }
 
-float4 main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) : SV_POSITION
+// SV_ClipDistance mirrors terrainCDLOD_VS (see the long note on PixelInput::clip there): the
+// PLANAR REFLECTION Z-prepass runs this shader, and without the clip the submerged terrain would
+// still write depth into depthBuffer_Reflection. The colour pass would then be clipped away over
+// those pixels and the reflection would keep the black CLEAR colour instead of the sky — i.e. the
+// same black patches, just from the opposite direction.
+struct PrepassOutput
 {
+    float4 pos  : SV_POSITION;
+    float clip  : SV_ClipDistance;
+};
+
+PrepassOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
+{
+    PrepassOutput output = (PrepassOutput)0;
     CDLODNodeData node = g_nodeBuffer[instanceID];
 
     uint col = vertexID % (CDLOD_GRID_DIM + 1);
@@ -51,12 +63,16 @@ float4 main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) : SV_P
     {
         // Degenerate position: reversed-Z clip (z < 0 is clipped by the near plane). Matches the
         // main VS — without it, boundary nodes produce stretched triangles across the screen.
-        return float4(0.0, 0.0, -1.0, 1.0);
+        output.pos  = float4(0.0, 0.0, -1.0, 1.0);
+        output.clip = 0.0;
+        return output;
     }
 
     float  worldY   = SampleHeight(morphedXZ);
     float3 finalPos = float3(morphedXZ.x, worldY, morphedXZ.y);
 
     // SAME multiply order as terrainCDLOD_VS — mul(view_projection, pos).
-    return mul(GetCamera().view_projection, float4(finalPos, 1.0));
+    output.pos  = mul(GetCamera().view_projection, float4(finalPos, 1.0));
+    output.clip = dot(float4(finalPos, 1.0), GetCamera().clip_plane);
+    return output;
 }

@@ -4088,7 +4088,13 @@ void UpdateVisibility(Visibility& vis)
 			}
 			if (!vis.shadow_packer.rects.empty())
 			{
-				if (vis.shadow_packer.pack(8192))
+				// MODIFY (socrep): atlas cap raised 8192 -> 16384 (the D3D12/Vulkan max 2D texture
+				// dimension). A directional light packs its cascades side by side, so the cap is what
+				// limits per-cascade resolution: 4 cascades at 2048 already filled 8192 exactly, and
+				// anything higher silently fell back through `iterative_scaling` to a SMALLER cascade
+				// than requested. With 16384 a 4096 cascade fits, which is what makes the near cascade
+				// sharp enough to read as a real contact shadow (see the game's CLAUDE_AO.md §3.7c).
+				if (vis.shadow_packer.pack(16384))
 				{
 					for (auto& rect : vis.shadow_packer.rects)
 					{
@@ -5465,6 +5471,42 @@ void UpdateRenderData(
 		s_cdlodTerrainShadowPrepareCallback = callback;
 	}
 
+	// MODIFY: CDLOD heightfield published to every shader through ShaderScene::cdlod_ground.
+	static CDLODGroundParams s_cdlodGroundParams;
+
+	void SetCDLODGroundParams(const CDLODGroundParams& params)
+	{
+		s_cdlodGroundParams = params;
+	}
+	const CDLODGroundParams& GetCDLODGroundParams()
+	{
+		return s_cdlodGroundParams;
+	}
+
+	// MODIFY: master switch for terrain shadow casting (Graphics Settings -> "Terrain Shadows").
+	static bool s_cdlodTerrainShadowsEnabled = true;
+
+	void SetCDLODTerrainShadowsEnabled(bool value)
+	{
+		s_cdlodTerrainShadowsEnabled = value;
+	}
+	bool GetCDLODTerrainShadowsEnabled()
+	{
+		return s_cdlodTerrainShadowsEnabled;
+	}
+
+	// MODIFY: master switch for water planar reflections (see wiRenderer.h).
+	static bool s_waterPlanarReflectionsEnabled = true;
+
+	void SetWaterPlanarReflectionsEnabled(bool value)
+	{
+		s_waterPlanarReflectionsEnabled = value;
+	}
+	bool GetWaterPlanarReflectionsEnabled()
+	{
+		return s_waterPlanarReflectionsEnabled;
+	}
+
 	// RSIV — Relightable Static Irradiance Volume (socrep)
 	static RSIVParams s_rsivParams;
 	static RSIVUpdateCallback s_rsivUpdateCallback = nullptr;
@@ -6829,7 +6871,7 @@ void DrawShadowmaps(
 	// per-object cascade test at shcams[cascade].frustum.CheckBoxFast below — the terrain
 	// gets the same treatment ECS objects already have. First shadow-casting directional
 	// light only (this project has a single sun; the moon never casts).
-	if (s_cdlodTerrainShadowPrepareCallback)
+	if (s_cdlodTerrainShadowPrepareCallback && s_cdlodTerrainShadowsEnabled)
 	{
 		for (uint32_t lightIndex : vis.visibleLights)
 		{
@@ -6983,7 +7025,7 @@ void DrawShadowmaps(
 			// that cascade's matrix as camera[0] (the terrain shadow VS reads GetCamera().view_projection)
 			// with the MAIN-camera eye in .position so the CDLOD morph matches the visible terrain mesh,
 			// plus that cascade's single viewport/scissor. Runs inside the active shadow-atlas render pass.
-			if (s_cdlodTerrainShadowCallback)
+			if (s_cdlodTerrainShadowCallback && s_cdlodTerrainShadowsEnabled)
 			{
 				for (uint32_t cascade = 0; cascade < cascade_count; ++cascade)
 				{
@@ -7433,6 +7475,7 @@ void DrawScene(
 	const bool skip_planar_reflection_objects = flags & DRAWSCENE_SKIP_PLANAR_REFLECTION_OBJECTS;
 	const bool foreground = flags & DRAWSCENE_FOREGROUND_ONLY;
 	const bool maincamera = flags & DRAWSCENE_MAINCAMERA;
+	const bool roads = flags & DRAWSCENE_ROADS;
 
 	device->EventBegin("DrawScene", cmd);
 	device->BindShadingRate(ShadingRate::RATE_1X1, cmd);
@@ -7457,6 +7500,13 @@ void DrawScene(
 		filterMask |= FILTER_TRANSPARENT;
 		filterMask |= FILTER_WATER;
 	}
+	if (roads)
+	{
+		// Road decks: their own pass so they can be issued AFTER the custom terrain callback and
+		// blend into it. Queued and sorted exactly like opaque (front-to-back) — the flag only
+		// separates WHEN they are drawn, not HOW.
+		filterMask |= FILTER_ROAD;
+	}
 
 	if (IsWireRender())
 	{
@@ -7465,7 +7515,7 @@ void DrawScene(
 
 	uint32_t aoSkipCounts[7] = {}; // AO debug: occl/rend/fg/cam/planar/filter/fade
 
-	if (opaque || transparent)
+	if (opaque || transparent || roads)
 	{
 		// AO debug: per-filter skip counters for the DrawScene log below.
 		uint32_t aoSkOccl = 0, aoSkRend = 0, aoSkFg = 0, aoSkCam = 0, aoSkPlanar = 0, aoSkFilter = 0, aoSkFade = 0;
@@ -16174,7 +16224,12 @@ void Postprocess_ScreenSpaceShadow(
 	const Texture& output,
 	CommandList cmd,
 	float range,
-	uint32_t samplecount
+	uint32_t samplecount,
+	float thickness,
+	float depthbias,
+	float strength,
+	float normalbias,
+	float jitter
 )
 {
 	device->EventBegin("Postprocess_ScreenSpaceShadow", cmd);
@@ -16189,6 +16244,10 @@ void Postprocess_ScreenSpaceShadow(
 	postprocess.resolution_rcp.y = 1.0f / postprocess.resolution.y;
 	postprocess.params0.x = range;
 	postprocess.params0.y = (float)samplecount;
+	postprocess.params0.z = thickness;  // MODIFY: was a hardcoded 0.5 in the shader
+	postprocess.params0.w = depthbias;  // MODIFY: was a hardcoded 0.02 in the shader
+	// .x stays free (RT path uses it for InstanceInclusionMask)
+	postprocess.params1 = XMFLOAT4(0, strength, normalbias, jitter);
 	device->PushConstants(&postprocess, sizeof(postprocess), cmd);
 
 	const GPUResource* uavs[] = {

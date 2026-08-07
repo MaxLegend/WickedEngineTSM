@@ -84,7 +84,15 @@ float iceCrackEdges(float2 p, float scale, float thickness)
 //   shoreDepth  : water depth (m) for shore fade (use a large value for open sea)
 //   freeze      : [0..1] freeze amount
 //   fresnelP/reflStrength/specP : lighting params from the caller's own CB
+//
+// ICE_LEGACY_REFL_SCALE: ice was tuned against the pre-fix water reflection scale (0.70).
+// The callers' ocean/waterReflectionStrength is now the PHYSICAL Schlick multiplier and sits
+// at 1.0, so passing it straight through would brighten every frozen surface AND its sun glint
+// by ~40 % purely as a side effect of fixing liquid-water reflections. Ice runs its own Fresnel
+// curve (fresnelP) and was not part of that fix, so every call site feeds this instead.
 // ============================================================================
+static const float ICE_LEGACY_REFL_SCALE = 0.70;
+
 float4 ComputeIceSurface(float3 worldPos, float3 V, float2 screenPos, float2 edgeUV,
                          float shoreDepth, float freeze,
                          float fresnelP, float reflStrength, float specP)
