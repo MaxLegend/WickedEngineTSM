@@ -1556,7 +1556,13 @@ namespace wi
 						ResourceState::RENDERTARGET,
 						ResourceState::RENDERTARGET
 					),
-					RenderPassImage::Resolve(&rtReflection_resolved),
+					// MODIFY: explicit subresource 0 (= mip 0, created by CreateMipgenSubresources).
+					// The default -1 resolves through the FULL-resource SRV, and with a mip chain
+					// the backend then emits one resolve per mip — into subresources the 4x MSAA
+					// source does not have. Only mip 0 is ever resolved; 1..N come from
+					// GenerateMipChain right after the pass.
+					RenderPassImage::Resolve(&rtReflection_resolved,
+						ResourceState::SHADER_RESOURCE, ResourceState::SHADER_RESOURCE, 0),
 					RenderPassImage::DepthStencil(
 						&depthBuffer_Reflection,
 						RenderPassImage::LoadOp::LOAD,
@@ -1635,6 +1641,15 @@ namespace wi
 				wi::renderer::DrawSpritesAndFonts(*scene, camera_reflection, false, cmd);
 
 				device->RenderPassEnd(cmd);
+
+				// MODIFY: build the reflection's mip chain — the water shaders sample it with a
+				// distance-driven LOD (see setReflectionsEnabled). Runs on the already-resolved
+				// quarter/half-res target, so it is a handful of tiny dispatches; without it every
+				// water pixel would be stuck on mip 0 and the `lod` parameter would do nothing.
+				if (rtReflection_resolved.desc.mip_levels > 1)
+				{
+					wi::renderer::GenerateMipChain(rtReflection_resolved, wi::renderer::MIPGENFILTER_LINEAR, cmd);
+				}
 
 				wi::profiler::EndRange(range); // Planar Reflections
 				device->EventEnd(cmd);
@@ -3587,10 +3602,22 @@ namespace wi
 
 			desc.sample_count = 1;
 			desc.format = wi::renderer::format_rendertarget_main;
-			desc.bind_flags = BindFlag::RENDER_TARGET | BindFlag::SHADER_RESOURCE;
+			// MODIFY: mip chain on the resolved planar reflection = its per-pixel RESOLUTION LOD.
+			// The mirror is rendered at ONE resolution for the whole frame, so a water pixel 2 km
+			// out reads a reflection it cannot resolve — undersampling that shimmers and crawls
+			// with the camera, exactly like a texture without mipmaps. waterReflectionHF's
+			// WaterPlanarReflection now takes a `lod` and the water/ocean shaders ramp it with view
+			// distance (oceanPlanarMaxLod / waterPlanarMaxLod). UNORDERED_ACCESS + mipgen
+			// subresources are what GenerateMipChain needs — same pattern as rtSceneCopy above.
+			desc.bind_flags = BindFlag::RENDER_TARGET | BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS;
+			desc.mip_levels = std::max(1u, std::min(5u, (uint32_t)std::log2((float)std::max(desc.width, desc.height))));
 			device->CreateTexture(&desc, nullptr, &rtReflection_resolved);
 			device->SetName(&rtReflection_resolved, "rtReflection_resolved");
+			device->CreateMipgenSubresources(rtReflection_resolved);
 
+			// Back to a single mip for the depth resolve target — desc is reused and a mipped
+			// R16_UNORM depth copy would be both wasted memory and a wrong resolve destination.
+			desc.mip_levels = 1;
 			desc.format = Format::R16_UNORM;
 			desc.bind_flags = BindFlag::UNORDERED_ACCESS | BindFlag::SHADER_RESOURCE;
 			device->CreateTexture(&desc, nullptr, &depthBuffer_Reflection_resolved);
@@ -3610,7 +3637,10 @@ namespace wi
 	// debug panel both push this every time they run.
 	void RenderPath3D::setReflectionResolutionDivider(uint32_t value)
 	{
-		value = std::min(8u, std::max(1u, value));
+		// Upper bound raised 8 -> 16: the game's distance ladder multiplies this on top of the
+		// quality setting (see GameState::UpdateWaterPlanarReflectionRequest), and with the
+		// setting on Quarter (=4) the old cap swallowed the last two bands entirely.
+		value = std::min(16u, std::max(1u, value));
 		if (value == reflectionResolutionDivider)
 			return;
 		reflectionResolutionDivider = value;

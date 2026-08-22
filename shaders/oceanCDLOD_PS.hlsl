@@ -2,6 +2,13 @@
 // Wave appearance inspired by "Seascape" by Alexander Alekseev aka TDM, 2014
 // https://www.shadertoy.com/view/Ms2SD1  (CC BY-NC-SA 3.0)
 
+// PERF: the ocean only uses shadowTerm to modulate the sun glint and a 0.12-weight diffuse term.
+// Without these two defines shadowHF takes the full soft path — a 16-tap Vogel disk sampled
+// against BOTH the opaque and the transparent shadow atlas, i.e. 32 texture fetches on every
+// water pixel at every distance. oceanSurfacePS.hlsl has always declared them; this shader was
+// the only water shader in the project that did not. Cost: the shadow edge on water is hard.
+#define DISABLE_SOFT_SHADOWMAP
+#define DISABLE_TRANSPARENT_SHADOWMAP
 #define TRANSPARENT
 #define WATER
 #include "globals.hlsli"
@@ -49,7 +56,9 @@ static const float  SEA_PI     = 3.141592653;
 WaterWaveParams OceanWaveParams(float pixelWorld, float2 warpOffset)
 {
     WaterWaveParams p;
-    p.iterations = SEA_ITER;
+    // Octave count is CB-driven now (SEA_ITER is only the fallback for a zeroed CB). Clamped so a
+    // bad value cannot either flatten the sea or spin the loop into a per-pixel disaster.
+    p.iterations = (oceanWaveIterations > 0) ? clamp(oceanWaveIterations, 1, 6) : SEA_ITER;
     p.height     = SEA_HEIGHT;
     p.choppy     = SEA_CHOPPY;
     p.freq       = SEA_FREQ;
@@ -135,13 +144,21 @@ float3 seaGetColor(
 
     // --- Screen-space reflection: terrain, buildings, trees — everything actually on screen.
     // Falls back to the sky above wherever the ray misses or leaves the frame.
+    //
+    // PERF: gated by VIEW distance (oceanSSRFadeDistance). The open sea fills most of the frame at
+    // a city-builder camera angle, and every one of those pixels was paying for a 24-step march
+    // whose result, out at the horizon, is a fogged sub-pixel smear the planar/probe fallback
+    // already covers. 0 = no gate (previous behaviour).
+    const float ssrDistFade = (oceanSSRFadeDistance > 0.0)
+        ? 1.0 - smoothstep(oceanSSRFadeDistance * 0.7, oceanSSRFadeDistance, dist)
+        : 1.0;
     [branch]
-    if (oceanSSRSteps > 0)
+    if (oceanSSRSteps > 0 && ssrDistFade > 0.001)
     {
         WaterSSRResult ssr = WaterScreenSpaceReflection(
             worldPos, R, pixelPos,
             oceanSSRMaxDistance, oceanSSRThickness, (uint)oceanSSRSteps);
-        reflected = lerp(reflected, ssr.color, ssr.confidence);
+        reflected = lerp(reflected, ssr.color, ssr.confidence * ssrDistFade);
     }
 
     // --- Planar reflection: the real mirror, applied LAST so it wins over SSR.
@@ -150,11 +167,25 @@ float3 seaGetColor(
     // frame reflects as nothing. The planar pass re-renders the scene from the mirrored camera,
     // so the whole silhouette is there. The ocean sits exactly on the reflection plane, hence
     // planeTolerance = 0 (no off-plane fade needed).
+    //
+    // DISTANCE LOD (oceanPlanarFadeDistance / oceanPlanarMaxLod): the mirror is rendered at a
+    // FIXED fraction of the screen, so the further the water the fewer reflection texels there
+    // are per surface metre — mip 0 out there is undersampling that shimmers and crawls. The mip
+    // read ramps up with distance and the sample is dropped entirely at the fade distance, where
+    // the (already distance-blurred) probe/sky reflection takes over unnoticed. The whole
+    // remaining planar cost of the frame is the pass itself, which the CPU side scales/disables
+    // by the same logic — see GameState::UpdateWaterPlanarReflectionRequest.
+    const float planarDistFade = (oceanPlanarFadeDistance > 0.0)
+        ? 1.0 - smoothstep(oceanPlanarFadeDistance * 0.75, oceanPlanarFadeDistance, dist)
+        : 1.0;
     [branch]
-    if (oceanPlanarStrength > 0.001)
+    if (oceanPlanarStrength > 0.001 && planarDistFade > 0.001)
     {
-        const float4 planar = WaterPlanarReflection(worldPos, N, oceanPlanarDistortion, 0.0);
-        reflected = lerp(reflected, planar.rgb, planar.a * oceanPlanarStrength);
+        const float planarLod = (oceanPlanarFadeDistance > 0.0)
+            ? oceanPlanarMaxLod * saturate(dist / oceanPlanarFadeDistance)
+            : 0.0;
+        const float4 planar = WaterPlanarReflection(worldPos, N, oceanPlanarDistortion, 0.0, planarLod);
+        reflected = lerp(reflected, planar.rgb, planar.a * oceanPlanarStrength * planarDistFade);
     }
 
     // Wrapped diffuse — subsurface scatter stays visible at grazing angles
@@ -247,9 +278,7 @@ float4 main(OceanPixelInput input) : SV_TARGET
     // Screen-space footprint + domain warp: both are per-pixel, both MUST be evaluated here in
     // uniform control flow (ddx/ddy) and then handed to every wave evaluation of this pixel.
     const float  pixelWorld = WaterWavePixelFootprint(input.worldPos);
-    const float2 waveWarp   = WaterWaveWarp(input.worldPos.xz, oceanWaveWarpAmount, oceanWaveWarpFrequency);
-    const WaterWaveParams waveParams = OceanWaveParams(pixelWorld, waveWarp);
-    const float  waveTime = 1.0 + oceanTime * SEA_SPEED;
+    const float  waveTime   = 1.0 + oceanTime * SEA_SPEED;
 
     // The old distance term (exp(-dist*0.002), later floored at 0.30) scaled the FINISHED normal,
     // which is the wrong place: it cannot tell a 40 m swell from a 20 cm ripple, so it either
@@ -258,8 +287,29 @@ float4 main(OceanPixelInput input) : SV_TARGET
     // honest thing instead: each octave is weighted by how many pixels its own period spans, so
     // long swells survive to the horizon and only the octaves that cannot be represented are
     // dropped. eps still grows with distance so the finite difference matches the footprint.
-    float  seaEps = max(0.1, pixelWorld * 1.5);
-    float3 N      = WaterWaveNormal(input.worldPos.xz, waveTime, seaEps, waveParams);
+    //
+    // WHOLE-CHAIN LOD on top of that (oceanWaveFadeFootprint): the per-octave rule alone never
+    // fires for octave 0 inside the draw distance (a 39 m period is still several pixels wide at
+    // 10 m/px), so on a wide shot the far sea kept paying the full chain — three WaterWaveHeight
+    // evaluations, each a 5-octave loop — to draw a periodic lattice nobody can read as waves.
+    // Past the footprint the surface converges to flat and the whole chain is skipped; the
+    // reflection blur (probe mip + planar mip above) stands in for the lost roughness.
+    const float  waveDetail = WaterWaveDetailLOD(pixelWorld, oceanWaveFadeFootprint);
+    float  waveH0 = 0.0; // centre wave height, reused by the foam block (see WaterWaveNormal)
+    float3 N      = float3(0.0, 1.0, 0.0);
+    [branch]
+    if (waveDetail > 0.001)
+    {
+        // Warp is per-pixel but takes no derivatives, so it lives inside the gate — skipping the
+        // chain must skip its inputs too, or the "cheap" tier still pays two noise taps.
+        const float2 waveWarp = WaterWaveWarp(input.worldPos.xz, oceanWaveWarpAmount,
+                                              oceanWaveWarpFrequency, pixelWorld);
+        const WaterWaveParams waveParams = OceanWaveParams(pixelWorld, waveWarp);
+        const float  seaEps = max(0.1, pixelWorld * 1.5);
+        const float3 waveN  = WaterWaveNormal(input.worldPos.xz, waveTime, seaEps, waveParams, waveH0);
+        N       = normalize(lerp(float3(0.0, 1.0, 0.0), waveN, waveDetail));
+        waveH0 *= waveDetail; // foam crest pulse must fade with the waves that drive it
+    }
 
     // ── Shadow ────────────────────────────────────────────────────────────────
     float shadowTerm = 1.0;
@@ -359,9 +409,15 @@ float4 main(OceanPixelInput input) : SV_TARGET
     alpha *= smoothstep(0.0, SHORE_FADE_WIDTH, pixelDepth);
 
     // ── Shore foam — random patches at the ocean-terrain boundary ─────────────
+    // PERF: distance-gated (oceanFoamFadeDistance) and the crest pulse reuses waveH0 from
+    // WaterWaveNormal — the old WaterWaveHeight call here was a whole extra octave chain for a
+    // value already computed one screen of code above.
     float foamDepthFade = saturate(1.0 - pixelDepth / max(oceanFoamThreshold, 0.001));
+    const float foamDistFade = (oceanFoamFadeDistance > 0.0)
+        ? 1.0 - smoothstep(oceanFoamFadeDistance * 0.75, oceanFoamFadeDistance, dist)
+        : 1.0;
     [branch]
-    if (foamDepthFade > 0.001 && oceanFoamIntensity > 0.001)
+    if (foamDepthFade > 0.001 && oceanFoamIntensity > 0.001 && foamDistFade > 0.001)
     {
         float2 worldXZ = input.worldPos.xz;
         float  ft      = oceanTime * 0.35;
@@ -372,15 +428,14 @@ float4 main(OceanPixelInput input) : SV_TARGET
         float foamNoise = saturate(noiseA * 0.55 + noiseB * 0.45 + 0.25);
 
         // Sync with wave crests: foam surges when a crest reaches the shore
-        float waveH     = WaterWaveHeight(worldXZ, waveTime, waveParams);
-        float wavePulse = smoothstep(0.0, SEA_HEIGHT * 0.6, waveH);
+        float wavePulse = smoothstep(0.0, SEA_HEIGHT * 0.6, waveH0);
 
         // Steeper terrain gradient → sharper, more persistent foam band
         float edgeSharp = smoothstep(0.0, 0.7, foamDepthFade)
                         * (1.0 + input.depthGradient * 2.0);
 
         float foamAmt = saturate((foamNoise * 0.65 + wavePulse * 0.35) * edgeSharp)
-                      * oceanFoamIntensity;
+                      * oceanFoamIntensity * foamDistFade;
 
         finalColor = lerp(finalColor, float3(0.94, 0.97, 1.0), foamAmt);
         alpha      = max(alpha, foamAmt * foamDepthFade);
@@ -419,8 +474,9 @@ float4 main(OceanPixelInput input) : SV_TARGET
         }
     }
 
-    // ── Fog ───────────────────────────────────────────────────────────────────
-    half4 fogPart = GetFog(dist, GetCamera().position, V);
+    // ── Fog / horizon haze ────────────────────────────────────────────────────
+    // -V: GetFog takes the RAY direction (camera -> point); V here is point -> camera.
+    half4 fogPart = GetFog(dist, GetCamera().position, -V);
     result.rgb    = lerp(result.rgb, fogPart.rgb, fogPart.a);
 
     return saturateMediump(result);

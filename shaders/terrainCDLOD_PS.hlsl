@@ -14,6 +14,7 @@
 #include "ShaderInterop_CDLODTerrain.h"
 #include "ShaderInterop_TerrainDecal.h"
 #include "ShaderInterop_CDLODOre.h"
+#include "texelChecker.hlsli"   // shared texel-density checker (CB terrainCheckerTexels)
 
 #define WETMAP_DEBUG_VISUAL 0
 #define DECAL_DEBUG_VISUAL 0
@@ -437,7 +438,11 @@ float4 main(PixelInput input) : SV_TARGET
     float2 matUVFade = uv * vtMaterialTilingScale;
     float2 matFadeDx = ddx_coarse(matUVFade);
     float2 matFadeDy = ddy_coarse(matUVFade);
-    const float kDetailTexDim = 512.0f;   // nominal material DDS resolution (fade shape only)
+    // Nominal material DDS resolution. Drives the detail fade SHAPE, and the near half of the
+    // texel-density checker below. Nominal on purpose: at texture_quality 256/128 the real DDS is
+    // smaller, so the checker reads slightly optimistic there while the numeric report (which uses
+    // the actual quality folder) does not.
+    const float kDetailTexDim = 512.0f;
     float matFadeD  = max(dot(matFadeDx, matFadeDx), dot(matFadeDy, matFadeDy));
     float detailLod = 0.5f * log2(max(matFadeD * (kDetailTexDim * kDetailTexDim), 1e-8f));
     // Material cells (one texture repeat) covered by this pixel — drives the stochastic-VT gate.
@@ -670,7 +675,15 @@ float4 main(PixelInput input) : SV_TARGET
             // adds a 3-octave FBM mask. Its whole point is dissolving the repeat you can see up
             // close; out at the fade edge the base repeat is already sub-pixel, so it buys nothing
             // there while still costing full price. Restrict it to the near half of the band.
-            const bool atDetailNear = atDetail && (detailFade > 0.5f);
+            // CHEAP DETAIL (CB vtDetailCheap) — keep the texel density, drop everything that
+            // multiplies the sample count for it (see the CB comment for the arithmetic).
+            const bool cheapDetail = (vtDetailCheap != 0);
+            // Weight cutoff for a material to be sampled at all. 2% in full mode; 8% in cheap mode
+            // cuts a typical pixel from ~5 contributors to ~2. Both are auto-renormalized by
+            // accum_color below, so raising it shifts weight to the survivors rather than biasing.
+            const float wCut = cheapDetail ? 0.08f : 0.02f;
+
+            const bool atDetailNear = atDetail && (detailFade > 0.5f) && !cheapDetail;
             half detailMixT = 0.5h;
             [branch]
             if (atDetailNear)
@@ -681,7 +694,7 @@ float4 main(PixelInput input) : SV_TARGET
             // Triplanar exists to stop texels smearing on steep slopes — visible up close, not at
             // the far edge of the detail band where the surface is a few pixels tall. Collapse to
             // the plain top-down projection there: 1 SampleGrad per material instead of up to 3.
-            const bool triplanarNear = (detailFade > 0.35f);
+            const bool triplanarNear = (detailFade > 0.35f) && !cheapDetail;
 
             // Surface weights: layers 0-3 primary + layers 4-7 variants.
             // Layout matches VT CS: sw[sj] → material_lookup_index = biome*8 + sj
@@ -741,9 +754,10 @@ float4 main(PixelInput input) : SV_TARGET
             // Parallax Occlusion Mapping: offset the detail UVs by the DOMINANT
             // material's displacement depth. Runs once per pixel (single march),
             // faded out with the detail layer so it never pops at the far seam.
+            // Skipped in cheap mode — a raymarch is the opposite of what that mode is for.
             // -----------------------------------------------------------------
             [branch]
-            if (terrainParallaxScale > 0.0001f)
+            if (terrainParallaxScale > 0.0001f && !cheapDetail)
             {
                 // Dominant material (grid biome×surface OR special gravel/dirt/sand) = the one
                 // carrying the depth. Grid candidates are scaled by gridScale so a fully-painted
@@ -837,19 +851,20 @@ float4 main(PixelInput input) : SV_TARGET
 
             // 4 biomes × 8 surface slots = 32 combos, matching VT CS layout exactly.
             // sj IS the direct material buffer index: lookup = biome*8 + sj
-            // Weight cutoff is 0.02, not 0.002: each surviving combo costs up to 9 SampleGrad
-            // (3 triplanar axes × color, ×2 for dual-freq, + 3 for normal) plus a load_material.
-            // detail_color/detail_normal are normalized by accum_color/accum_normal below, so
-            // dropping a <2% contributor is auto-renormalized — it is a cost cut, not a bias.
+            // Weight cutoff `wCut` (0.02 full / 0.08 cheap): each surviving combo costs up to 9
+            // SampleGrad (3 triplanar axes × color, ×2 for dual-freq, + 3 for normal) plus a
+            // load_material — 1 in cheap mode. detail_color/detail_normal are normalized by
+            // accum_color/accum_normal below, so dropping a weak contributor is auto-renormalized
+            // — it is a cost cut, not a bias.
             for (uint bi = 0; bi < 4; ++bi)
             {
                 [branch]
-                if (bw[bi] < 0.02f) continue;
+                if (bw[bi] < wCut) continue;
 
                 for (uint sj = 0; sj < 8; ++sj)
                 {
                     [branch]
-                    if (sw[sj] < 0.02f) continue;
+                    if (sw[sj] < wCut) continue;
 
                     half w = (half)(bw[bi] * sw[sj] * gridScale);
                     uint lookup = bi * 8u + sj;
@@ -872,8 +887,11 @@ float4 main(PixelInput input) : SV_TARGET
                         accum_color += w;
                     }
 
+                    // Cheap mode drops the detail NORMAL entirely (up to 3 more SampleGrad per
+                    // material). The VT normal survives, and it is the low-frequency shape that
+                    // actually reads at these distances — what is lost is sub-material relief.
                     [branch]
-                    if (mat.textures[NORMALMAP].IsValid())
+                    if (!cheapDetail && mat.textures[NORMALMAP].IsValid())
                     {
                         Texture2D nrmTex = bindless_textures[
                             descriptor_index(mat.textures[NORMALMAP].texture_descriptor)];
@@ -891,7 +909,7 @@ float4 main(PixelInput input) : SV_TARGET
             for (uint si = 0; si < 3; ++si)
             {
                 [branch]
-                if (specW[si] < 0.02f) continue;   // same 2% cutoff as the grid loop above
+                if (specW[si] < wCut) continue;   // same cutoff as the grid loop above
 
                 half w = (half)specW[si];
                 uint matIdx = matBuf.Load(vtDetailMaterialBufOffset + (32u + si) * 4u);
@@ -914,7 +932,7 @@ float4 main(PixelInput input) : SV_TARGET
                 }
 
                 [branch]
-                if (mat.textures[NORMALMAP].IsValid())
+                if (!cheapDetail && mat.textures[NORMALMAP].IsValid())
                 {
                     Texture2D nrmTex = bindless_textures[
                         descriptor_index(mat.textures[NORMALMAP].texture_descriptor)];
@@ -950,7 +968,18 @@ float4 main(PixelInput input) : SV_TARGET
         albedo.rgb *= TerrainMacroTint(worldXZc, uv);
 
     // =========================================================================
-    // TERRAIN DECAL OVERLAY  (noise-masked texture spots, e.g. moss patches)
+    // TERRAIN MICRO-DETAIL OVERLAY  (see ShaderInterop_TerrainDecal.h for the design)
+    //
+    // Fills the 5-50 m variation band that neither the material textures (~0.1 m / 64 m repeat)
+    // nor the macro tint (600-1400 m) nor the blendmap (8 m per texel, so 8 m blobs) can produce.
+    //
+    // Structure: THREE shared FBM fields are evaluated once per pixel; each layer picks one,
+    // thresholds it, and is then narrowed by slope / height / curvature gates. Layers therefore
+    // look unrelated without each paying for its own noise. Gradients of the three fields are
+    // taken here too (uniform control flow — required for ddx/ddy) so a texture-less layer can
+    // still perturb the normal and read as relief.
+    //
+    // Kept from the original single-layer version:
     //  - noise from CENTERED world XZ → C0-continuous across LOD seams + stable hash precision
     //  - SampleGrad with the decal's OWN UV gradients → correct mip (no VT-LOD reuse)
     //  - fwidth-based analytic AA on the mask edge → no shimmer at distance
@@ -959,39 +988,183 @@ float4 main(PixelInput input) : SV_TARGET
     [branch]
     if (layerCount > 0 && atDecals)
     {
-        float globalSeed = float(noiseSeed) * 0.0073f;
+        const float globalSeed = float(noiseSeed) * 0.0073f;
 
         // Terrain world span maps [0,1] terrainUV → world meters; (worldUVdx,worldUVdy) is the
         // screen-space gradient of world XZ. We drive both the FBM mask and the decal tiling UV
         // from CENTERED world XZ (worldXZc) instead of terrainUV*span: worldXZc is small and
         // symmetric (±half-extent) so the FBM gradient hash keeps float32 precision at the map
         // edges — fixes the blocky "hard-cut" spots that shifted with the camera far from origin.
-        float2 worldSpan = float2(terrainWorldSizeX, terrainWorldSizeZ);
-        float2 worldUVdx = duvdx * worldSpan; // == d(worldXZ)/dscreen (worldXZ = terrainUV*span + const)
-        float2 worldUVdy = duvdy * worldSpan;
+        const float2 worldSpan = float2(terrainWorldSizeX, terrainWorldSizeZ);
+        const float2 worldUVdx = duvdx * worldSpan; // == d(worldXZ)/dscreen
+        const float2 worldUVdy = duvdy * worldSpan;
+        // World metres covered by one screen pixel — used to convert screen-space noise
+        // gradients into world-space ones for the normal perturbation below.
+        const float pixelWorld = max(max(length(worldUVdx), length(worldUVdy)), 1e-4f);
 
-        // Task 3: decal tiling is now LINKED to the terrain material tiling (like the snow PS),
-        // so it follows the MATERIAL TILING slider live. materialWorldTile = world meters per
-        // material repeat; each layer's tileScale is a multiple of it (1.0 = same as ground).
-        float materialWorldTile = terrainWorldSizeX / max(vtMaterialTilingScale, 1.0f);
+        // Decal tiling is LINKED to the terrain material tiling (like the snow PS), so it
+        // follows the MATERIAL TILING slider live. materialWorldTile = world meters per material
+        // repeat; each layer's tileScale is a multiple of it (1.0 = same as ground).
+        const float materialWorldTile = terrainWorldSizeX / max(vtMaterialTilingScale, 1.0f);
+
+        // ── Domain warp, applied to ALL shared fields ────────────────────────────────────
+        // Plain FBM thresholded at a constant produces round, evenly-sized islands — the
+        // "cow spots" look. Displacing the sample coordinate by a lower-frequency vector field
+        // shears those islands into fingers and inlets for the cost of two extra noise taps
+        // TOTAL (not per layer, and not per octave).
+        float2 warpP = worldXZc;
+        [branch]
+        if (decalWarpAmount > 0.001f)
+        {
+            const float2 wc = worldXZc * decalWarpFrequency;
+            warpP += float2(TerrainDecal_GradNoise(wc, globalSeed + 11.3f),
+                            TerrainDecal_GradNoise(wc, globalSeed + 71.7f)) * decalWarpAmount;
+        }
+
+        // ── The three shared fields ─────────────────────────────────────────────────────
+        const float nField[3] = {
+            TerrainDecal_FBM(warpP * decalFreqMacro, globalSeed +  0.0f, noiseOctaves),
+            TerrainDecal_FBM(warpP * decalFreqMid,   globalSeed + 23.9f, noiseOctaves),
+            TerrainDecal_FBM(warpP * decalFreqFine,  globalSeed + 57.1f, noiseOctaves),
+        };
+        // Screen-space gradients of each field, taken in UNIFORM flow (illegal inside the loop
+        // below, which branches per layer). Converted to world space so the derived normal
+        // perturbation shrinks naturally with distance instead of aliasing.
+        const float2 gField[3] = {
+            float2(ddx(nField[0]), ddy(nField[0])) / pixelWorld,
+            float2(ddx(nField[1]), ddy(nField[1])) / pixelWorld,
+            float2(ddx(nField[2]), ddy(nField[2])) / pixelWorld,
+        };
+
+        // Gate inputs. slope/height are free (already interpolated); curvature costs 4 heightmap
+        // taps and is therefore computed lazily, only if some layer actually asks for it.
+        const float gateSlope  = saturate(1.0f - N.y);   // geometric normal, pre normal-mapping
+        const float gateHeight = input.worldPos.y;
+        const float camDistDecal = distance(input.worldPos, GetCamera().position);
+
+        float gateCurv = 0.0f;
+        bool  curvReady = false;
 
         for (uint dl = 0; dl < layerCount; dl++)
         {
             TerrainDecalLayer layer = layers[dl];
 
-            // FBM in centered world space — C0-continuous across LOD morph seams.
-            float2 noiseCoord = worldXZc * layer.noiseFrequency;
-            float  noiseVal   = TerrainDecal_FBM(noiseCoord, globalSeed + layer.noiseSeedOffset, noiseOctaves);
+            // ── Distance fade: kill expensive layers before they turn sub-pixel ──────────
+            float distFade = 1.0f;
+            [branch]
+            if (layer.distFadeEnd > 0.0f)
+            {
+                distFade = 1.0f - smoothstep(layer.distFadeEnd * 0.7f, layer.distFadeEnd, camDistDecal);
+                [branch]
+                if (distFade <= 0.001f)
+                    continue;
+            }
+
+            // ── Mask source ─────────────────────────────────────────────────────────────
+            const uint fieldIdx = (layer.flags >> TERRAIN_DECAL_FIELD_SHIFT) & TERRAIN_DECAL_FIELD_MASK;
+            float  noiseVal;
+            float2 noiseGrad;
+            [branch]
+            if (fieldIdx == TERRAIN_DECAL_FIELD_OWN)
+            {
+                // Opt-in private field — only when a layer genuinely needs a frequency the three
+                // shared ones do not cover. Its gradient is not available (no derivatives inside
+                // this branch), so such a layer cannot perturb the normal.
+                noiseVal  = TerrainDecal_FBM(warpP * layer.noiseFrequency,
+                                             globalSeed + layer.noiseSeedOffset, noiseOctaves);
+                noiseGrad = float2(0.0f, 0.0f);
+            }
+            else
+            {
+                // min(): fieldIdx is 0..2 in this branch by construction, but the compiler cannot
+                // know that and an unclamped dynamic index into a local array is undefined.
+                const uint fi = min(fieldIdx, 2u);
+                noiseVal  = nField[fi];
+                noiseGrad = gField[fi];
+            }
+
+            // FLOW-ALIGNED variant: stretch the coordinate ACROSS the downhill direction so the
+            // pattern becomes streaks running down the slope — erosion channels, which no
+            // isotropic field can produce. Only for layers that ask (one extra FBM).
+            [branch]
+            if ((layer.flags & TERRAIN_DECAL_FLAG_FLOW) != 0u)
+            {
+                // Downhill direction = the horizontal part of the surface normal.
+                const float2 down = normalize(float2(N.x, N.z) + float2(1e-5f, 0.0f));
+                const float2 side = float2(-down.y, down.x);
+                // 6x compression across the flow, none along it.
+                const float2 fp = float2(dot(warpP, down), dot(warpP, side) * 6.0f);
+                noiseVal  = TerrainDecal_FBM(fp * decalFreqMid,
+                                             globalSeed + layer.noiseSeedOffset, noiseOctaves);
+                noiseGrad = float2(0.0f, 0.0f);
+            }
+
+            [branch]
+            if ((layer.flags & TERRAIN_DECAL_FLAG_INVERT) != 0u)
+            {
+                noiseVal  = 1.0f - noiseVal;
+                noiseGrad = -noiseGrad;
+            }
 
             // Analytic edge AA: never let the threshold band fall below one pixel of noise
             // change, so spot borders stay ~1px wide at any distance (kills crawl/shimmer).
             // Upper-clamped so distant spots don't wash out into a uniform tint at the horizon.
-            float aaWidth = clamp(max(layer.noiseEdgeSoftness, fwidth(noiseVal)),
-                                  layer.noiseEdgeSoftness, 0.35f);
-            float mask = smoothstep(
-                layer.noiseThreshold - aaWidth,
-                layer.noiseThreshold + aaWidth,
-                noiseVal) * layer.opacity;
+            const float aaWidth = clamp(max(layer.noiseEdgeSoftness, fwidth(noiseVal)),
+                                        layer.noiseEdgeSoftness, 0.35f);
+            float mask = smoothstep(layer.noiseThreshold - aaWidth,
+                                    layer.noiseThreshold + aaWidth,
+                                    noiseVal) * layer.opacity * distFade;
+
+            // ── Gates: what turns one shared field into unrelated-looking layers ─────────
+            [branch]
+            if (layer.slopeSoftness > 0.0f)
+            {
+                const float s = layer.slopeSoftness;
+                mask *= smoothstep(layer.slopeMin - s, layer.slopeMin + s, gateSlope) *
+                        (1.0f - smoothstep(layer.slopeMax - s, layer.slopeMax + s, gateSlope));
+            }
+            [branch]
+            if (layer.heightSoftness > 0.0f)
+            {
+                const float s = layer.heightSoftness;
+                mask *= smoothstep(layer.heightMin - s, layer.heightMin + s, gateHeight) *
+                        (1.0f - smoothstep(layer.heightMax - s, layer.heightMax + s, gateHeight));
+            }
+            [branch]
+            if (abs(layer.curvatureGate) > 0.001f && heightmapIndex >= 0)
+            {
+                // Laplacian of the heightfield: > 0 on convex ground (ridges, crests), < 0 in
+                // gullies. Slope alone cannot tell a broad crest from the flat ground beside it,
+                // which is why rock outcrops need this to sit ON ridges rather than around them.
+                // Computed at most once per pixel, and only if a layer asks for it.
+                [branch]
+                if (!curvReady)
+                {
+                    curvReady = true;
+                    Texture2D<float> hmap = bindless_textures_float[descriptor_index(heightmapIndex)];
+                    // 24 m step: large enough to ignore heightmap noise, small enough to resolve
+                    // the ridges this is meant to find. Expressed in terrain UV.
+                    const float kCurvStepM = 24.0f;
+                    const float2 hstep = kCurvStepM / float2(max(terrainWorldSizeX, 1.0f),
+                                                             max(terrainWorldSizeZ, 1.0f));
+                    const float hC = hmap.SampleLevel(sampler_linear_clamp, uv, 0);
+                    const float hL = hmap.SampleLevel(sampler_linear_clamp, uv - float2(hstep.x, 0), 0);
+                    const float hR = hmap.SampleLevel(sampler_linear_clamp, uv + float2(hstep.x, 0), 0);
+                    const float hD = hmap.SampleLevel(sampler_linear_clamp, uv - float2(0, hstep.y), 0);
+                    const float hU = hmap.SampleLevel(sampler_linear_clamp, uv + float2(0, hstep.y), 0);
+                    // The heightmap stores [0,1]; convert the laplacian to metres, then divide by
+                    // the step so the result is a dimensionless curvature (same convention as
+                    // SurfaceTerrain::TerrainRidgeConvexity on the CPU side).
+                    const float lap = (hC - (hL + hR + hD + hU) * 0.25f) * (heightMax - heightMin);
+                    gateCurv = lap / kCurvStepM;
+                }
+                // Positive curvatureGate selects convex ground (ridges), negative selects gullies.
+                // |curvatureGate| is how STRICT the selection is: 1 = only curved ground survives,
+                // 0.5 = the layer merely thins out on the wrong curvature.
+                const float want = (layer.curvatureGate > 0.0f) ? gateCurv : -gateCurv;
+                const float curvSel = smoothstep(0.004f, 0.030f, want);
+                mask *= lerp(1.0f, curvSel, saturate(abs(layer.curvatureGate)));
+            }
 
 #if DECAL_DEBUG_VISUAL == 1
             albedo.rgb = lerp(albedo.rgb, half3(0.0h, (half)noiseVal, 0.0h), 0.85h);
@@ -1002,35 +1175,70 @@ float4 main(PixelInput input) : SV_TARGET
 #endif
 
             [branch]
-            if (mask < 0.001f)
+            if (mask < 0.003f)
                 continue;
 
-            // Decal tiling UV + its own screen-space gradients (mip via SampleGrad).
-            // tileScale is relative to the material tile (task 3), so decals scale with the ground.
-            float  invTile = 1.0f / max(materialWorldTile * layer.tileScale, 0.01f);
-            float2 decalUV = worldXZc  * invTile;
-            float2 decalDx = worldUVdx * invTile;
-            float2 decalDy = worldUVdy * invTile;
+            const half hmask = (half)saturate(mask);
 
+            // ── Tint: the cheap layer. MULTIPLIES the albedo instead of replacing it, so the
+            // underlying material texture keeps its detail and only its colour shifts. This is
+            // what lets scrub/soil/dry-grass layers exist without a single texture asset.
             [branch]
-            if (layer.albedoDesc >= 0)
+            if (layer.tintStrength > 0.001f)
             {
-                Texture2D decalTex = bindless_textures[descriptor_index(layer.albedoDesc)];
-                half3 decalColor = (half3)decalTex.SampleGrad(sampler_linear_wrap, decalUV, decalDx, decalDy).rgb;
-                albedo.rgb = lerp(albedo.rgb, decalColor, (half)mask);
+                albedo.rgb = lerp(albedo.rgb, albedo.rgb * (half3)layer.tintColor,
+                                  hmask * (half)layer.tintStrength);
             }
 
+            // ── Textured layers ─────────────────────────────────────────────────────────
             [branch]
-            if (layer.normalDesc >= 0)
+            if (layer.albedoDesc >= 0 || layer.normalDesc >= 0)
             {
-                Texture2D decalNrm = bindless_textures[descriptor_index(layer.normalDesc)];
-                half2 decalN = (half2)decalNrm.SampleGrad(sampler_linear_wrap, decalUV, decalDx, decalDy).rg;
-                normalSample.rg = lerp(normalSample.rg, decalN, (half)(mask * 0.5f));
+                // tileScale is relative to the material tile, so decals scale with the ground.
+                const float  invTile = 1.0f / max(materialWorldTile * layer.tileScale, 0.01f);
+                const float2 decalUV = worldXZc  * invTile;
+                const float2 decalDx = worldUVdx * invTile;
+                const float2 decalDy = worldUVdy * invTile;
+
+                [branch]
+                if (layer.albedoDesc >= 0)
+                {
+                    Texture2D decalTex = bindless_textures[descriptor_index(layer.albedoDesc)];
+                    half3 decalColor = (half3)decalTex.SampleGrad(sampler_linear_wrap, decalUV, decalDx, decalDy).rgb;
+                    albedo.rgb = lerp(albedo.rgb, decalColor, hmask);
+                }
+                [branch]
+                if (layer.normalDesc >= 0)
+                {
+                    Texture2D decalNrm = bindless_textures[descriptor_index(layer.normalDesc)];
+                    half2 decalN = (half2)decalNrm.SampleGrad(sampler_linear_wrap, decalUV, decalDx, decalDy).rg;
+                    normalSample.rg = lerp(normalSample.rg, decalN,
+                                           hmask * (half)max(layer.normalStrength, 0.0f));
+                }
             }
+            else [branch] if (layer.normalStrength > 0.001f)
+            {
+                // Texture-less relief: tilt the tangent-space normal along the noise field's own
+                // world-space gradient. Costs two mads — the gradient was already taken above —
+                // and is what stops a tint-only layer from reading as a flat colour wash.
+                // T ~ +worldX and B ~ -worldZ (see the TBN note earlier), hence the sign on .y.
+                const half2 bump = half2(noiseGrad.x, -noiseGrad.y) *
+                                   (half)(layer.normalStrength * mask);
+                normalSample.rg = saturate(normalSample.rg + bump * 0.5h);
+            }
+
+            // ── Surface response ────────────────────────────────────────────────────────
+            // VT bake layout: R = AO, G = roughness.
+            [branch]
+            if (abs(layer.roughnessDelta) > 0.001f)
+                surfaceSamp.g = saturate(surfaceSamp.g + hmask * (half)layer.roughnessDelta);
+            [branch]
+            if (abs(layer.aoDelta) > 0.001f)
+                surfaceSamp.r = saturate(surfaceSamp.r + hmask * (half)layer.aoDelta);
         }
     }
     // =========================================================================
-    // END TERRAIN DECAL OVERLAY
+    // END TERRAIN MICRO-DETAIL OVERLAY
     // =========================================================================
 
     // =========================================================================
@@ -1157,6 +1365,55 @@ float4 main(PixelInput input) : SV_TARGET
         worldN = normalize(worldN - N * NdotGeom);
 
     // =========================================================================
+    // MACRO SKY OCCLUSION — baked terrain-scale sky visibility (see the CB comment).
+    // ONE bilinear tap of a map laid out over terrainUV, so it costs the same at every
+    // distance and needs no marching here. Sampled before the diagnostic block so DIAG 21
+    // can return it raw; applied further down in two places with independent weights.
+    // =========================================================================
+    float skyOcc = 1.0f;
+    [branch]
+    if (terrainSkyOccIndex >= 0)
+    {
+        const float rawSkyOcc = bindless_textures[descriptor_index(terrainSkyOccIndex)]
+            .SampleLevel(sampler_linear_clamp, uv, 0).r;
+        skyOcc = pow(saturate(rawSkyOcc), max(terrainSkyOccPower, 0.01f));
+    }
+
+    // =========================================================================
+    // TEXEL-DENSITY CHECKER (CB terrainCheckerTexels, 0 = off)
+    // Replaces the terrain albedo with a checker whose cell is a fixed number of texels, so
+    // its on-screen size IS the texel density: cells twice as wide mean half the texels per
+    // metre. Normal and surface are neutralised so nothing modulates the pattern; lighting
+    // still runs, so terrain and meshes are compared under the same shading.
+    //
+    // TWO densities, crossfaded by the SAME detailFade the real albedo uses, because the
+    // terrain genuinely has two texel grids and which one you are looking at depends on
+    // distance:
+    //   * far  — the VIRTUAL TEXTURE, a unique bake of the whole map: vtVirtualImageDim
+    //            texels over the world, hard-capped by the SVT plumbing (65536 = 4 texel/m
+    //            on the shipping map). This is the one that cannot be raised further.
+    //   * near — the DETAIL LAYER, which samples the material DDS directly at
+    //            kDetailTexDim texels per material repeat, so its density is set by the
+    //            repeat (SurfaceTerrain::SetMaterialWorldRepeat) and is NOT capped.
+    // Showing only the VT half would report the terrain as permanently coarse even after the
+    // detail layer has been turned on and re-tiled to match the scene — the checker has to
+    // read what is actually being sampled.
+    // =========================================================================
+    [branch]
+    if (terrainCheckerTexels > 0.0f)
+    {
+        float cellTexels = max(terrainCheckerTexels, 1.0f);
+        // Far half: cells across the whole map = virtual image dim / cell size.
+        float chkVT  = CheckerFiltered(uv * (vtVirtualImageDim / cellTexels));
+        // Near half: material-UV grid (same mapping the detail layer samples with).
+        float chkDet = CheckerFiltered(matUVFade * (kDetailTexDim / cellTexels));
+        albedo.rgb   = (half3)CheckerAlbedo2(lerp(chkVT, chkDet, detailFade));
+        albedo.a     = 1.0h;
+        worldN       = normalize(input.normal);           // geometric normal: no normal-map shading over the cells
+        surfaceSamp  = half4(1.0h, 0.9h, 0.0h, surfaceSamp.a);
+    }
+
+    // =========================================================================
     // TERRAIN DIAGNOSTIC VISUALIZATION
     // Mode  0 NONE        — normal PBR render
     // Mode  1 ALBEDO_RAW  — albedo without lighting
@@ -1184,6 +1441,10 @@ float4 main(PixelInput input) : SV_TARGET
     // Mode 20 LOD_LEVEL       — solid color per CDLOD quadtree node LOD (rainbow: RED=lod0
     //                          finest .. WHITE=lod7 coarsest). Confirms whether crack/sparkle
     //                          artifacts line up with LOD-transition rings.
+    // Mode 21 SKY_OCC         — the baked macro sky-visibility map after the contrast power,
+    //                          greyscale (white = open sky, black = fully enclosed). MAGENTA =
+    //                          no map bound (bake failed / disabled), which is the decisive
+    //                          check when the terrain shows no macro shading at all.
     // =========================================================================
     [branch]
     if (terrainDiagMode >= 1 && terrainDiagMode <= 7)
@@ -1255,6 +1516,11 @@ float4 main(PixelInput input) : SV_TARGET
         return float4(lodColors[min(input.lodLevel, 7u)], 1.0);
     }
 
+    // [DIAG 21 = SKY_OCC] The baked macro sky-visibility map, after the contrast power but
+    // BEFORE either weight — i.e. exactly what the bake produced. Magenta = nothing bound.
+    [branch] if (terrainDiagMode == 21)
+        return (terrainSkyOccIndex >= 0) ? float4((float3)skyOcc, 1.0) : float4(1, 0, 1, 1);
+
     // Pre-lighting overrides for lighting diagnostic modes (8-14)
     [branch] if (terrainDiagMode == 8 || terrainDiagMode == 9 || terrainDiagMode == 10)
         albedo.rgb = 1.0h; // white albedo isolates lighting contribution
@@ -1284,7 +1550,11 @@ float4 main(PixelInput input) : SV_TARGET
     surf.albedo     = albedo.rgb;
     surf.f0         = (half3)0.04f; // terrain is non-metallic
     surf.roughness  = surfaceSamp.g;  // VT bake: R=AO, G=roughness, B=metalness
-    surf.occlusion  = surfaceSamp.r;
+    // Material AO (centimetre scale) x macro sky occlusion (hundreds of metres), at a REDUCED
+    // weight: surface.occlusion also attenuates half of the direct diffuse in ApplyLighting, so
+    // pushing the full sky term through here would darken sunlit valley floors. The full-strength
+    // path is the sky-ambient multiply further down.
+    surf.occlusion  = surfaceSamp.r * (half)lerp(1.0f, skyOcc, saturate(terrainSkyOccDirect));
     surf.facenormal = (half3)normalize(input.normal); // geometric normal before normal map
     surf.pixel      = uint2(input.pos.xy);
     surf.screenUV   = input.pos.xy * camera.internal_resolution_rcp; // required for SSAO/SSR/SSGI
@@ -1514,7 +1784,11 @@ float4 main(PixelInput input) : SV_TARGET
     // voxelized buildings keep their VXGI fill (hence the asymmetry the user saw). It also explains
     // why the AO slider did nothing here: AO only SCALES ambient in ApplyLighting, but ambient was
     // being REPLACED by ~0, not scaled.
-    half3 skyAmbient = GetAmbient(surf.N);
+    // Macro sky occlusion applies HERE at full weight: this term is literally "how much of the sky
+    // dome reaches this point", which is what the bake measures. It also propagates into the
+    // ambient FLOOR restored after TiledLighting below, so a GI pass cannot hand a shadowed valley
+    // back its full open-sky fill.
+    half3 skyAmbient = GetAmbient(surf.N) * (half)lerp(1.0f, skyOcc, saturate(terrainSkyOccAmbient));
 
     Lighting lighting;
     lighting.create(0, 0, skyAmbient, 0);

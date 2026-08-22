@@ -14,7 +14,9 @@ void main(uint3 DTid : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 	RWByteAddressBuffer allocationBuffer = bindless_rwbuffers[descriptor_index(push.allocationBufferRW)];
 
 	uint page_count = 0;
-	uint lod_offsets[10];
+	// Sized for SVT_MAX_LOD_COUNT, not 10: a virtual image wider than 256 tiles needs more mips
+	// (1024 tiles/side = 12 lods incl. the packed level). See SVT_MAX_LOD_COUNT for the ceiling.
+	uint lod_offsets[SVT_MAX_LOD_COUNT];
 	for (uint i = 0; i < push.lodCount; ++i)
 	{
 		const uint l_width = max(1u, push.width >> i);
@@ -31,7 +33,10 @@ void main(uint3 DTid : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 	}
 	lod--;
 
-	if (lod >= 9)
+	// The LAST lod is the packed-mip level: it is allocated once on the CPU at init time and must
+	// never be requested through this path. Was a hard "lod >= 9", i.e. a 10-lod assumption baked
+	// into the shader; keyed off lodCount it holds for any virtual image size.
+	if (lod + 1 >= push.lodCount)
 		return;
 
 	const uint page = pageBuffer[DTid.x];
@@ -47,6 +52,10 @@ void main(uint3 DTid : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 		// Allocation request:
 		uint allocationIndex = 0;
 		allocationBuffer.InterlockedAdd(0, 1, allocationIndex);
-		allocationBuffer.Store((1 + allocationIndex) * sizeof(uint), ((x & 0xFF) << 24u) | ((y & 0xFF) << 16u) | ((lod & 0xFF) << 8u));
+		// Virtual tile coordinate + lod, packed into one uint (see SVT_PackAllocationRequest).
+		// Was 8 bits per axis, which capped the virtual image at 256 tiles/side (65536 texels) —
+		// the single hardest limit on virtual-texture texel density. 12 bits per axis lifts that
+		// to 4096 tiles/side and reuses the low byte, which the old layout left empty.
+		allocationBuffer.Store((1 + allocationIndex) * sizeof(uint), SVT_PackAllocationRequest(x, y, lod));
 	}
 }

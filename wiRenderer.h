@@ -166,6 +166,50 @@ namespace wi::renderer
 	void SetCDLODGroundParams(const CDLODGroundParams& params);
 	const CDLODGroundParams& GetCDLODGroundParams();
 
+	// HORIZON HAZE (socrep): custom aerial perspective, published to ShaderScene::horizon_haze and
+	// consumed by socrepHazeHF.hlsli through fogHF's GetFog — i.e. by EVERY shader that already
+	// fogs (terrain, ocean, water, snow, roads, objects, impostors, hair, particles). It fully
+	// replaces the engine's WeatherComponent fog, which cannot work in this game: the values the
+	// game writes to scene.weather are overwritten from weathers[0] before the scene CB is packed,
+	// so the stock fog colour resolved to the component default (0,0,0) = black.
+	// Defaults below = disabled (inv_range 0), which leaves the stock fog path untouched.
+	struct HorizonHazeParams
+	{
+		float start = 0.0f;				// metres: no haze closer than this
+		float inv_range = 0.0f;			// 1 / (end - start); <= 0 = haze disabled
+		float density = 4.0f;			// ramp steepness (raw coverage at `end` = 1 - 2^-density)
+		float max_opacity = 1.0f;		// cap on coverage; < 1 keeps distant terrain visible
+		XMFLOAT3 color = XMFLOAT3(0.55f, 0.62f, 0.72f); // fallback tint (no realistic sky / no LUT)
+		float norm = 1.0f;				// 1 / (1 - 2^-density) — coverage hits exactly 1 at `end`
+
+		// Distance at which coverage saturates, i.e. past which nothing is visible any more.
+		// Only meaningful when max_opacity is 1; the terrain uses it to cull CDLOD nodes that the
+		// haze already hides completely (see SurfaceTerrain::EffectiveTerrainCutoff).
+		float OpaqueDistance() const
+		{
+			return (inv_range > 0.0f && max_opacity >= 0.999f) ? (start + 1.0f / inv_range) : 0.0f;
+		}
+	};
+	void SetHorizonHazeParams(const HorizonHazeParams& params);
+	const HorizonHazeParams& GetHorizonHazeParams();
+
+	// RAIN WETNESS (socrep): global "it is raining, everything is wet" level, published to
+	// ShaderScene::rain_wetness and consumed by socrepWetnessHF.hlsli from every surface shader
+	// (objects through objectHF/surfaceHF, roads through roadSDF_renderPS, terrain through the
+	// CDLOD wetmap CS which uses `amount` as a floor under the water-driven wetness).
+	// The game drives `amount` from its own weather system (smoothed rain level), so wetting and
+	// drying are one shared curve for every material in the world.
+	// amount = 0 (the default) leaves every consumer on its previous, water-only behaviour.
+	struct RainWetnessParams
+	{
+		float amount = 0.0f;	// 0..1 wetness level
+		float up_bias = 0.65f;	// 0..1: vertical surfaces keep only (1 - up_bias) of the wetness
+		float darken = 0.45f;	// albedo multiplier at full wetness
+		float gloss = 0.85f;	// 0..1 roughness-drop strength
+	};
+	void SetRainWetnessParams(const RainWetnessParams& params);
+	const RainWetnessParams& GetRainWetnessParams();
+
 	// RSIV — Relightable Static Irradiance Volume (socrep). Shader-facing parameters for the
 	// game-owned probe volume. Published by the game once its 4 SH-coefficient volume textures
 	// exist (descriptor indices are stable across the frame); copied into ShaderScene::rsiv every
@@ -1341,6 +1385,11 @@ namespace wi::renderer
 	float GetGameSpeed();
 	void SetShadowsEnabled(bool value);
 	bool IsShadowsEnabled();
+	// MODIFY: cascade shadow update throttling (perf) — 1 = redraw the shadow atlas every frame
+	// (default, original behavior), N = redraw only once every N frames and reuse the cached
+	// cascade cameras/matrices in between. See DrawShadowmaps() / UpdatePerFrameData() in wiRenderer.cpp.
+	void SetShadowUpdateInterval(uint32_t frames);
+	uint32_t GetShadowUpdateInterval();
 	void SetRaytraceBounceCount(uint32_t bounces);
 	uint32_t GetRaytraceBounceCount();
 	void SetRaytraceDebugBVHVisualizerEnabled(bool value);

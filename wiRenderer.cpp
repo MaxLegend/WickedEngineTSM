@@ -3052,6 +3052,60 @@ inline void CreateDirLightShadowCams(const LightComponent& light, CameraComponen
 	}
 
 }
+
+// MODIFY: cascade shadow update throttling (perf). Redrawing the full shadow-casting scene (terrain
+// CDLOD + every casting building) into every cascade is the single heaviest CPU/GPU line item in the
+// frame, and it was happening every frame even though the sun's cascades only drift a few centimeters
+// frame to frame. SetShadowUpdateInterval(N) makes the cascade cameras/matrices (and, via
+// DrawShadowmaps' own frame gate, the actual atlas redraw) refresh only once every N frames; frozen
+// values are reused verbatim in between so the shading pass' sampling matrices stay bit-identical to
+// whatever geometry is actually baked into the shadow atlas texture (no swimming/misalignment).
+static uint32_t s_shadowUpdateInterval = 1; // 1 = every frame (default, original behavior)
+struct CachedDirLightShadowCams
+{
+	Entity entity = INVALID_ENTITY;
+	wi::vector<SHCAM> shcams;
+	bool valid = false;
+};
+static CachedDirLightShadowCams s_cachedDirLightShadowCams;
+
+void SetShadowUpdateInterval(uint32_t frames)
+{
+	s_shadowUpdateInterval = std::max<uint32_t>(1u, frames);
+}
+uint32_t GetShadowUpdateInterval()
+{
+	return s_shadowUpdateInterval;
+}
+// True on frames where the shadow atlas / cascade matrices are allowed to refresh. Both DrawShadowmaps
+// (atlas redraw) and UpdatePerFrameData (shading matrices, via GetDirLightShadowCams below) gate on
+// this SAME predicate so the two never drift out of sync with each other.
+inline bool IsShadowUpdateFrame()
+{
+	return (device->GetFrameCount() % s_shadowUpdateInterval) == 0;
+}
+// Returns cascade cameras for a directional light, throttled to IsShadowUpdateFrame(). On update
+// frames (or on a cache miss - light/cascade-count changed) this recomputes from the current camera
+// and refreshes the cache; otherwise it reuses the last computed result untouched.
+inline void GetDirLightShadowCams(Entity lightEntity, const LightComponent& light, const CameraComponent& camera, SHCAM* shcams, size_t shcam_count, const wi::rectpacker::Rect& shadow_rect, const Sphere* dedicated_shadows = nullptr, size_t dedicated_shadow_count = 0)
+{
+	const bool cacheHit = s_cachedDirLightShadowCams.valid
+		&& s_cachedDirLightShadowCams.entity == lightEntity
+		&& s_cachedDirLightShadowCams.shcams.size() == shcam_count;
+
+	if (cacheHit && !IsShadowUpdateFrame())
+	{
+		std::copy(s_cachedDirLightShadowCams.shcams.begin(), s_cachedDirLightShadowCams.shcams.end(), shcams);
+		return;
+	}
+
+	CreateDirLightShadowCams(light, camera, shcams, shcam_count, shadow_rect, dedicated_shadows, dedicated_shadow_count);
+
+	s_cachedDirLightShadowCams.entity = lightEntity;
+	s_cachedDirLightShadowCams.shcams.assign(shcams, shcams + shcam_count);
+	s_cachedDirLightShadowCams.valid = true;
+}
+
 inline void CreateCubemapCameras(const XMFLOAT3& position, float zNearP, float zFarP, SHCAM* shcams, size_t shcam_count)
 {
 	assert(shcam_count == 6);
@@ -4740,8 +4794,11 @@ void UpdatePerFrameData(
 
 			if (shadowmap && cascade_count > 0)
 			{
+				// MODIFY: throttled — reuses the cached cascade cameras between shadow atlas
+				// updates so these sampling matrices stay in sync with what's actually baked
+				// into the atlas texture (see GetDirLightShadowCams / SetShadowUpdateInterval).
 				SHCAM* shcams = (SHCAM*)alloca(sizeof(SHCAM) * cascade_count);
-				CreateDirLightShadowCams(light, *vis.camera, shcams, cascade_count, shadow_rect, vis.scene->character_dedicated_shadows.data(), vis.scene->character_dedicated_shadows.size());
+				GetDirLightShadowCams(entity, light, *vis.camera, shcams, cascade_count, shadow_rect, vis.scene->character_dedicated_shadows.data(), vis.scene->character_dedicated_shadows.size());
 				for (size_t cascade = 0; cascade < cascade_count; ++cascade)
 				{
 					XMStoreFloat4x4(&matrixArray[matrixCounter++], shcams[cascade].view_projection);
@@ -5481,6 +5538,30 @@ void UpdateRenderData(
 	const CDLODGroundParams& GetCDLODGroundParams()
 	{
 		return s_cdlodGroundParams;
+	}
+
+	// MODIFY: custom horizon haze published to every shader through ShaderScene::horizon_haze.
+	static HorizonHazeParams s_horizonHazeParams;
+
+	void SetHorizonHazeParams(const HorizonHazeParams& params)
+	{
+		s_horizonHazeParams = params;
+	}
+	const HorizonHazeParams& GetHorizonHazeParams()
+	{
+		return s_horizonHazeParams;
+	}
+
+	// MODIFY: global rainfall wetness published to every shader through ShaderScene::rain_wetness.
+	static RainWetnessParams s_rainWetnessParams;
+
+	void SetRainWetnessParams(const RainWetnessParams& params)
+	{
+		s_rainWetnessParams = params;
+	}
+	const RainWetnessParams& GetRainWetnessParams()
+	{
+		return s_rainWetnessParams;
 	}
 
 	// MODIFY: master switch for terrain shadow casting (Graphics Settings -> "Terrain Shadows").
@@ -6819,6 +6900,13 @@ void DrawShadowmaps(
 	if (!shadowMapAtlas.IsValid())
 		return;
 	if (vis.visibleLights.empty() && vis.scene->weather.rain_amount <= 0)
+		return;
+	// MODIFY: cascade shadow update throttling (perf) — skip the ENTIRE atlas redraw (terrain CDLOD +
+	// every shadow casting object, × cascade count; this is the heaviest single line item in the
+	// frame) on frames that aren't due for an update. The atlas texture simply keeps whatever was
+	// baked into it on the last update frame; UpdatePerFrameData's shading matrices are pinned to the
+	// same frame via GetDirLightShadowCams, so sampling never drifts from what's actually in the atlas.
+	if (!IsShadowUpdateFrame())
 		return;
 
 	device->EventBegin("DrawShadowmaps", cmd);
@@ -9867,9 +9955,23 @@ void RefreshEnvProbes(const Visibility& vis, CommandList cmd)
 
 		AABB probe_aabb;
 		probe_aabb.layerMask = 0;
-		if (probe.texture.IsValid())
+		// render_dirty is throttled by Scene::RunProbeUpdateSystem (sun movement + a frame cap):
+		// this branch used to re-render the probe every frame, which is pure waste for a capture
+		// that only contains the sky. Same dirty contract as the placed-probe loop below.
+		if (probe.texture.IsValid() && probe.render_dirty)
 		{
+			probe.render_dirty = false;
 			render_probe(probe, probe_aabb);
+
+			// Reset SkyAtmosphere SkyViewLut after usage — render_probe re-parameterises it for the
+			// probe's position, and without restoring it the main camera would shade against a LUT
+			// built somewhere else. The placed-probe branch below has always done this.
+			CameraCB cb;
+			cb.init();
+			cb.cameras[0].position = vis.camera->Eye;
+			device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
+
+			ComputeSkyAtmosphereSkyViewLut(cmd);
 		}
 	}
 	else

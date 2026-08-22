@@ -142,6 +142,57 @@ CBUFFER(CDLODTerrainCB, CBSLOT_CDLOD_TERRAIN)
     // Kept as its own field rather than reusing terrainProfileFlags bit 4: the profile sweep
     // rewrites those flags mid-run and would poison whatever tiles happen to bake during a step.
     int    vtDualFreqEnabled;          // 0 = single frequency (legacy bake)
+
+    // --- MACRO SKY OCCLUSION (baked terrain-scale AO) -----------------------------------------
+    // Fraction of the sky hemisphere visible from each point of the heightfield, baked on the CPU
+    // by a horizon sweep over the relief (SurfaceTerrain::BakeSkyOcclusionRegion) into an R8 map
+    // laid out over terrainUV. This is the ONLY occlusion term on the terrain with a radius of
+    // hundreds of metres: the screen-space passes (SSAO/HBAO/MSAO) march a few metres of depth and
+    // RTAO never shades terrain pixels at all, while surfaceSamp.r is the centimetre-scale AO baked
+    // into the material texture. Without it a valley floor receives exactly as much skylight as the
+    // ridge above it and the relief reads flat.
+    // -1 = no map baked → the shader leaves ambient untouched (identical to the old look).
+    int    terrainSkyOccIndex;
+    // Weight of the occlusion on the SKY AMBIENT term (GetAmbient). Physically this is where sky
+    // occlusion belongs — it scales how much of the sky dome actually reaches the point.
+    float  terrainSkyOccAmbient;
+    // Weight folded into surface.occlusion instead. That term also scales GI / indirect specular
+    // (which the sky-ambient floor cannot reach once VXGI/RC replaces indirect.diffuse) AND half of
+    // the DIRECT diffuse (APPLYLIGHTING_AO_DIRECT_AFFECT), so it must stay well below the ambient
+    // weight or sunlit valleys go muddy.
+    float  terrainSkyOccDirect;
+    // Contrast exponent on the baked value (1 = linear). The raw horizon integral is a gentle
+    // signal — most open ground sits at 0.9..1.0 — so a >1 power is what makes the shape read.
+    float  terrainSkyOccPower;
+
+    // --- TEXEL-DENSITY CHECKER --------------------------------------------------------------
+    // Cell size, in VIRTUAL-TEXTURE texels (mip 0), of a black/white checker drawn in place of
+    // the terrain albedo. 0 = off. Scene meshes are covered by the CPU-side equivalent
+    // (socrep::debug::TexelDebug swaps every BASECOLORMAP for a generated checker with the same
+    // cell size in texels), so one cell always stands for the same amount of texture and the
+    // on-screen cell size becomes a direct readout of texel density.
+    // Drawn with an analytic box filter (checkersGradBox), which dissolves the pattern into flat
+    // grey exactly where the texel footprint falls below a pixel — the same thing a real mip
+    // chain does to the mesh-side checker, so the two remain comparable at any distance.
+    float  terrainCheckerTexels;
+
+    // --- CHEAP DETAIL --------------------------------------------------------------------------
+    // The detail layer is the ONLY terrain path that can beat the virtual texture's hard
+    // resolution ceiling, but the full version pays for that density several times over:
+    // per contributing material it issues up to 9 SampleGrad (3 triplanar axes x colour, x2 for
+    // the dual-frequency mix, +3 for the normal), and a typical pixel has 4-6 contributors, so
+    // ~45 SampleGrad land on every covered pixel. The DENSITY costs one of those samples; the
+    // rest buy slope-projection, repeat-dissolving and detail normals.
+    // Cheap mode keeps the density and drops the extras:
+    //   * planar projection only (no triplanar)        3x -> 1x per material
+    //   * no dual-frequency second tap                 2x -> 1x
+    //   * no detail normal map (the VT normal stays)   -3 samples per material
+    //   * no detail POM
+    //   * weight cutoff raised to 8% (typically 2 contributors instead of 5)
+    // Net: ~45 SampleGrad -> ~2-3, for the same texels/m. Costs: slight texel stretching on steep
+    // near slopes, a more visible material repeat up close, and no sub-material normal relief.
+    // 0 = full quality path (legacy). PS-side, live — no VT re-bake.
+    int    vtDetailCheap;
 };
 
 #endif // WI_SHADERINTEROP_CDLOD_TERRAIN_H

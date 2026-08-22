@@ -1063,6 +1063,30 @@ namespace wi::scene
 			shaderscene.cdlod_ground.pad = 0.0f;
 		}
 
+		// HORIZON_HAZE (socrep): mirror the custom aerial-perspective parameters. Consumed by
+		// fogHF's GetFog -> socrepHazeHF.hlsli in every fogging shader. inv_range <= 0 (the default
+		// until the game publishes anything) keeps the stock engine fog behaviour.
+		{
+			const wi::renderer::HorizonHazeParams& haze = wi::renderer::GetHorizonHazeParams();
+			shaderscene.horizon_haze.start = haze.start;
+			shaderscene.horizon_haze.inv_range = std::max(0.0f, haze.inv_range);
+			shaderscene.horizon_haze.density = haze.density;
+			shaderscene.horizon_haze.max_opacity = haze.max_opacity;
+			shaderscene.horizon_haze.color = haze.color;
+			shaderscene.horizon_haze.norm = haze.norm;
+		}
+
+		// RAIN_WETNESS (socrep): mirror the game-published global rainfall wetness. Consumed by
+		// socrepWetnessHF.hlsli in objectHF / surfaceHF / roadSDF_renderPS. amount = 0 (default
+		// until the game publishes anything) keeps every consumer on the water-only behaviour.
+		{
+			const wi::renderer::RainWetnessParams& wet = wi::renderer::GetRainWetnessParams();
+			shaderscene.rain_wetness.amount = std::clamp(wet.amount, 0.0f, 1.0f);
+			shaderscene.rain_wetness.up_bias = std::clamp(wet.up_bias, 0.0f, 1.0f);
+			shaderscene.rain_wetness.darken = std::clamp(wet.darken, 0.0f, 1.0f);
+			shaderscene.rain_wetness.gloss = std::clamp(wet.gloss, 0.0f, 1.0f);
+		}
+
 		shaderscene.terrain.init();
 		if (terrains.GetCount() > 0)
 		{
@@ -4963,6 +4987,31 @@ namespace wi::scene
 			global_dynamic_probe.SetRealTime(true);
 			global_dynamic_probe.resolution = 64;
 			global_dynamic_probe.CreateRenderData();
+
+			// PERF: the renderer's no-probes branch (RefreshEnvProbes) used to re-render this probe
+			// unconditionally — 6 cube faces + sky LUT + mip filtering + block compression on every
+			// single frame, because unlike the placed-probe loop above it never consulted a dirty
+			// flag. The global probe only ever captures the SKY, so it needs a refresh when the sky
+			// actually moves: a rotated sun (time of day — and the game's time-scale can spin it
+			// fast) or a periodic tick that picks up everything else (weather, clouds, atmosphere).
+			constexpr float    kSunCosEpsilon = 0.9997f; // ~1.4 degrees of sun travel
+			constexpr uint32_t kMaxFrameSkip  = 8;       // hard ceiling: refresh at least every 8th frame
+
+			const float sunCos =
+				weather.sunDirection.x * global_dynamic_probe_last_sun.x +
+				weather.sunDirection.y * global_dynamic_probe_last_sun.y +
+				weather.sunDirection.z * global_dynamic_probe_last_sun.z;
+
+			if (sunCos < kSunCosEpsilon || global_dynamic_probe_skipped >= kMaxFrameSkip)
+			{
+				global_dynamic_probe.render_dirty = true;
+				global_dynamic_probe_last_sun = weather.sunDirection;
+				global_dynamic_probe_skipped = 0;
+			}
+			else
+			{
+				global_dynamic_probe_skipped++;
+			}
 		}
 	}
 	void Scene::RunForceUpdateSystem(wi::jobsystem::context& ctx)

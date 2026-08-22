@@ -127,5 +127,14 @@ void main(uint3 DTid : SV_DispatchThreadID)
         current = prev * pow(base, deltaTime * 60.0f);
     }
 
+    // =====================================================================
+    // RAIN (socrep)
+    // =====================================================================
+    // Rain falls on EVERYTHING, so it acts as a floor under the water-driven wetness: puddles,
+    // riverbanks and the shoreline stay wetter (they keep their own higher value), while plain
+    // ground is pinned to the current global rain level. When the rain stops the CPU-side level
+    // decays and the drying multiply above takes the texel the rest of the way down.
+    current = max(current, rainWetness);
+
     wetmap[DTid.xy] = float4(saturate(current), 0.0f, 0.0f, 0.0f);
 }

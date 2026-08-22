@@ -1920,9 +1920,11 @@ void Terrain::Generation_Update(const CameraComponent& camera)
 					for (uint32_t i = 0; i < allocation_count; ++i)
 					{
 						const uint32_t allocation_request = allocation_requests[i];
-						const uint8_t x = (allocation_request >> 24u) & 0xFF;
-						const uint8_t y = (allocation_request >> 16u) & 0xFF;
-						const uint8_t lod = (allocation_request >> 8u) & 0xFF;
+						// 12/12/8 packing shared with virtualTextureTileAllocateCS — the coordinates
+						// no longer fit in a uint8_t (they did while the layout was 8 bits per axis).
+						const uint32_t x = SVT_UnpackAllocationX(allocation_request);
+						const uint32_t y = SVT_UnpackAllocationY(allocation_request);
+						const uint32_t lod = SVT_UnpackAllocationLod(allocation_request);
 						if (lod >= vt->lod_count)
 							continue;
 						const uint32_t l_offset = lod_offsets[lod];

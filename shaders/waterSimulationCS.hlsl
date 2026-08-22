@@ -395,9 +395,27 @@ void main(uint3 DTid : SV_DispatchThreadID)
 
     waterCurrent[idx] = outputCell;
 
-    // Dry-out detector: flag "grid still holds water" for the CPU. The 0.5mm floor sits
-    // BELOW the render PS's 1mm dry-cell discard, so a cell counted wet here is at most
-    // invisible — the flag can never read 0 while any water is still on screen.
+    // Dry-out detector + render-tile occupancy. The 0.5mm floor sits BELOW the render PS's
+    // 1mm dry-cell discard, so a cell counted wet here is at most invisible — neither the
+    // flag nor a tile bit can read 0 while water is still on screen.
+    //
+    // LOAD-THEN-ATOMIC: the bit is written by the first wet cell that finds it clear; every
+    // later cell of the same tile reads it already set and skips the atomic. Without this a
+    // flooded grid issued one atomic per wet cell (up to a million per frame) against the
+    // same handful of dwords — the whole point of the bitmask is to be nearly free.
     if (outputCell.waterHeight > 0.0005f)
-        waterStatus.InterlockedOr(0, 1u);
+    {
+        if ((waterStatus.Load(0) & 1u) == 0u)
+            waterStatus.InterlockedOr(0, 1u);
+
+        // dword 0 = any-water flag, dwords 1.. = the tile occupancy bitmask (row-major,
+        // tilesX derived from the grid width exactly as WaterSystemGPU does on the CPU).
+        const uint tilesX  = (push.gridWidth + WATER_RENDER_TILE_CELLS - 1u) / WATER_RENDER_TILE_CELLS;
+        const uint tileIdx = ((uint)z / WATER_RENDER_TILE_CELLS) * tilesX
+                           + ((uint)x / WATER_RENDER_TILE_CELLS);
+        const uint byteOff = 4u + (tileIdx >> 5u) * 4u;
+        const uint tileBit = 1u << (tileIdx & 31u);
+        if ((waterStatus.Load(byteOff) & tileBit) == 0u)
+            waterStatus.InterlockedOr(byteOff, tileBit);
+    }
 }

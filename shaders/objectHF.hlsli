@@ -50,6 +50,7 @@
 #include "ShaderInterop_SurfelGI.h"
 #include "ShaderInterop_DDGI.h"
 #include "shadingHF.hlsli"
+#include "socrepWetnessHF.hlsli"
 
 // DEFINITIONS
 //////////////////
@@ -812,6 +813,22 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 		surface.albedo = lerp(surface.albedo, 0, wet);
 		surface.roughness = clamp(surface.roughness * sqr(1 - wet), 0.01, 1);
 		surface.N = normalize(lerp(surface.N, input.nor, wet));
+	}
+	// RAIN WETNESS (socrep): global rainfall wetness ON TOP of the engine's per-vertex wetmap.
+	// The per-vertex path (vb_wetmap) is fed by ocean/rain_amount, which this game never enables
+	// (its own WeatherParticleSystem replaces the built-in rain), so without this every building,
+	// vehicle and prop stayed bone dry in a downpour. Branch is free while it is not raining.
+	[branch]
+	if (GetScene().rain_wetness.amount > 0)
+	{
+		const float3 flatN = (float3)surface.facenormal;
+		float3 rainN = (float3)surface.N;
+		float3 rainAlbedo = (float3)surface.albedo;
+		float rainRough = (float)surface.roughness;
+		ApplyRainWetness(GetRainWetness(flatN), flatN, rainAlbedo, rainRough, rainN);
+		surface.albedo = (half3)rainAlbedo;
+		surface.roughness = (half)rainRough;
+		surface.N = (half3)rainN;
 	}
 #endif // OBJECTSHADER_USE_COMMON
 

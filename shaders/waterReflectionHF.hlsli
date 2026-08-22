@@ -52,8 +52,19 @@
 // ocean sits exactly on it; the dynamic water grid does not (its surface Y follows the
 // simulation), so its reflection is faded out as the surface leaves the plane rather than
 // showing geometrically wrong content.
+//
+// lod: mip level of rtReflection_resolved to read — the per-pixel RESOLUTION LOD of the planar
+// reflection. rtReflection_resolved now carries a mip chain (RenderPath3D::setReflectionsEnabled
+// + GenerateMipChain after the planar colour pass) exactly so this parameter exists. Two reasons
+// it is not a fixed 0:
+//   - correctness: a distant water pixel covers many square metres of the mirrored scene, so its
+//     reflection is an AVERAGE over that patch, not a point sample. Reading mip 0 there is the
+//     same undersampling that makes a texture shimmer without mipmaps, and it crawls with the
+//     camera because the mirrored render is re-rasterised every frame;
+//   - cost: the callers ramp this to the top of the chain and then drop the sample entirely at
+//     their fade distance, so the far sea does not touch the reflection target at all.
 // ============================================================================
-float4 WaterPlanarReflection(float3 worldPos, float3 N, float distortion, float planeTolerance)
+float4 WaterPlanarReflection(float3 worldPos, float3 N, float distortion, float planeTolerance, float lod)
 {
     ShaderCamera cam = GetCamera();
     [branch]
@@ -70,7 +81,7 @@ float4 WaterPlanarReflection(float3 worldPos, float3 N, float distortion, float 
     float2 uv = clipspace_to_uv(rp.xy / rp.w) + N.xz * distortion;
 
     const half3 c = bindless_textures_half4[descriptor_index(cam.texture_reflection_index)]
-                        .SampleLevel(sampler_linear_mirror, uv, 0).rgb;
+                        .SampleLevel(sampler_linear_mirror, uv, lod).rgb;
 
     // Fade at the frame border (the mirrored camera has the same frustum limits as the main one)
     // and as the shading point leaves the reflection plane.

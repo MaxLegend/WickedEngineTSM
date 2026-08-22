@@ -16,7 +16,7 @@ void main(uint3 DTid : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 	uint tile_y = 0;
 	
 	uint lod_offset = 0;
-	uint lod_pages[10];
+	uint lod_pages[SVT_MAX_LOD_COUNT];   // was 10 — see SVT_MAX_LOD_COUNT (virtual image > 256 tiles/side)
 	uint lod = 0;
 	for (lod = 0; lod < cb.lodCount; ++lod)
 	{

@@ -233,6 +233,10 @@ namespace wi::scene
 		} vxgi;
 
 		EnvironmentProbeComponent global_dynamic_probe; // when no envprobes are placed, this will be the fallback
+		// Refresh throttle for global_dynamic_probe (it only ever captures the sky, so it does not
+		// need a full re-render every frame). See RunProbeUpdateSystem.
+		XMFLOAT3 global_dynamic_probe_last_sun = XMFLOAT3(0, 0, 0);
+		uint32_t global_dynamic_probe_skipped = 0;
 
 		// Impostor state:
 		static constexpr uint32_t maxImpostorCount = 8;

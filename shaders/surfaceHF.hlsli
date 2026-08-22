@@ -1,6 +1,7 @@
 #ifndef WI_SURFACE_HF
 #define WI_SURFACE_HF
 #include "globals.hlsli"
+#include "socrepWetnessHF.hlsli"	// socrep: global rainfall wetness (ShaderScene::rain_wetness)
 
 // hard coded value for surfaces with simplified lighting:
 //	occlusion = 1
@@ -890,6 +891,22 @@ struct Surface
 					N = normalize(lerp(N, facenormal, wet));
 				}
 			}
+		}
+
+		// RAIN WETNESS (socrep): same global rainfall wetness the raster path applies in objectHF,
+		// mirrored here so the visibility/raytracing shading path (visibility_shadeCS, RT passes)
+		// does not disagree with the raster path about how wet the world is.
+		[branch]
+		if (GetScene().rain_wetness.amount > 0 && !is_hairparticle)
+		{
+			const float3 flatN = (float3)facenormal;
+			float3 rainN = (float3)N;
+			float3 rainAlbedo = (float3)albedo;
+			float rainRough = (float)roughness;
+			ApplyRainWetness(GetRainWetness(flatN), flatN, rainAlbedo, rainRough, rainN);
+			albedo = (half3)rainAlbedo;
+			roughness = (half)rainRough;
+			N = (half3)rainN;
 		}
 
 		transmission = lerp(material.GetTransmission(), 1, material.GetCloak());

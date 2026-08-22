@@ -2,6 +2,7 @@
 #define WI_FOG_HF
 #include "globals.hlsli"
 #include "skyAtmosphere.hlsli"
+#include "socrepHazeHF.hlsli" // MODIFY (socrep): custom horizon haze that replaces this fog
 
 // [-0.999; 0.999] Describes how the lighting is destributed across sky
 #define FOG_INSCATTERING_PHASE_G 0.6
@@ -57,8 +58,17 @@ inline half GetFogAmount(float distance, float3 O, float3 V)
 
 inline half4 GetFog(float distance, float3 O, float3 V)
 {
+	// MODIFY (socrep): the custom horizon haze takes over completely once the game publishes its
+	// parameters (inv_range > 0 — see wi::renderer::SetHorizonHazeParams / socrepHazeHF.hlsli).
+	// Everything below is the stock fog and stays the fallback for any app that never publishes.
+	[branch]
+	if (GetScene().horizon_haze.inv_range > 0)
+	{
+		return GetHorizonHaze(distance, V);
+	}
+
 	half3 fogColor = 0;
-	
+
 	if ((GetFrame().options & OPTION_BIT_REALISTIC_SKY) && (GetFrame().options & OPTION_BIT_OVERRIDE_FOG_COLOR) == 0)
 	{
 		// Sample captured ambient color from realisitc sky:

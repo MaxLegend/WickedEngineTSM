@@ -10,6 +10,22 @@
 #define WATER_FREEZE_FIELD_DIM 128
 #endif
 
+// ---------------------------------------------------------------------------------------
+// RENDER TILE SIZE (cells per side) — the granularity at which the water surface mesh is
+// culled. waterSimulationCS marks the tile of every wet cell in the status buffer's
+// occupancy bitmask (dword 1..N); WaterRenderer lays its index buffer out tile by tile and
+// draws only the tiles that are both occupied and inside the frustum.
+//
+// Why this size: the mesh is one vertex per SIM CELL (1024x1024 = 2.1M triangles at the
+// default grid), and it used to be drawn WHOLE every frame no matter how little water was
+// on the map. 64 cells = 64 m at the default cellSize gives 16x16 = 256 tiles: small enough
+// that a river only pays for the tiles it actually covers, large enough that the tile list
+// stays a handful of merged draw ranges (adjacent tile indices are contiguous in the IB).
+// ---------------------------------------------------------------------------------------
+#ifndef WATER_RENDER_TILE_CELLS
+#define WATER_RENDER_TILE_CELLS 64
+#endif
+
 // Water cell data structure (GPU buffer)
 struct WaterCell
 {

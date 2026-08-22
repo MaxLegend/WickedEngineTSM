@@ -13,7 +13,7 @@ void main(uint3 DTid : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 	RWByteAddressBuffer requestBuffer = bindless_rwbuffers[descriptor_index(push.requestBufferRW)];
 
 	uint page_count = 0;
-	uint lod_offsets[10];
+	uint lod_offsets[SVT_MAX_LOD_COUNT];   // was 10 — see SVT_MAX_LOD_COUNT (virtual image > 256 tiles/side)
 	for (uint i = 0; i < push.lodCount; ++i)
 	{
 		const uint l_width = max(1u, push.width >> i);

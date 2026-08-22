@@ -53,6 +53,7 @@
 #define OBJECTSHADER_LAYOUT_COMMON
 #include "objectHF.hlsli"
 #include "ShaderInterop_RoadSDF.h"
+#include "texelChecker.hlsli"   // shared texel-density checker (debug mode ROAD_DEBUG_CHECKER_BASE + cell)
 
 // =============================================================================
 // Noise helpers (procedural asphalt fallback)
@@ -334,11 +335,21 @@ float4 main(PixelInput input) : SV_TARGET
     if (roadHeight1 - worldPos.y > 1.5f)
         discard;
 
+    // ASPHALT TILE SIZE (socrep): how many LANE WIDTHS one texture tile spans.
+    //   1.0 = one tile per lane  — a 2-lane road showed TWO tiles across its width (old look:
+    //         the asphalt pattern visibly repeated per lane and read as a small, busy texture);
+    //   0.5 = one tile per TWO lane widths — exactly ONE tile across a standard 2-lane road.
+    // Applied to BOTH axes so texels stay square, and to the junction patch below so a crossing
+    // keeps the same texel density as the roads feeding it. Lane MARKINGS deliberately keep the
+    // raw texScale (section 7b): their stripe length must not double along with the asphalt.
+    const float ROAD_ASPHALT_TILE_SCALE = 0.5f;
+    const float asphaltScale = texScale * ROAD_ASPHALT_TILE_SCALE;
+
     // V1 spans [0..1] across full road width; U1 = arcLength / perLaneWidth.
     // For 1:1 texel density V must advance at the same world-space rate as U:
     //   V1 * laneCount = signedLat / perLaneWidth  (one tile per lane-width, like U).
-    // texScale applied to both axes keeps square tiles at any scale setting.
-    float2 roadUV1 = float2(frac(V1 * (float)laneCount * texScale), frac(U1 * texScale));
+    // asphaltScale applied to both axes keeps square tiles at any scale setting.
+    float2 roadUV1 = float2(frac(V1 * (float)laneCount * asphaltScale), frac(U1 * asphaltScale));
     float2 worldUV = worldPos.xz * 0.05f;
 
     // =========================================================================
@@ -436,9 +447,11 @@ float4 main(PixelInput input) : SV_TARGET
 
     // Patch UV, laid out exactly like roadUV1 (.x = across / V axis, .y = along / U axis).
     // jUV is already in TILE units (1 tile = one lane width of the dominant road), and roadUV1
-    // tiles once per lane width too, so multiplying by the same texScale gives the patch the
+    // tiles once per lane width too, so multiplying by the same asphaltScale gives the patch the
     // IDENTICAL texel density as the surrounding road — only its orientation is uniform.
-    float2 patchUV = float2(jUV.y, jUV.x) * texScale;
+    // (asphaltScale, not raw texScale: the junction must follow the asphalt tile size, otherwise
+    // the crossing would keep the old per-lane density and stand out against the roads.)
+    float2 patchUV = float2(jUV.y, jUV.x) * asphaltScale;
 
     // Patch TBN — same derivation as section 6 but driven by the affine patch coordinate, so a
     // normal map sampled on the ribbon is oriented with the patch, not with the swirl.
@@ -746,8 +759,9 @@ float4 main(PixelInput input) : SV_TARGET
     }
 
     // --- OCCLUSIONMAP (6) = Road marking texture (tiled per traffic lane) ---
-    // Sampled with laneUV = float2(frac(markV), frac(markU*texScale)),
-    // identical method to how the asphalt texture uses roadUV1 = float2(frac(V1), frac(U1*texScale)).
+    // Sampled with laneUV = float2(frac(markV), frac(markU*texScale)), same method as the asphalt
+    // roadUV1 — but with the RAW texScale: markings stay one tile per lane, they must NOT follow
+    // the asphalt's ROAD_ASPHALT_TILE_SCALE (that would stretch every stripe to double length).
     // Alpha channel controls where the marking is visible; RGB is the marking colour.
     [branch]
     if (material.textures[OCCLUSIONMAP].IsValid() && laneMask > 0.01f)
@@ -803,6 +817,32 @@ float4 main(PixelInput input) : SV_TARGET
     [branch]
     if (debugMode == ROAD_DEBUG_NO_NORMAL)
         N_surface = N_geom;
+
+    // Modes 1000+N: TEXEL-DENSITY CHECKER, cell = N texels of the road's own albedo texture
+    // (see texelChecker.hlsli for why the cell size rides in the mode id). The UV used is the
+    // UNWRAPPED asphalt mapping — roadUV1 above is frac()'d per tile, and a checker built on it
+    // would break at every tile seam. Texture dimensions are queried from the actual per-type
+    // albedo so a 1024² road and a 512² road do NOT show the same cell size: that difference is
+    // exactly what is being measured.
+    [branch]
+    if (debugMode >= ROAD_DEBUG_CHECKER_BASE)
+    {
+        float cellTexels = max((float)(debugMode - ROAD_DEBUG_CHECKER_BASE), 1.0f);
+        float2 texDim = float2(512.0f, 512.0f);   // fallback: nominal road texture size
+        [branch]
+        if (perTypeAlbedoIdx >= 0)
+        {
+            uint tw, th;
+            bindless_textures[descriptor_index(perTypeAlbedoIdx)].GetDimensions(tw, th);
+            texDim = float2((float)tw, (float)th);
+        }
+        float2 uvRaw = float2(V1 * (float)laneCount * asphaltScale, U1 * asphaltScale);
+        albedo    = CheckerAlbedo(uvRaw * texDim / cellTexels);
+        N_surface = N_geom;
+        ao        = 1.0f;
+        roughness = 0.9f;
+        metalness = 0.0f;
+    }
 
     // Mode 13: disable surface map (AO=1, default roughness) — if AO map off = road brighter
     [branch]
@@ -909,8 +949,9 @@ float4 main(PixelInput input) : SV_TARGET
         return saturateMediump(float4(utile, utile, utile, roadMask));
     }
 
-    // Mode 17: per-lane UV tile — R=frac(V1*laneCount), G=frac(U1*texScale)
-    // Should show exactly laneCount tiles laterally and texScale tiles per lane-width longitudinally
+    // Mode 17: asphalt UV tile — R=frac(V1*laneCount*asphaltScale), G=frac(U1*asphaltScale)
+    // Should show exactly laneCount*ROAD_ASPHALT_TILE_SCALE tiles laterally (i.e. ONE tile across
+    // a 2-lane road at the default 0.5) and the same density per lane-width longitudinally.
     [branch]
     if (debugMode == ROAD_DEBUG_UV_LANE_TILE)
     {
@@ -919,7 +960,7 @@ float4 main(PixelInput input) : SV_TARGET
         // the intersection-area mask, so the crossing outline and the ribbon are both visible.
         float2 tile = (jbTex > 0.5f)
                     ? frac(patchUV)
-                    : float2(frac(V1 * (float)laneCount), frac(U1 * texScale));
+                    : float2(frac(V1 * (float)laneCount * asphaltScale), frac(U1 * asphaltScale));
         return saturateMediump(float4(tile.x, tile.y, jbZone, roadMask)); // B = intersection area
     }
 
@@ -943,6 +984,21 @@ float4 main(PixelInput input) : SV_TARGET
         else if (t < 0.75f) lcViz = lerp(float3(0.0f, 1.0f, 0.0f), float3(1.0f, 1.0f, 0.0f), (t - 0.50f) * 4.0f);
         else                lcViz = lerp(float3(1.0f, 1.0f, 0.0f), float3(1.0f, 0.0f, 0.0f), (t - 0.75f) * 4.0f);
         return saturateMediump(float4(lcViz, roadMask));
+    }
+
+    // =========================================================================
+    // 8c. RAIN WETNESS (socrep) — asphalt darkens and glosses over in a downpour.
+    //
+    // Reads the SAME global level (ShaderScene::rain_wetness) as objectHF and as the terrain
+    // wetmap CS, so the ground, the road deck and the buildings on it wet and dry together
+    // instead of the road staying dry while the terrain around it darkens.
+    // Applied after the gravel/pad blend and after the debug overrides (those return early),
+    // i.e. on exactly the albedo/roughness/normal that go into lighting.
+    // =========================================================================
+    [branch]
+    if (GetScene().rain_wetness.amount > 0)
+    {
+        ApplyRainWetness(GetRainWetness(N_geom), N_geom, albedo, roughness, N_surface);
     }
 
     // =========================================================================

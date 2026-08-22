@@ -116,7 +116,16 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint3 GTid :
 		// world size of one FULL-res depth texel at this depth; x2 because the march reads mip 1.
 		sss_texel_world = abs(originVS.z) * 2.0 /
 			max(GetCamera().projection._22 * (float)GetCamera().internal_resolution.y, 1e-4);
-		originVS += normalVS * (sss_normalbias * sss_texel_world * 2.0);
+		// MODIFY (socrep): CLAMP THE OFFSET TO THE RAY. The offset above grows linearly with
+		// distance (~|viewZ| / 470 at 1080p / 60 deg), so past a few hundred metres it exceeds
+		// sss_range (0.6 m) and the ray STARTS further from the surface than it can ever travel.
+		// The origin then floats metres above the ground — on the far side of a ridge silhouette,
+		// or inside a tree canopy — and the march reports occlusion for geometry that does not
+		// touch the shaded point at all. Reads as contact shadows bleeding through the terrain,
+		// and only became visible once alpha-tested vegetation put high-frequency depth all over
+		// the map. Half the ray length is the most an offset can be and still leave a march.
+		const float sss_offset = min(sss_normalbias * sss_texel_world * 2.0, sss_range * 0.5);
+		originVS += normalVS * sss_offset;
 		ray.Origin = originVS;
 	}
 

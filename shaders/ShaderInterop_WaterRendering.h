@@ -95,6 +95,30 @@ CBUFFER(WaterSurfaceParams, CBSLOT_RENDERER_WATER_SURFACE)
     float waterPlanarDistortion;
     float waterWaveLodScale;
     float waterFreshTint;           // blend toward the green-teal freshwater tint [0..1]
+
+    // --- PERF: per-effect view-distance gates (0 = no gate, legacy behaviour) ---------------
+    // Both of these guard a branch that is expensive per pixel and invisible past a few hundred
+    // metres, and both are pure cost gates: nothing below the gate changes at all.
+    //   SSR  — a 20+ step march with a projection and a depth fetch per step. Past this range
+    //          the reflection is a couple of pixels wide, fogged, and the sky/probe/planar
+    //          fallback is indistinguishable from it.
+    //   FOAM — two FBM evaluations (5 gradient-noise taps) for a shoreline detail that is
+    //          sub-pixel at range.
+    float waterSSRFadeDistance;     // metres; SSR fades out over the last 30 % of this
+    float waterFoamFadeDistance;    // metres; foam fades out over the last 25 % of this
+    // --- Planar reflection LOD (same model as the ocean, see ShaderInterop_CDLODOcean.h) ---
+    // rtReflection_resolved carries a mip chain; the mip read ramps to waterPlanarMaxLod at
+    // waterPlanarFadeDistance, where the sample is dropped altogether. 0 = no gate.
+    float waterPlanarFadeDistance;
+    float waterPlanarMaxLod;
+
+    // --- Wave detail LOD (WaterWaveDetailLOD, waterWavesHF.hlsli) ---
+    float waterWaveFadeFootprint;   // world m/px at which the whole wave chain is skipped (0 = off)
+    // Primary octave count — the hardest lever on NEAR water cost (one octave = 6 noise+pow per
+    // pixel once the finite-difference normal is counted). Was a static const in the shader.
+    int   waterWaveIterations;
+    float waterSurfacePad1;
+    float waterSurfacePad2;
 };
 // Push constants for water surface rendering
 // struct WaterSurfacePushConstants

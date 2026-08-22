@@ -81,7 +81,29 @@ CBUFFER(CDLODOceanCB, CBSLOT_RENDERER_OCEAN_SURFACE)
     float  oceanPlanarStrength;    // 0 = off, 1 = fully replace the SSR/sky reflection
     float  oceanPlanarDistortion;  // world-normal driven UV distortion, in reflection-UV units
     float  oceanWaveLodScale;      // per-octave LOD cutoff multiplier; >1 softer, <1 crisper
-    float  _oceanPad2;
+    float  oceanSSRFadeDistance;   // PERF: metres past which the SSR march is skipped (0 = no gate)
+
+    float  oceanFoamFadeDistance;  // PERF: metres past which shore foam is skipped (0 = no gate)
+
+    // --- Planar reflection LOD (see waterReflectionHF.hlsli / GameState::UpdateWaterPlanar...) ---
+    // The planar mirror has a fixed screen resolution, so its detail per water pixel COLLAPSES
+    // with distance: far water reads a reflection it cannot resolve (shimmer that crawls with the
+    // camera) while still paying for the sample. These two ramp the mip level up with view
+    // distance and then drop the sample entirely — the probe/sky fallback below it is already
+    // distance-blurred, so the hand-off is invisible.
+    float  oceanPlanarFadeDistance; // metres; planar sample fades out over the last 25 % (0 = no gate)
+    float  oceanPlanarMaxLod;       // mip level reached at fadeDistance
+    // --- Wave detail LOD (see WaterWaveDetailLOD in waterWavesHF.hlsli) ---
+    float  oceanWaveFadeFootprint;  // world m/px at which the whole wave chain is skipped (0 = off)
+
+    // Primary octave count of the wave chain. The single hardest lever on the cost of NEAR water:
+    // every octave is 2 WaterWaveOctave calls and the finite-difference normal evaluates the whole
+    // chain THREE times, so one octave is 6 noise+pow evaluations per pixel. Was a static const in
+    // the shader; live now so the debug panel can trade wave detail for frame time.
+    int    oceanWaveIterations;
+    float  _oceanPad3;
+    float  _oceanPad4;
+    float  _oceanPad5;
 };
 
 #ifdef __cplusplus
@@ -153,9 +175,19 @@ struct CDLODOceanCB_Data
     float     oceanPlanarStrength;
     float     oceanPlanarDistortion;
     float     oceanWaveLodScale;
-    float     _oceanPad2;
+    float     oceanSSRFadeDistance;
+
+    float     oceanFoamFadeDistance;
+    float     oceanPlanarFadeDistance;
+    float     oceanPlanarMaxLod;
+    float     oceanWaveFadeFootprint;
+
+    int32_t   oceanWaveIterations;
+    float     _oceanPad3;
+    float     _oceanPad4;
+    float     _oceanPad5;
 };
-static_assert(sizeof(CDLODOceanCB_Data) == 288, "CDLODOceanCB_Data size mismatch with HLSL");
+static_assert(sizeof(CDLODOceanCB_Data) == 320, "CDLODOceanCB_Data size mismatch with HLSL");
 #endif
 
 #endif // WI_SHADERINTEROP_CDLOD_OCEAN_H

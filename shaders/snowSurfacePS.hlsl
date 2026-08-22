@@ -280,7 +280,8 @@ albedo = pow(max(albedo, 0.001), 2.2);
     float4 result = float4(finalColor, alpha);
     // Fog blending
     float3 cameraPos = GetCamera().position;
-    half4 fogPart = GetFog(dist, cameraPos, V);
+    // -V: GetFog takes the RAY direction (camera -> point); V here is point -> camera.
+    half4 fogPart = GetFog(dist, cameraPos, -V);
     result.rgb = lerp(result.rgb, fogPart.rgb, fogPart.a);
 
     return saturateMediump(result);

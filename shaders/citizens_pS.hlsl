@@ -6,6 +6,7 @@
 
 #include "globals.hlsli"
 #include "ShaderInterop_Citizens.h"
+#include "socrepWetnessHF.hlsli"
 
 PUSHCONSTANT(push, CitizensRenderPushConstants);
 
@@ -42,6 +43,10 @@ float4 main(PSInput i) : SV_TARGET
     } else {
         base = g_palette[i.visualType % 8];
     }
+
+    // RAIN WETNESS (socrep): citizens darken in the rain like every other surface. This shader is
+    // a flat lambert (no PBR roughness / no normal map), so only the albedo darkening applies.
+    base *= lerp(1.0f, GetScene().rain_wetness.darken, GetRainWetness(N));
 
     float3 color = base * (0.3f + 0.7f * ndl);
     return float4(color, 1.0f);

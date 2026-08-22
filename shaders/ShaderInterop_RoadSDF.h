@@ -44,6 +44,14 @@ static const int ROAD_DEBUG_UV_LANE_TILE  = 17;  // per-lane UV: R=frac(V1*laneC
 static const int ROAD_DEBUG_UV_EDGE_DIST  = 18;  // edge distance heatmap: BLUE=center(0), RED=edge(1)
 static const int ROAD_DEBUG_UV_LANE_COUNT = 19;  // lane count heatmap: BLUE=1 lane, RED=4+ lanes
 
+// TEXEL-DENSITY CHECKER (Texel Density debug panel). userdata.z carries ONE int and all four
+// userdata slots are already taken (SDF index / texScale / debug mode / road-type buffer), so
+// the checker's second parameter — the cell size in texels — rides in the mode id itself:
+//     mode = ROAD_DEBUG_CHECKER_BASE + cellTexels
+// Anything at or above the base is the checker; the offset is the cell size. Kept far above the
+// enumerated modes so the two can never collide.
+static const int ROAD_DEBUG_CHECKER_BASE  = 1000;
+
 // Road type constants — MUST match socrep::roads::RoadType (RoadSDFSystem.h)
 static const uint ROAD_TYPE_DIRT        = 0;  // грунтовка
 static const uint ROAD_TYPE_GRAVEL      = 1;  // гравийная

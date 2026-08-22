@@ -27,7 +27,8 @@ static const float    WTR_PI     = 3.141592653;
 WaterWaveParams FreshWaveParams(float pixelWorld, float2 warpOffset)
 {
     WaterWaveParams p;
-    p.iterations = WTR_ITER;
+    // CB-driven octave count (WTR_ITER is the fallback for a zeroed CB) — see the ocean PS.
+    p.iterations = (waterWaveIterations > 0) ? clamp(waterWaveIterations, 1, 6) : WTR_ITER;
     p.height     = WTR_HEIGHT;
     p.choppy     = WTR_CHOPPY;
     p.freq       = WTR_FREQ;
@@ -74,14 +75,28 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
     // Per-octave LOD replaces the old whole-normal distance fade — see the long note in
     // oceanCDLOD_PS. pixelWorld and the warp offset are per-pixel and taken in uniform flow.
     const float  pixelWorld = WaterWavePixelFootprint(input.worldPos);
-    const float2 waveWarp   = WaterWaveWarp(input.worldPos.xz, waterWaveWarpAmount, waterWaveWarpFrequency);
-    const WaterWaveParams waveParams = FreshWaveParams(pixelWorld, waveWarp);
-    const float  waveTime = 1.0 + time * WTR_SPEED;
+    const float  waveTime   = 1.0 + time * WTR_SPEED;
 
-    float  seaEps  = max(0.05, pixelWorld * 1.5);
-    float3 waveN   = WaterWaveNormal(input.worldPos.xz, waveTime, seaEps, waveParams);
-
-    float3 N = normalize(lerp(normalize(input.normal), waveN, 0.5 * edgeBlend));
+    // Whole-chain wave LOD, same rule as the ocean (see the long note in oceanCDLOD_PS): past
+    // waterWaveFadeFootprint metres per pixel no octave of the chain is representable, so the
+    // surface falls back to the interpolated grid normal and the three WaterWaveHeight
+    // evaluations are skipped outright. Lakes are usually near, so this normally stays at 1 —
+    // it is the flooded-valley / long-river case that used to pay for invisible detail.
+    const float  waveDetail = WaterWaveDetailLOD(pixelWorld, waterWaveFadeFootprint);
+    const float3 gridN      = normalize(input.normal);
+    float  waveH0 = 0.0; // centre wave height, reused by the foam block (see WaterWaveNormal)
+    float3 N      = gridN;
+    [branch]
+    if (waveDetail > 0.001)
+    {
+        const float2 waveWarp = WaterWaveWarp(input.worldPos.xz, waterWaveWarpAmount,
+                                              waterWaveWarpFrequency, pixelWorld);
+        const WaterWaveParams waveParams = FreshWaveParams(pixelWorld, waveWarp);
+        const float  seaEps = max(0.05, pixelWorld * 1.5);
+        const float3 waveN  = WaterWaveNormal(input.worldPos.xz, waveTime, seaEps, waveParams, waveH0);
+        N       = normalize(lerp(gridN, waveN, 0.5 * edgeBlend * waveDetail));
+        waveH0 *= waveDetail; // foam crest pulse must fade with the waves that drive it
+    }
 
     // ── Ambient ───────────────────────────────────────────────────────────────
     // Sky-lit factor, NOT radiance — same latent bug as oceanCDLOD_PS.hlsl (see the long comment
@@ -160,13 +175,22 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
 
     // Screen-space reflection of the banks, buildings and trees around the water body.
     // Misses fall back to the sky above.
+    //
+    // PERF: gated by VIEW distance (waterSSRFadeDistance), not just by ssrSteps. The march is the
+    // single most expensive branch in this shader — stepCount projections plus a depth fetch each,
+    // then 4 refine iterations — and it buys nothing on water that is a few pixels tall at the
+    // other end of the lake: the reflection there is fogged, sub-pixel, and already covered by the
+    // planar/probe fallback. 0 = no gate (previous behaviour).
+    const float ssrDistFade = (waterSSRFadeDistance > 0.0)
+        ? 1.0 - smoothstep(waterSSRFadeDistance * 0.7, waterSSRFadeDistance, dist)
+        : 1.0;
     [branch]
-    if (waterSSRSteps > 0)
+    if (waterSSRSteps > 0 && ssrDistFade > 0.001)
     {
         WaterSSRResult ssr = WaterScreenSpaceReflection(
             input.worldPos, R, input.pos.xy,
             waterSSRMaxDistance, waterSSRThickness, (uint)waterSSRSteps);
-        reflected = lerp(reflected, ssr.color, ssr.confidence);
+        reflected = lerp(reflected, ssr.color, ssr.confidence * ssrDistFade);
     }
 
     // Planar reflection, applied last so it wins over SSR. The reflection plane is the OCEAN
@@ -174,11 +198,21 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
     // by how far this pixel's surface is from that plane (planeTolerance) — an off-plane planar
     // sample is geometrically wrong, not merely imprecise. Lakes near sea level get the full
     // mirror; a mountain river falls back to SSR + sky.
+    //
+    // DISTANCE LOD, identical model to the ocean (see oceanCDLOD_PS): the mip read ramps up to
+    // waterPlanarMaxLod because a far pixel's reflection is an average over many square metres of
+    // the mirrored scene, and the sample is dropped completely at waterPlanarFadeDistance.
+    const float planarDistFade = (waterPlanarFadeDistance > 0.0)
+        ? 1.0 - smoothstep(waterPlanarFadeDistance * 0.75, waterPlanarFadeDistance, dist)
+        : 1.0;
     [branch]
-    if (waterPlanarStrength > 0.001)
+    if (waterPlanarStrength > 0.001 && planarDistFade > 0.001)
     {
-        const float4 planar = WaterPlanarReflection(input.worldPos, N, waterPlanarDistortion, 4.0);
-        reflected = lerp(reflected, planar.rgb, planar.a * waterPlanarStrength);
+        const float planarLod = (waterPlanarFadeDistance > 0.0)
+            ? waterPlanarMaxLod * saturate(dist / waterPlanarFadeDistance)
+            : 0.0;
+        const float4 planar = WaterPlanarReflection(input.worldPos, N, waterPlanarDistortion, 4.0, planarLod);
+        reflected = lerp(reflected, planar.rgb, planar.a * waterPlanarStrength * planarDistFade);
     }
 
     float sunDiff  = pow(saturate(dot(N, sunDir)  * 0.4 + 0.6), 80.0) * shadowTerm;
@@ -208,23 +242,29 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
                   * waterSpecularStrength * 0.25 * specDistFade;
 
     // ── Shore foam — осветляет мелководные края ──────────────────────────────
+    // PERF: two FBM evaluations (5 gradient-noise taps, each 4 sin-hashes) for a detail that is
+    // sub-pixel past a couple of hundred metres — gated on view distance the same way SSR is.
+    // The crest pulse now reuses waveH0 from WaterWaveNormal instead of running a FOURTH octave
+    // chain for the same value.
     static const float SHORE_FADE_WIDTH = 0.5; // м — плавный вход у берега
     float foamDepthFade = saturate(1.0 - ppDepth / max(foamThreshold, 0.001));
+    const float foamDistFade = (waterFoamFadeDistance > 0.0)
+        ? 1.0 - smoothstep(waterFoamFadeDistance * 0.75, waterFoamFadeDistance, dist)
+        : 1.0;
     float foamAmt = 0.0;
     [branch]
-    if (foamDepthFade > 0.001 && foamIntensity > 0.001)
+    if (foamDepthFade > 0.001 && foamIntensity > 0.001 && foamDistFade > 0.001)
     {
         float2 worldXZ   = input.worldPos.xz;
         float  ft        = time * 0.35;
         float  noiseA    = fbm(worldXZ * 0.20 + float2( ft,        ft * 0.55), 3);
         float  noiseB    = fbm(worldXZ * 0.45 + float2(-ft * 0.70, ft * 0.30), 2);
         float  foamNoise = saturate(noiseA * 0.55 + noiseB * 0.45 + 0.25);
-        float  waveH     = WaterWaveHeight(worldXZ, waveTime, waveParams);
-        float  wavePulse = smoothstep(0.0, WTR_HEIGHT * 0.6, waveH);
+        float  wavePulse = smoothstep(0.0, WTR_HEIGHT * 0.6, waveH0);
         float  edgeSharp = smoothstep(0.0, 0.7, foamDepthFade)
                          * (1.0 + input.depthGradient * 2.0);
         foamAmt = saturate((foamNoise * 0.65 + wavePulse * 0.35) * edgeSharp)
-                * foamIntensity;
+                * foamIntensity * foamDistFade;
         finalColor = lerp(finalColor, float3(0.94, 0.97, 1.0), foamAmt * 0.55);
     }
 
@@ -331,7 +371,9 @@ float4 main(WaterPSInput input) : SV_TARGET
     // ── Fog (applied once on the blended result) ──────────────────────────────
     float3 V    = input.GetViewDir();
     float  dist = input.GetDistance();
-    half4  fogPart = GetFog(dist, GetCamera().position, V);
+    // -V: GetFog wants the RAY direction (camera -> point), like ApplyFog passes it. GetViewDir()
+    // is point -> camera, so the un-negated V used to sample the sky/inscattering on the wrong side.
+    half4  fogPart = GetFog(dist, GetCamera().position, -V);
     surf.rgb = lerp(surf.rgb, fogPart.rgb, fogPart.a);
 
     return saturateMediump(surf);

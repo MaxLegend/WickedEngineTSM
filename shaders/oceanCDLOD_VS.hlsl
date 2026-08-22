@@ -68,8 +68,11 @@ OceanPixelInput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceI
     // --- UV for wave texture: map world XZ to [0,1] across ocean coverage ---
     float2 uv = saturate((morphedXZ - oceanWorldMin) / float2(oceanWorldSizeX, oceanWorldSizeZ));
 
-    // --- Static terrain depth (use oceanLevelY, NOT displaced Y) ---
-    float waterDepth = oceanMaxVisibleDepth;
+    // --- Terrain lookup ---
+    // Only tUV / inTerrain are produced here. The water depth itself is NOT computed: the PS
+    // re-samples the heightmap per pixel anyway (interpolating it per vertex gave a visibly
+    // stair-stepped shoreline), so the vertex-side depth was dead — and with it the extra
+    // heightmap fetch, which sampled the exact same texel the depthGradient block reads below.
     float2 tUV = float2(0, 0);
     bool   inTerrain = false;
     [branch]
@@ -79,34 +82,19 @@ OceanPixelInput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceI
             (morphedXZ.x - terrainOriginX) * terrainInvSizeX,
             (morphedXZ.y - terrainOriginZ) * terrainInvSizeZ);
         inTerrain = all(saturate(tUV) == tUV);
-        [branch]
-        if (inTerrain)
-        {
-            float enc      = bindless_textures_float[descriptor_index(oceanTerrainHeightmapIndex)]
-                .SampleLevel(sampler_linear_clamp, tUV, 0);
-            float terrainY = terrainYMin + enc * terrainYRange;
-            waterDepth     = clamp(oceanLevelY - terrainY, 0.0, oceanMaxVisibleDepth);
-        }
     }
 
-    // Depth-based wave scale: waves absent in <2m
-    float shallowFade = saturate(waterDepth / 2.0);
-
-    // --- Wave displacement + normal (precomputed in oceanWaveCS) ---
-    float3 waveNormal = float3(0, 1, 0);
-    float  waveHeight = 0.0;
+    // --- Wave displacement (precomputed in oceanCDLOD_WaveCS) ---
+    // Height only. The .yz normal in the wave texture is deliberately ignored: the PS shades
+    // with its own procedural Seascape normal, so decoding this one (plus the sqrt to rebuild
+    // .y) produced a value nothing ever consumed.
+    float waveHeight = 0.0;
     [branch]
     if (oceanWaveTexIndex >= 0)
     {
-        half4 waveData = bindless_textures_half4[descriptor_index(oceanWaveTexIndex)]
-            .SampleLevel(sampler_linear_clamp, uv, 0);
-
-        waveHeight = (float)waveData.x; // shallowFade already baked in by CS
-
-        float nx = (float)waveData.y;
-        float nz = (float)waveData.z;
-        float ny = sqrt(max(0.0, 1.0 - nx * nx - nz * nz));
-        waveNormal = float3(nx, ny, nz);
+        // .x = displacement, shallow-water fade already baked in by the CS.
+        waveHeight = (float)bindless_textures_half4[descriptor_index(oceanWaveTexIndex)]
+            .SampleLevel(sampler_linear_clamp, uv, 0).x;
     }
 
     float3 worldPos = float3(morphedXZ.x, oceanLevelY + waveHeight, morphedXZ.y);
@@ -131,9 +119,6 @@ OceanPixelInput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceI
     output.pos           = mul(GetCamera().view_projection, float4(worldPos, 1.0));
     output.worldPos      = worldPos;
     output.uv            = uv;
-    output.flowUV        = uv * 4.0;
-    output.waterDepth    = waterDepth;
-    output.normal        = waveNormal;
     output.depthGradient = depthGradient;
 
     return output;

@@ -118,6 +118,39 @@ struct alignas(16) ShaderScene
 	};
 	CDLODGround cdlod_ground;
 
+	// HORIZON_HAZE (socrep): parameters of the custom aerial-perspective haze that replaces the
+	// engine's distance fog (socrepHazeHF.hlsli, entered from fogHF's GetFog). Lives HERE, not on
+	// the WeatherComponent, because everything the game writes into scene.weather is overwritten
+	// from weathers[0] before this CB is packed — that is exactly why the stock fog rendered black.
+	// inv_range <= 0 disables the haze and restores the stock fog path.
+	struct alignas(16) HorizonHaze
+	{
+		float start;			// metres: fully clear closer than this
+		float inv_range;		// 1 / (end - start); <= 0 = haze off (stock fog)
+		float density;			// ramp steepness (raw coverage at `end` = 1 - 2^-density)
+		float max_opacity;		// hard cap on coverage (< 1 keeps far terrain readable)
+
+		float3 color;			// CPU fallback / tint used when the sky-view LUT is unavailable
+		float norm;				// 1 / (1 - 2^-density): makes coverage reach EXACTLY 1 at `end`
+	};
+	HorizonHaze horizon_haze;
+
+	// RAIN_WETNESS (socrep): global rainfall wetness, published every frame by the game
+	// (wi::renderer::SetRainWetnessParams, fed by WeatherParticleSystem's smoothed wet level).
+	// Consumed through socrepWetnessHF.hlsli by EVERY surface shader — objects (buildings /
+	// vehicles / props / trees), roads and the CDLOD terrain — so a shower wets the whole city.
+	// Before this, wetness existed ONLY as the terrain wetmap texture, which is written purely
+	// from the water simulation + ocean, i.e. nothing outside rivers/lakes/shoreline ever got wet.
+	// amount <= 0 disables every consumer branch (early-out, zero cost when it is not raining).
+	struct alignas(16) RainWetness
+	{
+		float amount;			// 0..1 smoothed wetness level (0 = fully dry)
+		float up_bias;			// 0..1: how much DRIER a vertical surface stays vs. a horizontal one
+		float darken;			// albedo multiplier at full wetness (0.35 = darkened to 35%)
+		float gloss;			// 0..1 strength of the roughness drop (1 = mirror-wet)
+	};
+	RainWetness rain_wetness;
+
 	ShaderTerrain terrain;
 
 	ShaderVoxelGrid voxelgrid;
@@ -168,6 +201,30 @@ enum TEXTURESLOT
 
 	TEXTURESLOT_COUNT
 };
+
+// Largest lod chain a sparse virtual texture can have, i.e. the size of the per-lod scratch arrays
+// in virtualTextureTileAllocateCS / virtualTextureTileRequestsCS / virtualTextureResidencyUpdateCS
+// and of VirtualTextureResidencyUpdateCB::residencyTextureRW_mips. lodCount = log2(tiles per side)
+// + 1 packed level, so 13 covers up to 4096 tiles/side (a 1048576-texel virtual image) — far past
+// what the page-buffer bookkeeping can carry, which is the real practical limit.
+// Was an implicit 10 (hard-coded array sizes + a "lod >= 9" early-out), capping the virtual image
+// at 256 tiles/side = 65536 texels.
+static const uint SVT_MAX_LOD_COUNT = 13;
+
+// Allocation-request packing, shared by the shader that writes it (virtualTextureTileAllocateCS)
+// and the CPU that reads it back (wiTerrain / SurfaceTerrain). x,y are VIRTUAL tile coordinates
+// at the requested lod: 12 bits each (4096 tiles/side), lod in the low byte. The previous layout
+// spent 8 bits per axis and left the low byte unused, which is what pinned the virtual image —
+// and therefore the terrain's texel density — at 256 tiles/side.
+// Macros, not functions: this header is compiled as both HLSL and C++, and a macro needs no
+// linkage rules, no `uint` typedef and no inline-function support on either side.
+#define SVT_ALLOCATION_XY_MASK 0xFFFu
+#define SVT_MAX_TILES_PER_SIDE 4096u
+#define SVT_PackAllocationRequest(x, y, lod) \
+	(((( x ) & SVT_ALLOCATION_XY_MASK) << 20u) | ((( y ) & SVT_ALLOCATION_XY_MASK) << 8u) | (( lod ) & 0xFFu))
+#define SVT_UnpackAllocationX(request)   ((( request ) >> 20u) & SVT_ALLOCATION_XY_MASK)
+#define SVT_UnpackAllocationY(request)   ((( request ) >> 8u) & SVT_ALLOCATION_XY_MASK)
+#define SVT_UnpackAllocationLod(request) (( request ) & 0xFFu)
 
 static const float SVT_MIP_BIAS = 0.0f;
 static const uint SVT_TILE_SIZE = 256u;
@@ -1763,7 +1820,11 @@ struct VirtualTextureResidencyUpdateCB
 	uint height;
 	int pageBufferRO;
 
-	int4 residencyTextureRW_mips[9]; // because this can be indexed in shader, this structure cannot be push constant, it has to be constant buffer!
+	// One UAV descriptor per residency-map mip. Sized by SVT_MAX_LOD_COUNT (was a hard 9, which
+	// silently capped the virtual image at 256 tiles/side together with the shader-side arrays).
+	// Because this is indexed in the shader, the struct cannot be a push constant — it must stay
+	// a constant buffer.
+	int4 residencyTextureRW_mips[SVT_MAX_LOD_COUNT];
 };
 struct VirtualTextureTileAllocatePush
 {

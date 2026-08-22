@@ -28,5 +28,9 @@ CBUFFER(CDLODWetmapCB, CBSLOT_RENDERER_MISC)
 	float   waveAmplitude;    // max wave displacement for shore splash zone
     float   terrainYMin;
     float   terrainYRange;
+    // RAIN (socrep): global rainfall wetness floor [0..1] — the SAME smoothed level that objects
+    // and roads read from ShaderScene::rain_wetness. Rain wets the whole terrain, not only the
+    // cells the water sim covers, so ground / roads / buildings all darken together.
+    float   rainWetness;
 };
 #endif
