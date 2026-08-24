@@ -241,6 +241,31 @@ static const uint2 SVT_PACKED_MIP_OFFSETS[SVT_PACKED_MIP_COUNT] = {
 	uint2(SVT_TILE_SIZE / 2 + SVT_TILE_BORDER * 2 + SVT_TILE_SIZE / 16 + SVT_TILE_BORDER * 2 + SVT_TILE_SIZE / 32 + SVT_TILE_BORDER * 2, SVT_TILE_SIZE / 4 + SVT_TILE_BORDER * 2),
 };
 
+// VSM — VIRTUAL SHADOW MAPS (socrep). Same virtual-texture shape as the SVT block above, but the
+// "tile" holds rasterized DEPTH instead of a baked material, and the virtual image is a clipmap of
+// the sun's light space rather than a single texture. Sampled from shadowHF::vsm_shadow_directional,
+// filled by wi::renderer::DrawVirtualShadowMaps. CPU-side policy lives in wiVirtualShadowMap.h,
+// which static_asserts against every constant here.
+//	page   = the cached unit; one ortho depth render, one viewport in the physical pool
+//	level  = one clipmap ring; texel size doubles per level, so level i covers 2^i x level 0
+//	border = padding so a whole PCF kernel stays inside one page (mirrors SVT_TILE_BORDER, and is
+//	         the reason the page table is resolved ONCE per pixel instead of once per PCF sample)
+static const uint VSM_PAGE_SIZE = 128u;
+static const uint VSM_PAGE_BORDER = 4u;
+static const uint VSM_PAGE_SIZE_PADDED = VSM_PAGE_SIZE + VSM_PAGE_BORDER * 2; // 136
+// Pages per side of ONE clipmap level, i.e. the virtual level is 32 * 128 = 4096 texels square.
+static const uint VSM_PAGES_PER_LEVEL_SIDE = 32u;
+static const uint VSM_LEVEL_RESOLUTION = VSM_PAGES_PER_LEVEL_SIDE * VSM_PAGE_SIZE; // 4096
+// Upper bound on clipmap levels; the live count is FrameCB.vsm.level_count.
+static const uint VSM_MAX_LEVELS = 8u;
+// Page table entry: physical page slot XY + a validity bit. 0 = not resident -> the sampler falls
+// back to the cascade path, which is why "no page" can never render as a black or white hole.
+#define VSM_PAGE_VALID_BIT 0x1000000u
+#define VSM_PackPage(sx, sy) (VSM_PAGE_VALID_BIT | (((sx) & 0xFFFu)) | (((sy) & 0xFFFu) << 12u))
+#define VSM_UnpackPageX(e) ((e) & 0xFFFu)
+#define VSM_UnpackPageY(e) (((e) >> 12u) & 0xFFFu)
+#define VSM_IsPageValid(e) (((e) & VSM_PAGE_VALID_BIT) != 0u)
+
 #ifndef __cplusplus
 #ifdef TEXTURE_SLOT_NONUNIFORM
 #define UniformTextureSlot(x) NonUniformResourceIndex(descriptor_index(x))
@@ -1300,6 +1325,44 @@ enum FRAME_OPTIONS
 
 // ---------- Common Constant buffers: -----------------
 
+// VSM (socrep) — everything shadowHF::vsm_shadow_directional needs to turn a world position into a
+// depth sample. Lives in FrameCB (not ShaderScene) because it is per-frame shadow state, next to the
+// shadow-atlas fields it stands in for. enabled == 0 leaves every consumer on the cascade path.
+struct alignas(16) ShaderVSM
+{
+	float4x4	light_view;			// world -> light space (rotation only, eye at origin)
+
+	// Typed R32_UINT buffer SRV, level-major:
+	//   index = level * VSM_PAGES_PER_LEVEL_SIDE^2 + py * VSM_PAGES_PER_LEVEL_SIDE + px
+	// A buffer, not a texture: GraphicsDevice offers UpdateBuffer but no UpdateTexture, and the
+	// CPU rewrites this whole (20 KB) table every frame.
+	int			buffer_pagetable;
+	int			texture_pool;		// Texture2D depth SRV (the physical page pool)
+	uint		level_count;		// live clipmap levels, <= VSM_MAX_LEVELS
+	uint		enabled;			// 0 = cascade path, 1 = VSM path
+
+	float2		pool_texel_rcp;		// 1 / pool texture dimensions
+	float		filter_radius;		// PCF spread in TEXELS (kept <= VSM_PAGE_BORDER so the kernel stays in-page)
+	float		depth_bias;			// receiver-side bias, in METRES along the light axis
+
+	// View distance (metres) up to which clipmap level 0 is used; level i serves out to
+	// level0_distance * 2^i. The receiver picks its level from this, NOT from "the finest level
+	// whose window contains me" — that older rule made level 0 own every page inside its whole
+	// window and oversubscribed the page pool several times over. The CPU request pass applies the
+	// identical formula, and the two MUST agree.
+	float		level0_distance;
+	float3		vsm_padding;
+
+	// Per level: xy = light-space XY of the level window's lower corner, z = 1 / texel size (texels
+	// per metre), w = the level's world extent (metres) so the shader can fade at the ring edge.
+	float4		level_origin[VSM_MAX_LEVELS];
+	// Per level, reversed Z exactly as the page's ortho projection was built:
+	//   x = the light-space Z that maps to depth 0 (the far side, away from the sun)
+	//   y = 1 / (x - z_at_depth_1)
+	//   depth = (x - lsZ) * y
+	float4		level_depth[VSM_MAX_LEVELS];
+};
+
 struct alignas(16) FrameCB
 {
 	uint		options;					// wi::renderer bool options packed into bitmask (OPTION_BIT_ values)
@@ -1350,6 +1413,8 @@ struct alignas(16) FrameCB
 	float4		rain_blocker_mad_prev;
 	float4x4	rain_blocker_matrix_prev;
 	float4x4	rain_blocker_matrix_inverse_prev;
+
+	ShaderVSM	vsm;
 
 	ShaderScene scene;
 

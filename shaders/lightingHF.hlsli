@@ -101,6 +101,27 @@ inline void light_directional(in ShaderEntity light, in Surface surface, inout L
 		if ((GetFrame().options & OPTION_BIT_RAYTRACED_SHADOWS) == 0 || GetCamera().texture_rtshadow_index < 0 || (GetCamera().options & SHADERCAMERA_OPTION_USE_SHADOW_MASK) == 0)
 #endif // SHADOW_MASK_ENABLED
 		{
+			// VSM (socrep): when virtual shadow maps are the active technique, a resident page
+			// answers the shadow query outright. vsm_shadow_directional returns false whenever no
+			// page covers this pixel yet (cold cache, budget-starved frame, outside every clipmap
+			// window) — the cascade loop below then runs unchanged, which is what keeps a warming
+			// cache looking merely coarse instead of leaving holes.
+			bool vsm_resolved = false;
+			half3 vsm_shadow = 1;
+			[branch]
+			if (GetFrame().vsm.enabled != 0)
+			{
+				vsm_resolved = vsm_shadow_directional(surface.P, (float)surface_to_light.NdotL, vsm_shadow);
+			}
+
+			[branch]
+			if (vsm_resolved)
+			{
+				light_color *= vsm_shadow;
+				shadow_track *= vsm_shadow;
+			}
+			else
+			{
 			// Loop through cascades from closest (smallest) to furthest (largest)
 			// Slope-scaled receiver bias: prevents shadow acne on terrain at low/grazing sun angles.
 			// Formula: bias = 0.002 / NdotL, clamped to [0.002, 0.025].
@@ -162,6 +183,7 @@ inline void light_directional(in ShaderEntity light, in Surface surface, inout L
 #endif // CASCADE_DITHERING
 				}
 			}
+			} // else: cascade path (VSM disabled, or no resident page covered this pixel)
 		}
 
 		// Publish BEFORE the early-out: a fully shadowed pixel is exactly the case consumers

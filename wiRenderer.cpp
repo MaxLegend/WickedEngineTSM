@@ -23,6 +23,7 @@
 #include "wiVoxelGrid.h"
 #include "wiPathQuery.h"
 #include "wiTrailRenderer.h"
+#include "wiVirtualShadowMap.h" // MODIFY (socrep): VSM
 
 #include "wiGlobalDebug.h"
 
@@ -162,6 +163,53 @@ Texture shadowMapAtlas;
 Texture shadowMapAtlas_Transparent;
 int max_shadow_resolution_2D = 1024;
 int max_shadow_resolution_cube = 256;
+
+// MODIFY (socrep): VIRTUAL SHADOW MAPS. Alternative technique for the sun, selected in Graphics
+// Settings instead of the cascade atlas above. CPU policy (clipmap windows, residency, LRU,
+// invalidation, budget) lives in wi::vsm::VirtualShadowMap; these are the GPU resources it drives.
+//	vsmPagePool  — D16 depth atlas of VSM_PAGE_SIZE_PADDED-sized pages; THE cache
+//	vsmPageTable — R32_UINT, levels side by side; virtual page -> physical page slot
+// When VSM is on, DrawShadowmaps skips the directional light entirely and the sun's cascade array
+// is reduced to a single fallback cascade (see UpdatePerFrameData) that covers pixels whose page
+// is not resident yet, plus the volumetrics / rain-blocker consumers that still expect cascades.
+wi::vsm::VirtualShadowMap vsmState;
+Texture vsmPagePool;
+GPUBuffer vsmPageTable;
+bool VSM_ENABLED = false;
+bool vsm_resources_dirty = true;
+// True only when UpdateVirtualShadowMaps ran to completion this frame (VSM on, a shadow-casting sun
+// exists, resources valid). DrawVirtualShadowMaps checks it so it can never act on a render list or
+// caster set left over from a previous frame — e.g. after the sun stops casting.
+bool vsm_active_this_frame = false;
+uint32_t vsm_frame_counter = 0;
+XMFLOAT4X4 vsm_light_view = {};
+XMFLOAT3 vsm_light_direction = XMFLOAT3(0, -1, 0);
+// Every shadow-casting object's LIGHT-SPACE XY rectangle, rebuilt once per frame by
+// UpdateVirtualShadowMaps and consumed by DrawVirtualShadowMaps. A shadow is a projection along the
+// light axis, so this rectangle is exactly the set of pages the object can write to — page/caster
+// matching is then a 4-comparison rectangle overlap rather than a frustum test.
+wi::vector<XMFLOAT4> vsm_caster_rects;
+wi::vector<uint32_t> vsm_caster_objects;
+
+// Automatic caster tracking. The previous frame's rectangle per casting entity; anything that
+// appears, moves, resizes or disappears invalidates both its old and its new footprint. This is
+// what makes "place a building and its shadow is there in the same frame" work without every
+// gameplay system having to remember to call InvalidateShadowRegion.
+struct VSMCasterEntry
+{
+	// WORLD space, deliberately. An earlier version cached the LIGHT-SPACE rectangle and compared
+	// that, which silently defeated the whole cache: light space rotates with the sun, so every
+	// caster's rectangle changed every frame and every caster invalidated its pages every frame,
+	// however still it was standing. "Did this object move" has to be asked in a frame of reference
+	// that does not itself move.
+	XMFLOAT3 world_min = XMFLOAT3(0, 0, 0);
+	XMFLOAT3 world_max = XMFLOAT3(0, 0, 0);
+	uint32_t frame = 0;
+};
+wi::unordered_map<Entity, VSMCasterEntry> vsm_caster_cache;
+// Movement below this (metres, per AABB corner) is not worth a page redraw: it is under a quarter
+// of a level-0 shadow texel, and it absorbs the last-bit float noise of AABB recomputation.
+constexpr float VSM_CASTER_MOVE_EPSILON = 0.01f;
 
 GPUBuffer indirectDebugStatsReadback[GraphicsDevice::GetBufferCount()];
 bool indirectDebugStatsReadback_available[GraphicsDevice::GetBufferCount()] = {};
@@ -700,6 +748,7 @@ PipelineState PSO_copyStencilBit_MSAA[8];
 PipelineState PSO_extractStencilBit[8];
 PipelineState PSO_waveeffect;
 PipelineState PSO_mesh_blend_resolve;
+PipelineState PSO_vsm_pageclear; // MODIFY (socrep): VSM page pool clear (depth-only, viewport per instance)
 
 RaytracingPipelineState RTPSO_reflection;
 
@@ -922,6 +971,7 @@ void LoadShaders()
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::VS, shaders[VSTYPE_LENSFLARE], "lensFlareVS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::VS, shaders[VSTYPE_DDGI_DEBUG], "ddgi_debugVS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::VS, shaders[VSTYPE_SCREEN], "screenVS.cso"); });
+	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::VS, shaders[VSTYPE_VSM_PAGECLEAR], "vsm_pageclearVS.cso"); }); // MODIFY (socrep): VSM
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::VS, shaders[VSTYPE_PAINTDECAL], "paintdecalVS.cso"); });
 
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::VS, shaders[VSTYPE_ENVMAP], "envMapVS.cso"); });
@@ -1588,6 +1638,18 @@ void LoadShaders()
 		desc.rs = &rasterizers[RSTYPE_DOUBLESIDED];
 		desc.dss = &depthStencils[DSSTYPE_DEPTHDISABLED];
 		device->CreatePipelineState(&desc, &PSO_mesh_blend_resolve);
+	});
+	// MODIFY (socrep): VSM page clear. Depth-only (no PS), writes z = 0 (reverse-Z far) with
+	// ALWAYS, one full-viewport triangle per instance routed to viewport = SV_InstanceID, so an
+	// entire batch of page viewports is cleared by a single draw before they are refilled.
+	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) {
+		PipelineStateDesc desc;
+		desc.vs = &shaders[VSTYPE_VSM_PAGECLEAR];
+		desc.ps = nullptr;
+		desc.bs = &blendStates[BSTYPE_OPAQUE];
+		desc.rs = &rasterizers[RSTYPE_DOUBLESIDED];
+		desc.dss = &depthStencils[DSSTYPE_WRITEONLY];
+		device->CreatePipelineState(&desc, &PSO_vsm_pageclear);
 	});
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) {
 		PipelineStateDesc desc;
@@ -4231,6 +4293,319 @@ void UpdateVisibility(Visibility& vis)
 
 	wi::profiler::EndRange(range); // Frustum Culling
 }
+// MODIFY (socrep): VIRTUAL SHADOW MAPS — GPU resources and the per-frame CPU pass.
+//
+// (Re)creates the physical page pool and the page-table buffer whenever the clipmap layout or the
+// pool size changes. Both are plain resources: the pool is an ordinary depth atlas (D3D12 has no
+// reserved/tiled depth-stencil resources, and none are needed — the page table provides the
+// indirection that sparse memory would otherwise provide), and the table is a typed buffer because
+// GraphicsDevice exposes UpdateBuffer but no UpdateTexture.
+void EnsureVirtualShadowMapResources()
+{
+	const uint32_t pool_side = vsmState.GetPoolPagesPerSide();
+	const uint32_t pool_dim = pool_side * VSM_PAGE_SIZE_PADDED;
+	const uint32_t table_count = VSM_PAGES_PER_LEVEL_SIDE * VSM_PAGES_PER_LEVEL_SIDE * vsmState.GetLevelCount();
+	const uint64_t table_size = uint64_t(table_count) * sizeof(uint32_t);
+
+	if (!vsm_resources_dirty &&
+		vsmPagePool.IsValid() && vsmPagePool.desc.width == pool_dim &&
+		vsmPageTable.IsValid() && vsmPageTable.desc.size == table_size)
+		return;
+
+	// The previous pool may still be referenced by in-flight frames, and every cached page in it is
+	// about to become meaningless anyway.
+	device->WaitForGPU();
+
+	TextureDesc desc;
+	desc.width = pool_dim;
+	desc.height = pool_dim;
+	// D32, not the D16 the cascade atlas uses. Every clipmap level shares ONE world-anchored depth
+	// range (that is what makes a page cacheable at all — see wiVirtualShadowMap.h), and that range
+	// spans the whole world along the light axis. At 16 bits it would quantize to ~9 cm and put
+	// acne back everywhere; at 32 bits the same range resolves to well under a millimetre.
+	desc.format = Format::D32_FLOAT;
+	desc.bind_flags = BindFlag::DEPTH_STENCIL | BindFlag::SHADER_RESOURCE;
+	desc.layout = ResourceState::SHADER_RESOURCE;
+	desc.misc_flags = ResourceMiscFlag::TEXTURE_COMPATIBLE_COMPRESSION;
+	device->CreateTexture(&desc, nullptr, &vsmPagePool);
+	device->SetName(&vsmPagePool, "vsmPagePool");
+
+	GPUBufferDesc bd;
+	bd.bind_flags = BindFlag::SHADER_RESOURCE;
+	bd.format = Format::R32_UINT;
+	bd.stride = GetFormatStride(bd.format);
+	bd.size = table_size;
+	device->CreateBuffer(&bd, nullptr, &vsmPageTable);
+	device->SetName(&vsmPageTable, "vsmPageTable");
+
+	vsmState.Reset();          // pool contents are gone with the old texture
+	vsm_caster_cache.clear();  // and so is the "what did each caster look like last frame" history
+	vsm_resources_dirty = false;
+
+	const uint64_t pool_bytes = uint64_t(pool_dim) * uint64_t(pool_dim) * uint64_t(GetFormatStride(desc.format));
+	// The format + MB doubles as a build fingerprint: a D16 / ~38 MB pool here means an older build
+	// is running, from before the depth range was world-anchored.
+	wi::backlog::post("[VSM::EnsureVirtualShadowMapResources] pool " + std::to_string(pool_dim) + "x" +
+		std::to_string(pool_dim) + " D32_FLOAT (" + std::to_string(pool_side * pool_side) + " pages, " +
+		std::to_string(pool_bytes / (1024ull * 1024ull)) + " MB), page table " + std::to_string(table_count) +
+		" entries", wi::backlog::LogLevel::Success);
+}
+
+// Per-frame CPU pass: pick the sun, rebuild the clipmap windows, decide residency and the render
+// list, and publish everything shadowHF::vsm_shadow_directional needs into FrameCB.
+// Issues no draws — DrawVirtualShadowMaps consumes the render list this produces.
+void UpdateVirtualShadowMaps(const Visibility& vis, FrameCB& frameCB)
+{
+	frameCB.vsm = {};
+	frameCB.vsm.enabled = 0;
+	frameCB.vsm.buffer_pagetable = -1;
+	frameCB.vsm.texture_pool = -1;
+	vsm_active_this_frame = false;
+
+	// One-shot, UNCONDITIONAL trace of why the VSM path is or is not running. Nothing else answers
+	// "is this code even reaching me" without depending on a logging switch that might not be set
+	// in the binary actually running — which is exactly how a stale prebuilt engine lib once
+	// presented as "the feature is broken".
+	static int s_lastReason = -2;
+	auto trace_state = [](int reason, const char* text)
+	{
+		if (s_lastReason == reason)
+			return;
+		s_lastReason = reason;
+		wi::backlog::post(std::string("[VSM] ") + text, wi::backlog::LogLevel::Success);
+	};
+
+	if (!VSM_ENABLED || !IsShadowsEnabled() || IsWireRender())
+	{
+		trace_state(0, "inactive (technique is Cascaded, shadows off, or wireframe)");
+		return;
+	}
+	if (vis.scene == nullptr || vis.camera == nullptr)
+	{
+		trace_state(1, "inactive (no scene / no camera)");
+		return;
+	}
+
+	// Single shadow-casting directional light, same filter DrawShadowmaps applies. This project has
+	// one sun; the moon is explicitly non-casting.
+	const LightComponent* sun = nullptr;
+	for (uint32_t lightIndex : vis.visibleLights)
+	{
+		const LightComponent& light = vis.scene->lights[lightIndex];
+		if (light.GetType() != LightComponent::DIRECTIONAL || light.IsInactive())
+			continue;
+		if (!light.IsCastingShadow() || light.IsStatic())
+			continue;
+		sun = &light;
+		break;
+	}
+	if (sun == nullptr)
+	{
+		trace_state(2, "inactive (no shadow-casting directional light in the visible set)");
+		return;
+	}
+
+	EnsureVirtualShadowMapResources();
+	if (!vsmPagePool.IsValid() || !vsmPageTable.IsValid())
+	{
+		trace_state(3, "inactive (page pool / page table not allocated)");
+		return;
+	}
+	trace_state(4, "ACTIVE - sun found, pool ready, clipmap updating");
+
+	// Light space, same rotation as CreateDirLightShadowCams — but with the eye at the WORLD ANCHOR
+	// rather than the origin. That single choice is what makes the depth encoding independent of
+	// the sun: light-space Z becomes dot(P - anchor, lightDirection), which stays inside [-R, +R]
+	// whichever way the sun points, so the range never has to be recentred and the cache never has
+	// to be thrown away as the day advances. The anchor is hysteresis-committed and snapped, so the
+	// page grid it also anchors is just as stable. See VirtualShadowMap::UpdateWorldAnchor.
+	// World bounds drive the anchor, the shared depth range and the page distance solve.
+	// scene.bounds alone is NOT enough: the CDLOD terrain has no ObjectComponent, so the single
+	// largest shadow caster in the game is missing from it. Merge in the terrain extents the game
+	// already publishes. Must come first — the light view is built around the anchor derived here.
+	AABB world_bounds = vis.scene->bounds;
+	{
+		const CDLODGroundParams& ground = GetCDLODGroundParams();
+		if (ground.heightmap >= 0 && ground.world_size.x > 0 && ground.world_size.y > 0)
+		{
+			const AABB terrain_bounds(
+				XMFLOAT3(ground.world_min.x, ground.height_min, ground.world_min.y),
+				XMFLOAT3(ground.world_min.x + ground.world_size.x, ground.height_max, ground.world_min.y + ground.world_size.y));
+			world_bounds = AABB::Merge(world_bounds, terrain_bounds);
+		}
+		// An empty scene leaves AABB default-constructed (min = +FLT_MAX, max = lowest), which would
+		// poison the depth range for every page. Substitute something finite.
+		if (!(world_bounds._min.x <= world_bounds._max.x) ||
+			!(world_bounds._min.y <= world_bounds._max.y) ||
+			!(world_bounds._min.z <= world_bounds._max.z))
+		{
+			world_bounds = AABB(XMFLOAT3(-1000, -1000, -1000), XMFLOAT3(1000, 1000, 1000));
+		}
+	}
+
+	const XMFLOAT3 anchor = vsmState.UpdateWorldAnchor(world_bounds);
+
+	const XMMATRIX lightRotation = XMMatrixRotationQuaternion(XMLoadFloat4(&sun->rotation));
+	const XMVECTOR to = XMVector3TransformNormal(XMVectorSet(0.0f, -1.0f, 0.0f, 0.0f), lightRotation);
+	const XMVECTOR up = XMVector3TransformNormal(XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f), lightRotation);
+	const XMMATRIX lightView = XMMatrixLookToLH(XMLoadFloat3(&anchor), to, up);
+
+	XMFLOAT3 light_dir;
+	XMStoreFloat3(&light_dir, XMVector3Normalize(to));
+
+	vsm_frame_counter++;
+	XMStoreFloat4x4(&vsm_light_view, lightView);
+	vsm_light_direction = light_dir;
+
+	// Shadow-caster set + automatic invalidation. Built here (before the page policy runs) so a
+	// caster that appeared or moved this frame dirties its pages in time to be rasterized in the
+	// SAME frame; DrawVirtualShadowMaps then reuses these rectangles for page/caster matching.
+	{
+		const XMVECTOR EYE = vis.camera->GetEye();
+		vsm_caster_rects.clear();
+		vsm_caster_objects.clear();
+
+		for (size_t i = 0; i < vis.scene->aabb_objects.size(); ++i)
+		{
+			const AABB& aabb = vis.scene->aabb_objects[i];
+			if ((aabb.layerMask & vis.layerMask) == 0)
+				continue;
+			if (i >= vis.scene->objects.GetCount())
+				continue;
+			const ObjectComponent& object = vis.scene->objects[i];
+			if (!object.IsRenderable() || !object.IsCastingShadow())
+				continue;
+			if (object.mesh_index >= vis.scene->meshes.GetCount())
+				continue;
+			if ((object.GetFilterMask() & FILTER_OPAQUE) == 0)
+				continue; // VSM v1 renders opaque casters only; transparent shadows stay on the cascade
+			const float distanceSq = wi::math::DistanceSquared(EYE, object.center);
+			if (distanceSq > sqr(object.draw_distance + object.radius))
+				continue;
+
+			const AABB ls = aabb.transform(lightView);
+			const XMFLOAT4 rect(ls._min.x, ls._min.y, ls._max.x, ls._max.y);
+			vsm_caster_rects.push_back(rect);
+			vsm_caster_objects.push_back((uint32_t)i);
+
+			const Entity entity = vis.scene->objects.GetEntity(i);
+			VSMCasterEntry& entry = vsm_caster_cache[entity];
+			if (entry.frame == 0)
+			{
+				// First sighting: whatever pages it covers now must be redrawn.
+				vsmState.InvalidateRectLightSpace(rect);
+			}
+			else
+			{
+				// Movement test in WORLD space — see VSMCasterEntry. Sun rotation must not read as
+				// object movement, or nothing is ever cacheable.
+				const bool moved =
+					std::abs(entry.world_min.x - aabb._min.x) > VSM_CASTER_MOVE_EPSILON ||
+					std::abs(entry.world_min.y - aabb._min.y) > VSM_CASTER_MOVE_EPSILON ||
+					std::abs(entry.world_min.z - aabb._min.z) > VSM_CASTER_MOVE_EPSILON ||
+					std::abs(entry.world_max.x - aabb._max.x) > VSM_CASTER_MOVE_EPSILON ||
+					std::abs(entry.world_max.y - aabb._max.y) > VSM_CASTER_MOVE_EPSILON ||
+					std::abs(entry.world_max.z - aabb._max.z) > VSM_CASTER_MOVE_EPSILON;
+				if (moved)
+				{
+					// Both the vacated and the newly covered pages are stale.
+					vsmState.InvalidateRegion(AABB(entry.world_min, entry.world_max));
+					vsmState.InvalidateRectLightSpace(rect);
+				}
+			}
+			entry.world_min = aabb._min;
+			entry.world_max = aabb._max;
+			entry.frame = vsm_frame_counter;
+		}
+
+		// Sweep: anything not seen this frame was destroyed, hidden or faded out — its old footprint
+		// still holds its shadow and must be redrawn.
+		for (auto it = vsm_caster_cache.begin(); it != vsm_caster_cache.end(); )
+		{
+			if (it->second.frame != vsm_frame_counter)
+			{
+				vsmState.InvalidateRegion(AABB(it->second.world_min, it->second.world_max));
+				it = vsm_caster_cache.erase(it);
+			}
+			else
+			{
+				++it;
+			}
+		}
+	}
+
+	// RECEIVER SLAB — the band of world heights the page selector may assume shadow RECEIVERS live
+	// in. Deliberately NOT world_bounds: that AABB is stretched by whatever else is in the scene
+	// (sky/ocean proxies, probes, tall helper geometry) and Update uses the slab only to work out
+	// how far away each page's ground could possibly be. A slab several kilometres thick makes every
+	// page's distance band span five clipmap levels instead of one or two, so the same patch of
+	// ground is allocated a page at five levels at once and the pool is oversubscribed several times
+	// over — which is what put `requested` above the 1024-page pool and started the eviction churn.
+	// Shadows are unaffected: casters are still gathered by light-space rectangle overlap, and a
+	// receiver outside the slab merely resolves to a coarser level.
+	AABB receiver_bounds = world_bounds;
+	{
+		const CDLODGroundParams& ground = GetCDLODGroundParams();
+		if (ground.heightmap >= 0)
+		{
+			// MEASURED relief, not the encoding range: [height_min, height_max] is how the 16-bit
+			// heightfield DECODES (-220..3120 m here) while the actual map occupies a few hundred
+			// metres of it. Using the encoding range would leave the slab as thick as the scene AABB
+			// and defeat the point of this block entirely.
+			const bool measured = ground.relief_max > ground.relief_min;
+			const float lo = measured ? ground.relief_min : ground.height_min;
+			const float hi = measured ? ground.relief_max : ground.height_max;
+			// Headroom above the terrain for what stands on it (buildings, cranes, bridges) and for
+			// sculpting done since the relief was last measured; a little below it for quarries.
+			constexpr float RECEIVER_ABOVE = 300.0f;
+			constexpr float RECEIVER_BELOW = 100.0f;
+			receiver_bounds._min.y = std::max(ground.height_min, lo - RECEIVER_BELOW);
+			receiver_bounds._max.y = std::min(ground.height_max, hi + RECEIVER_ABOVE);
+		}
+		// Unconditional, once, and again whenever it actually changes: the thickness of this slab is
+		// a direct multiplier on the page count, and nothing else in the log reports it.
+		static bool s_slab_logged = false;
+		static float s_slab_logged_min = 0.0f, s_slab_logged_max = 0.0f;
+		if (!s_slab_logged ||
+			std::abs(s_slab_logged_min - receiver_bounds._min.y) > 1.0f ||
+			std::abs(s_slab_logged_max - receiver_bounds._max.y) > 1.0f)
+		{
+			s_slab_logged = true;
+			s_slab_logged_min = receiver_bounds._min.y;
+			s_slab_logged_max = receiver_bounds._max.y;
+			wi::backlog::post("[VSM] receiver height slab " + std::to_string((int)receiver_bounds._min.y) +
+				" .. " + std::to_string((int)receiver_bounds._max.y) + " m (thickness " +
+				std::to_string((int)(receiver_bounds._max.y - receiver_bounds._min.y)) +
+				" m; scene AABB was " + std::to_string((int)world_bounds._min.y) + " .. " +
+				std::to_string((int)world_bounds._max.y) + " m, terrain encoding range " +
+				std::to_string((int)GetCDLODGroundParams().height_min) + " .. " +
+				std::to_string((int)GetCDLODGroundParams().height_max) +
+				" m) - thinner is fewer pages per level",
+				wi::backlog::LogLevel::Success);
+		}
+	}
+
+	vsmState.Update(lightView, light_dir, vis.camera->Eye, vis.camera->frustum, receiver_bounds, vsm_frame_counter);
+
+	// Publish to shaders.
+	XMStoreFloat4x4(&frameCB.vsm.light_view, lightView);
+	frameCB.vsm.buffer_pagetable = device->GetDescriptorIndex(&vsmPageTable, SubresourceType::SRV);
+	frameCB.vsm.texture_pool = device->GetDescriptorIndex(&vsmPagePool, SubresourceType::SRV);
+	frameCB.vsm.level_count = vsmState.GetLevelCount();
+	frameCB.vsm.enabled = 1;
+	frameCB.vsm.pool_texel_rcp = XMFLOAT2(1.0f / float(vsmPagePool.desc.width), 1.0f / float(vsmPagePool.desc.height));
+	frameCB.vsm.filter_radius = vsmState.GetConfig().filter_texels;
+	frameCB.vsm.depth_bias = vsmState.GetConfig().depth_bias;
+	frameCB.vsm.level0_distance = vsmState.GetLevel0Distance();
+	vsm_active_this_frame = true;
+	for (uint32_t level = 0; level < vsmState.GetLevelCount(); ++level)
+	{
+		const wi::vsm::LevelParams& lp = vsmState.GetLevelParams(level);
+		frameCB.vsm.level_origin[level] = XMFLOAT4(lp.origin.x, lp.origin.y, lp.texels_per_metre, lp.extent);
+		frameCB.vsm.level_depth[level] = XMFLOAT4(lp.z_near, lp.inv_z_range, 0, 0);
+	}
+}
+
 void UpdatePerFrameData(
 	Scene& scene,
 	const Visibility& vis,
@@ -4513,6 +4888,12 @@ void UpdatePerFrameData(
 	frameCB.shadow_atlas_resolution.y = shadowMap.desc.height;
 	frameCB.shadow_atlas_resolution_rcp.x = 1.0f / frameCB.shadow_atlas_resolution.x;
 	frameCB.shadow_atlas_resolution_rcp.y = 1.0f / frameCB.shadow_atlas_resolution.y;
+
+	// MODIFY (socrep): VSM. Runs here so the page table and the clipmap constants are decided in the
+	// same CPU pass that fills the rest of FrameCB; DrawVirtualShadowMaps later just consumes the
+	// render list. When VSM is off this only zeroes frameCB.vsm, which keeps every shader on the
+	// cascade path.
+	UpdateVirtualShadowMaps(vis, frameCB);
 
 	// Create volumetric cloud static resources if needed:
 	if (scene.weather.IsVolumetricClouds() && !texture_shapeNoise.IsValid())
@@ -5574,6 +5955,58 @@ void UpdateRenderData(
 	bool GetCDLODTerrainShadowsEnabled()
 	{
 		return s_cdlodTerrainShadowsEnabled;
+	}
+
+	// MODIFY (socrep): VIRTUAL SHADOW MAPS — public switches. See wiVirtualShadowMap.h.
+	void SetVirtualShadowMapsEnabled(bool value)
+	{
+		if (VSM_ENABLED == value)
+			return;
+		VSM_ENABLED = value;
+		if (value)
+		{
+			// Coming back on with a stale cache would sample pages baked under a different sun.
+			vsm_resources_dirty = true;
+		}
+		else
+		{
+			vsmState.Reset();
+		}
+		vsm_caster_cache.clear();
+		wi::backlog::post(std::string("[VSM] technique -> ") + (value ? "VIRTUAL" : "CASCADED"),
+			wi::backlog::LogLevel::Success);
+	}
+	bool GetVirtualShadowMapsEnabled()
+	{
+		return VSM_ENABLED;
+	}
+	void SetVirtualShadowMapConfig(const wi::vsm::Config& config)
+	{
+		if (vsmState.SetConfig(config))
+		{
+			// Layout/pool change: the GPU resources no longer match the policy.
+			vsm_resources_dirty = true;
+		}
+	}
+	const wi::vsm::Config& GetVirtualShadowMapConfig()
+	{
+		return vsmState.GetConfig();
+	}
+	const wi::vsm::Stats& GetVirtualShadowMapStats()
+	{
+		return vsmState.GetStats();
+	}
+	void InvalidateShadowRegion(const wi::primitive::AABB& aabb)
+	{
+		if (!VSM_ENABLED)
+			return; // the cascade atlas redraws wholesale; nothing to invalidate
+		vsmState.InvalidateRegion(aabb);
+	}
+	void InvalidateAllShadowRegions()
+	{
+		if (!VSM_ENABLED)
+			return;
+		vsmState.InvalidateAll();
 	}
 
 	// MODIFY: master switch for water planar reflections (see wiRenderer.h).
@@ -6888,6 +7321,207 @@ void SetShadowProps2D(int resolution)
 void SetShadowPropsCube(int resolution)
 {
 	max_shadow_resolution_cube = resolution;
+}
+
+// MODIFY (socrep): VIRTUAL SHADOW MAPS — rasterize this frame's dirty pages into the physical pool.
+//
+// One page == one ortho view == one viewport in the pool, which is exactly the shape the engine's
+// existing multi-viewport cascade path already renders: RenderMeshes(..., camera_count) issues N
+// independent views in a single draw, routed by SV_ViewportArrayIndex. So a batch here is 8 pages
+// (RenderBatch::camera_mask is 8 bits wide — that, not the hardware's 16 viewports, is the limit).
+//
+// The render pass LOADS depth instead of clearing: every page not scheduled this frame must keep
+// its cached content. Scheduled pages are cleared individually by PSO_vsm_pageclear first.
+//
+// Caster selection is a light-space XY RECTANGLE overlap, not a frustum test: shadows project along
+// the light axis, so an object writes to exactly the pages its light-space XY footprint covers.
+// Depth clip is off in the shadow rasterizer (RSTYPE_SHADOW), so casters outside a page's Z range
+// still clamp and occlude correctly, which is why no Z test is needed here either.
+void DrawVirtualShadowMaps(
+	const Visibility& vis,
+	CommandList cmd
+)
+{
+	// vsm_active_this_frame is the single gate: it is set only when UpdateVirtualShadowMaps ran to
+	// completion this frame, which is also the only thing that could have produced a render list or
+	// a caster set. Duplicating its individual conditions here would risk them drifting apart.
+	if (!vsm_active_this_frame)
+		return;
+	if (!vsmPagePool.IsValid() || !vsmPageTable.IsValid())
+		return;
+
+	device->EventBegin("DrawVirtualShadowMaps", cmd);
+	auto range_cpu = wi::profiler::BeginRangeCPU("VSM Pages");
+	auto range_gpu = wi::profiler::BeginRangeGPU("VSM Pages", cmd);
+
+	BindCommonResources(cmd);
+
+	// Commit + upload the page table. CommitFrame marks this frame's scheduled pages as valid, and
+	// the draws that fill them are issued below in this same command list — so "advertised in the
+	// table" and "present in the pool" can never disagree. Unconditional: the table also changes
+	// whenever a clipmap window scrolls, on frames with nothing to rasterize. Outside the render
+	// pass, because buffer uploads inside one are illegal.
+	{
+		const wi::vector<uint32_t>& table = vsmState.CommitFrame();
+		if (!table.empty())
+		{
+			GPUBarrier pre = GPUBarrier::Buffer(&vsmPageTable, ResourceState::SHADER_RESOURCE, ResourceState::COPY_DST);
+			device->Barrier(&pre, 1, cmd);
+			device->UpdateBuffer(&vsmPageTable, table.data(), cmd, table.size() * sizeof(uint32_t));
+			GPUBarrier post = GPUBarrier::Buffer(&vsmPageTable, ResourceState::COPY_DST, ResourceState::SHADER_RESOURCE);
+			device->Barrier(&post, 1, cmd);
+		}
+	}
+
+	// One-shot proof that the rasterization side is reached too (the CPU pass running does not by
+	// itself mean pages are being drawn).
+	static bool s_drawTraced = false;
+	if (!s_drawTraced)
+	{
+		s_drawTraced = true;
+		wi::backlog::post("[VSM] page rasterization pass reached (pool " +
+			std::to_string(vsmPagePool.desc.width) + "x" + std::to_string(vsmPagePool.desc.height) + ")",
+			wi::backlog::LogLevel::Success);
+	}
+
+	const wi::vector<wi::vsm::PageRender>& pages = vsmState.GetPageRenders();
+	if (pages.empty())
+	{
+		wi::profiler::EndRange(range_gpu);
+		wi::profiler::EndRange(range_cpu);
+		device->EventEnd(cmd);
+		return;
+	}
+
+	// Terrain prep: cull the CDLOD caster set once per clipmap LEVEL (not per page — pages of a
+	// level share a projection scale and the hardware scissor clips the rest). Buffer uploads are
+	// illegal inside a render pass, hence the separate hook, same contract as the cascade path.
+	if (s_cdlodTerrainShadowPrepareCallback && s_cdlodTerrainShadowsEnabled)
+	{
+		const wi::vector<Frustum>& level_frustums = vsmState.GetLevelFrustums();
+		if (!level_frustums.empty())
+		{
+			s_cdlodTerrainShadowPrepareCallback(cmd, level_frustums.data(), (uint32_t)level_frustums.size());
+		}
+	}
+
+	// vsm_caster_rects / vsm_caster_objects were built by UpdateVirtualShadowMaps earlier this
+	// frame (same CPU pass that ran the page policy), so nothing is recomputed here.
+
+	const RenderPassImage rp[] = {
+		RenderPassImage::DepthStencil(
+			&vsmPagePool,
+			RenderPassImage::LoadOp::LOAD,
+			RenderPassImage::StoreOp::STORE,
+			ResourceState::SHADER_RESOURCE,
+			ResourceState::DEPTHSTENCIL,
+			ResourceState::SHADER_RESOURCE
+		),
+	};
+	device->RenderPassBegin(rp, arraysize(rp), cmd);
+
+	const uint32_t pool_side = vsmState.GetPoolPagesPerSide();
+	// RenderBatch::camera_mask is 8 bits; that caps a batch below the hardware's 16 viewports.
+	constexpr uint32_t PAGES_PER_BATCH = 8;
+	const uint32_t batch_size = std::min(PAGES_PER_BATCH, device->GetMaxViewportCount());
+
+	Viewport viewports[PAGES_PER_BATCH];
+	Rect scissors[PAGES_PER_BATCH];
+	CameraCB cb;
+
+	for (size_t base = 0; base < pages.size(); base += batch_size)
+	{
+		const uint32_t count = (uint32_t)std::min((size_t)batch_size, pages.size() - base);
+
+		cb.init();
+		for (uint32_t k = 0; k < count; ++k)
+		{
+			const wi::vsm::PageRender& page = pages[base + k];
+			cb.cameras[k].view_projection = page.view_projection;
+			cb.cameras[k].output_index = k;
+			for (int p = 0; p < arraysize(cb.cameras[k].frustum.planes); ++p)
+			{
+				cb.cameras[k].frustum.planes[p] = page.frustum.planes[p];
+			}
+			cb.cameras[k].options = SHADERCAMERA_OPTION_ORTHO;
+			// Main-camera eye so any LOD/morph driven by camera position (notably the CDLOD terrain)
+			// matches the visible mesh instead of popping against it.
+			cb.cameras[k].position = vis.camera->Eye;
+			cb.cameras[k].forward = vsm_light_direction;
+
+			Viewport vp;
+			vp.top_left_x = float((page.slot % pool_side) * VSM_PAGE_SIZE_PADDED);
+			vp.top_left_y = float((page.slot / pool_side) * VSM_PAGE_SIZE_PADDED);
+			vp.width = float(VSM_PAGE_SIZE_PADDED);
+			vp.height = float(VSM_PAGE_SIZE_PADDED);
+			viewports[k] = vp;
+			scissors[k].from_viewport(vp);
+		}
+
+		device->BindViewports(count, viewports, cmd);
+		device->BindScissorRects(count, scissors, cmd);
+
+		// 1) Clear just these pages back to the reverse-Z far plane.
+		device->BindPipelineState(&PSO_vsm_pageclear, cmd);
+		device->DrawInstanced(3, count, 0, 0, cmd);
+
+		// 2) Objects. Rectangle overlap in light space decides which pages each caster feeds.
+		renderQueue.init();
+		for (size_t c = 0; c < vsm_caster_objects.size(); ++c)
+		{
+			const XMFLOAT4& rect = vsm_caster_rects[c];
+			uint8_t camera_mask = 0;
+			for (uint32_t k = 0; k < count; ++k)
+			{
+				const XMFLOAT4& page_rect = pages[base + k].rect_ls; // (min.x, min.y, max.x, max.y)
+				if (rect.x <= page_rect.z && rect.z >= page_rect.x &&
+					rect.y <= page_rect.w && rect.w >= page_rect.y)
+				{
+					camera_mask |= uint8_t(1u << k);
+				}
+			}
+			if (camera_mask == 0)
+				continue;
+
+			// Already filtered to renderable, shadow-casting, opaque, in-range casters upstream.
+			const size_t i = vsm_caster_objects[c];
+			const ObjectComponent& object = vis.scene->objects[i];
+			renderQueue.add(object.mesh_index, (uint32_t)i, 0, object.sort_bits, camera_mask, 0xFF);
+		}
+
+		if (!renderQueue.empty())
+		{
+			device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
+			renderQueue.sort_opaque();
+			RenderMeshes(vis, renderQueue, RENDERPASS_SHADOW, FILTER_OPAQUE, cmd, DRAWSCENE_TESSELLATION, count);
+		}
+
+		// 3) Custom CDLOD terrain, one draw per page (it is invisible to RenderMeshes — no
+		// ObjectComponent). Uses the per-LEVEL culled node list uploaded by the prepare hook.
+		if (s_cdlodTerrainShadowCallback && s_cdlodTerrainShadowsEnabled)
+		{
+			for (uint32_t k = 0; k < count; ++k)
+			{
+				const wi::vsm::PageRender& page = pages[base + k];
+				CameraCB tcb;
+				tcb.init();
+				tcb.cameras[0].view_projection = page.view_projection;
+				tcb.cameras[0].position = vis.camera->Eye;
+				tcb.cameras[0].output_index = 0;
+				tcb.cameras[0].options = SHADERCAMERA_OPTION_ORTHO;
+				device->BindDynamicConstantBuffer(tcb, CBSLOT_RENDERER_CAMERA, cmd);
+				device->BindViewports(1, &viewports[k], cmd);
+				device->BindScissorRects(1, &scissors[k], cmd);
+				s_cdlodTerrainShadowCallback(cmd, page.level);
+			}
+		}
+	}
+
+	device->RenderPassEnd(cmd);
+
+	wi::profiler::EndRange(range_gpu);
+	wi::profiler::EndRange(range_cpu);
+	device->EventEnd(cmd);
 }
 
 void DrawShadowmaps(

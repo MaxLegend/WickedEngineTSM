@@ -142,6 +142,20 @@ float3 seaGetColor(
         reflected = lerp(reflected, (float3)probeColor, 0.35);
     }
 
+    // --- SCREEN-SPACE AO. Every other surface in the frame (terrain, roads, meshes, snow)
+    // scales its occlusion by the camera AO buffer; the sea did not, so water in a bay, under
+    // a pier or beside a cliff was lit as open sea and read as a flat sheet pasted over the
+    // scene. Sampled here so it can dim BOTH the ambient body colour below and the ambient
+    // half of the reflection (sky + probe) — never SSR/planar, which are real captures.
+    float sceneAO = 1.0;
+    [branch]
+    if (GetCamera().texture_ao_index >= 0)
+    {
+        sceneAO = (float)bindless_textures_half4[descriptor_index(GetCamera().texture_ao_index)]
+                    .SampleLevel(sampler_linear_clamp, pixelPos * GetCamera().internal_resolution_rcp, 0).r;
+    }
+    reflected *= lerp(1.0, sceneAO, 0.8);
+
     // --- Screen-space reflection: terrain, buildings, trees — everything actually on screen.
     // Falls back to the sky above wherever the ray misses or leaves the frame.
     //
@@ -204,6 +218,7 @@ float3 seaGetColor(
     // Keep kOceanAmbientRef in step with GetAmbientForTime's daytime peak in GameState.cpp.
     const float kOceanAmbientRef = 0.25;
     float3 ambient   = max(saturate((float3)GetAmbient(N) / kOceanAmbientRef), 0.03);
+    ambient *= sceneAO;   // see the SCREEN-SPACE AO note above
     float3 refracted = underwaterColor * ambient;
     refracted += sunDiff  * saturate(sunColor)  * seaWater * 0.12;
     refracted += moonDiff * saturate(moonColor) * seaWater * 0.06;
@@ -412,30 +427,45 @@ float4 main(OceanPixelInput input) : SV_TARGET
     // PERF: distance-gated (oceanFoamFadeDistance) and the crest pulse reuses waveH0 from
     // WaterWaveNormal — the old WaterWaveHeight call here was a whole extra octave chain for a
     // value already computed one screen of code above.
-    float foamDepthFade = saturate(1.0 - pixelDepth / max(oceanFoamThreshold, 0.001));
+    // SCREEN-WIDTH FLOOR (same reasoning as waterSurfacePS): oceanFoamThreshold is a DEPTH, so
+    // the band's width on screen is (threshold / slope) and it goes sub-pixel exactly where the
+    // camera usually is — far away. fwidth(pixelDepth) is the depth one pixel spans, so scaling
+    // it by the wanted pixel width keeps the surf line readable at any distance/slope.
+    // Clamped for the same reason as the water PS: a silhouette in the quad spikes fwidth and
+    // would grow the band into a halo instead of a shoreline.
+    const float kFoamMinPixels = 2.5;
+    const float foamThr = clamp(fwidth(pixelDepth) * kFoamMinPixels,
+                                oceanFoamThreshold, oceanFoamThreshold * 6.0);
+    float foamDepthFade = saturate(1.0 - pixelDepth / max(foamThr, 0.001));
+    // Distance gate drops only the FBM detail now, not the foam: far shorelines keep a clean rim.
     const float foamDistFade = (oceanFoamFadeDistance > 0.0)
         ? 1.0 - smoothstep(oceanFoamFadeDistance * 0.75, oceanFoamFadeDistance, dist)
         : 1.0;
     [branch]
-    if (foamDepthFade > 0.001 && oceanFoamIntensity > 0.001 && foamDistFade > 0.001)
+    if (foamDepthFade > 0.001 && oceanFoamIntensity > 0.001)
     {
-        float2 worldXZ = input.worldPos.xz;
-        float  ft      = oceanTime * 0.35;
+        float foamNoise = 0.80;   // flat rim — the far-field look
+        [branch]
+        if (foamDistFade > 0.001)
+        {
+            float2 worldXZ = input.worldPos.xz;
+            float  ft      = oceanTime * 0.35;
 
-        // Two-scale FBM: slow large drift + faster fine texture
-        float noiseA    = fbm(worldXZ * 0.20 + float2( ft,        ft * 0.55), 3);
-        float noiseB    = fbm(worldXZ * 0.45 + float2(-ft * 0.70, ft * 0.30), 2);
-        float foamNoise = saturate(noiseA * 0.55 + noiseB * 0.45 + 0.25);
+            // Two-scale FBM: slow large drift + faster fine texture
+            float noiseA = fbm(worldXZ * 0.20 + float2( ft,        ft * 0.55), 3);
+            float noiseB = fbm(worldXZ * 0.45 + float2(-ft * 0.70, ft * 0.30), 2);
+            foamNoise = lerp(0.80, saturate(noiseA * 0.55 + noiseB * 0.45 + 0.25), foamDistFade);
+        }
 
         // Sync with wave crests: foam surges when a crest reaches the shore
-        float wavePulse = smoothstep(0.0, SEA_HEIGHT * 0.6, waveH0);
+        float wavePulse = smoothstep(0.0, SEA_HEIGHT * 0.6, waveH0) * foamDistFade;
 
         // Steeper terrain gradient → sharper, more persistent foam band
         float edgeSharp = smoothstep(0.0, 0.7, foamDepthFade)
                         * (1.0 + input.depthGradient * 2.0);
 
         float foamAmt = saturate((foamNoise * 0.65 + wavePulse * 0.35) * edgeSharp)
-                      * oceanFoamIntensity * foamDistFade;
+                      * oceanFoamIntensity;
 
         finalColor = lerp(finalColor, float3(0.94, 0.97, 1.0), foamAmt);
         alpha      = max(alpha, foamAmt * foamDepthFade);
@@ -468,7 +498,8 @@ float4 main(OceanPixelInput input) : SV_TARGET
             {
                 float4 ice = ComputeIceSurface(input.worldPos, V, input.pos.xy, input.uv,
                                                pixelDepth, effFreeze,
-                                               oceanFresnelPower, ICE_LEGACY_REFL_SCALE, oceanSpecularPower);
+                                               oceanFresnelPower, ICE_LEGACY_REFL_SCALE, oceanSpecularPower,
+                                               oceanMaxVisibleDepth, pixelWorld);
                 result = lerp(result, ice, effFreeze);
             }
         }

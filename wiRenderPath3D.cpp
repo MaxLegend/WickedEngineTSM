@@ -1018,6 +1018,22 @@ namespace wi
 
 			wi::renderer::RefreshImpostors(*scene, cmd);
 
+			// MODIFY - socrep vegetation impostors: atlas bake (own render passes) plus the
+			// instance/species buffer uploads. Must sit here, before RenderPassBegin below,
+			// because a render pass cannot be nested. The bake binds its own orthographic
+			// capture cameras, so the main-camera CB is restored right after it.
+			if (vegetationImpostorPrepareCallback)
+			{
+				vegetationImpostorPrepareCallback(cmd);
+
+				wi::renderer::BindCameraCB(
+					*camera,
+					camera_previous,
+					camera_reflection,
+					cmd
+				);
+			}
+
 			if (reprojectedDepth.IsValid())
 			{
 				wi::renderer::ComputeReprojectedDepthPyramid(
@@ -1403,6 +1419,10 @@ namespace wi
 			cmd = device->BeginCommandList();
 			wi::jobsystem::Execute(ctx, [this, cmd](wi::jobsystem::JobArgs args) {
 				wi::renderer::DrawShadowmaps(visibility_main, cmd);
+				// MODIFY (socrep): VSM. Same command list, right after the cascade atlas: the two
+				// techniques coexist, with the (single, far) cascade acting as the guaranteed
+				// fallback for pages that are not resident yet. No-op while VSM is disabled.
+				wi::renderer::DrawVirtualShadowMaps(visibility_main, cmd);
 			});
 		}
 
@@ -1878,6 +1898,15 @@ namespace wi
 			if (cdlodTerrainRenderCallback)
 			{
 				cdlodTerrainRenderCallback(cmd);
+			}
+
+			// MODIFY - socrep far-forest billboards. AFTER the terrain callback on purpose:
+			// the CDLOD terrain is what puts the hills into the depth buffer, and the impostors
+			// depth-test against them. They write depth themselves, so the road / citizen /
+			// aerial-perspective passes below composite against the far forest correctly.
+			if (vegetationImpostorRenderCallback)
+			{
+				vegetationImpostorRenderCallback(cmd);
 			}
 
 			// Terrain decal overlay (rendered after CDLOD terrain, before atmospheric effects)

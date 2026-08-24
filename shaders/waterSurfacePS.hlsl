@@ -107,6 +107,29 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
     const float kWaterAmbientRef = 0.25;
     float3 ambient = max(saturate((float3)GetAmbient(N) / kWaterAmbientRef), 0.03);
 
+    // ── SCENE INTEGRATION (replaces the terrain wetmap) ──────────────────────
+    // 1. SCREEN-SPACE AO. Terrain, roads, snow and every mesh already scale their occlusion by
+    //    the camera's AO buffer; water was the one surface that ignored it, so a river in a
+    //    gorge or a pool under a bridge was lit exactly like open water and floated visually
+    //    above the scene. Same fetch the snow/road PS use (the buffer is the AO of the opaque
+    //    geometry behind the transparent water, i.e. of the very banks that should occlude it).
+    // 2. CONTACT BAND. The last waterContactDepth metres of depth are darkened toward the
+    //    shore — the shadow every real body of water has where it meets the bank. This is the
+    //    part the wetmap used to fake by staining the terrain, except it now lands exactly on
+    //    the per-pixel shoreline instead of on the far coarser terrain vertices.
+    float sceneAO = 1.0;
+    [branch]
+    if (GetCamera().texture_ao_index >= 0)
+    {
+        sceneAO = (float)bindless_textures_half4[descriptor_index(GetCamera().texture_ao_index)]
+                    .SampleLevel(sampler_linear_clamp, screenUV, 0).r;
+    }
+    const float contactShade = (waterContactDepth > 0.001)
+        ? 1.0 - waterContactStrength * (1.0 - saturate(ppDepth / waterContactDepth))
+        : 1.0;
+
+    ambient *= sceneAO;
+
     // ── Shadow ────────────────────────────────────────────────────────────────
     float shadowTerm = 1.0;
     [loop]
@@ -172,6 +195,12 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
         half3 probeColor = cubemap.SampleLevel(sampler_linear_clamp, R, probeMip).rgb;
         reflected = lerp(reflected, (float3)probeColor, 0.35);
     }
+
+    // Occlude the AMBIENT part of the reflection (sky + probe): a sheltered pool must not mirror
+    // the full open sky. Applied at 80% strength so a fully occluded pixel still keeps a little
+    // sky — and applied BEFORE SSR/planar, which are real captures of the surrounding scene and
+    // must not be dimmed twice.
+    reflected *= lerp(1.0, sceneAO, 0.8);
 
     // Screen-space reflection of the banks, buildings and trees around the water body.
     // Misses fall back to the sky above.
@@ -241,30 +270,58 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
     finalColor += saturate(moonColor) * pow(max(dot(R, moonDir), 0.0), mPow) * mNrm * 0.05
                   * waterSpecularStrength * 0.25 * specDistFade;
 
+    // ── Contact band at the waterline ────────────────────────────────────────
+    // Darkens the shallowest strip (see the SCENE INTEGRATION note above). The alpha floor is
+    // what makes it visible at all: right at the edge the water is nearly transparent, so a
+    // colour-only darkening would be multiplied away by the Beer-Lambert alpha below.
+    finalColor *= contactShade;
+
     // ── Shore foam — осветляет мелководные края ──────────────────────────────
     // PERF: two FBM evaluations (5 gradient-noise taps, each 4 sin-hashes) for a detail that is
     // sub-pixel past a couple of hundred metres — gated on view distance the same way SSR is.
     // The crest pulse now reuses waveH0 from WaterWaveNormal instead of running a FOURTH octave
     // chain for the same value.
     static const float SHORE_FADE_WIDTH = 0.5; // м — плавный вход у берега
-    float foamDepthFade = saturate(1.0 - ppDepth / max(foamThreshold, 0.001));
+    // SCREEN-WIDTH FLOOR. foamThreshold is a DEPTH, so the width of the foam band on screen is
+    // (threshold / slope) — on a steep bank, or simply far away, that collapses below one pixel
+    // and the shoreline loses its outline. In a city-builder the water is mostly seen from far
+    // away, which is exactly where it used to disappear. fwidth(ppDepth) is how much depth one
+    // pixel spans here, so multiplying it by the wanted pixel width gives the depth range that
+    // keeps the band that many pixels wide at ANY distance and on any slope.
+    // Clamped to a few times the authored threshold: fwidth is a screen-space derivative, so a
+    // silhouette in the quad (a tree trunk, a wall) can spike it and would otherwise blow the
+    // band out into a halo around that object. The floor is a readability fix, not a licence to
+    // grow without bound.
+    const float kFoamMinPixels = 2.5;
+    const float depthPerPixel  = fwidth(ppDepth);
+    const float foamThr        = clamp(depthPerPixel * kFoamMinPixels,
+                                       foamThreshold, foamThreshold * 6.0);
+    float foamDepthFade = saturate(1.0 - ppDepth / max(foamThr, 0.001));
+    // The distance gate now only drops the two FBM evaluations (a sub-pixel detail), NOT the
+    // foam itself: past it the band becomes a clean, even rim instead of vanishing.
     const float foamDistFade = (waterFoamFadeDistance > 0.0)
         ? 1.0 - smoothstep(waterFoamFadeDistance * 0.75, waterFoamFadeDistance, dist)
         : 1.0;
     float foamAmt = 0.0;
     [branch]
-    if (foamDepthFade > 0.001 && foamIntensity > 0.001 && foamDistFade > 0.001)
+    if (foamDepthFade > 0.001 && foamIntensity > 0.001)
     {
-        float2 worldXZ   = input.worldPos.xz;
-        float  ft        = time * 0.35;
-        float  noiseA    = fbm(worldXZ * 0.20 + float2( ft,        ft * 0.55), 3);
-        float  noiseB    = fbm(worldXZ * 0.45 + float2(-ft * 0.70, ft * 0.30), 2);
-        float  foamNoise = saturate(noiseA * 0.55 + noiseB * 0.45 + 0.25);
-        float  wavePulse = smoothstep(0.0, WTR_HEIGHT * 0.6, waveH0);
+        float foamNoise = 0.80;   // flat rim — what the far field uses
+        [branch]
+        if (foamDistFade > 0.001)
+        {
+            float2 worldXZ = input.worldPos.xz;
+            float  ft      = time * 0.35;
+            float  noiseA  = fbm(worldXZ * 0.20 + float2( ft,        ft * 0.55), 3);
+            float  noiseB  = fbm(worldXZ * 0.45 + float2(-ft * 0.70, ft * 0.30), 2);
+            // Lerp toward the flat rim as the noise goes sub-pixel, so the transition into the
+            // far-field look is a fade of DETAIL, not a fade of the foam.
+            foamNoise = lerp(0.80, saturate(noiseA * 0.55 + noiseB * 0.45 + 0.25), foamDistFade);
+        }
+        float  wavePulse = smoothstep(0.0, WTR_HEIGHT * 0.6, waveH0) * foamDistFade;
         float  edgeSharp = smoothstep(0.0, 0.7, foamDepthFade)
                          * (1.0 + input.depthGradient * 2.0);
-        foamAmt = saturate((foamNoise * 0.65 + wavePulse * 0.35) * edgeSharp)
-                * foamIntensity * foamDistFade;
+        foamAmt = saturate((foamNoise * 0.65 + wavePulse * 0.35) * edgeSharp) * foamIntensity;
         finalColor = lerp(finalColor, float3(0.94, 0.97, 1.0), foamAmt * 0.55);
     }
 
@@ -282,8 +339,17 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
     alpha *= saturate(1.0 - (dist - GetCamera().z_far * 0.7) / (GetCamera().z_far * 0.3));
     alpha *= smoothstep(0.0, 0.05, pixelUV.x) * smoothstep(1.0, 0.95, pixelUV.x)
            * smoothstep(0.0, 0.05, pixelUV.y) * smoothstep(1.0, 0.95, pixelUV.y);
-    alpha *= smoothstep(0.0, SHORE_FADE_WIDTH, ppDepth);
+    // Shore alpha ramp, anchored at the DRAW THRESHOLD rather than at zero depth: with a
+    // threshold set, depth 0..threshold is not drawn at all, so ramping from 0 would make the
+    // first visible pixel jump to a finite alpha (a hard cut instead of a shoreline).
+    {
+        const float rampStart = max(waterMinDrawDepth, 0.0);
+        const float rampWidth = max(waterDrawFadeBand > 0.0 ? waterDrawFadeBand : SHORE_FADE_WIDTH, 0.01);
+        alpha *= smoothstep(rampStart, rampStart + rampWidth, ppDepth);
+    }
     alpha  = max(alpha, foamAmt * foamDepthFade * 0.5);
+    // Contact shadow needs coverage to be seen (see the note where contactShade is applied).
+    alpha  = max(alpha, (1.0 - contactShade) * 0.7);
 
     return float4(finalColor, alpha);
 }
@@ -332,6 +398,58 @@ float4 main(WaterPSInput input) : SV_TARGET
                         .SampleLevel(sampler_linear_clamp, tuv, 0);
         float  terrainY = lerp(terrainHeightMin, terrainHeightMax, h);
         ppDepth = input.worldPos.y - terrainY;
+
+        // ── Agreement with the RASTERISED terrain ─────────────────────────────
+        // The heightmap above is full resolution; the terrain on screen is CDLOD, so at range
+        // its mesh is decimated and morphed and sits ABOVE the heightmap on convex ground. The
+        // discard then kept a thin sheet of water that the DEPTH TEST hid behind the smoothed
+        // mesh — bites chewed out of the shoreline, worse the further away it is (and the same
+        // reason the horizontal shore extrapolation showed triangle-shaped cuts).
+        // The terrain depth snapshot is exactly the geometry that was drawn, so reconstructing
+        // its world Y makes the per-pixel cut and the depth test agree at every LOD.
+        //
+        // THE SNAPSHOT ALSO CONTAINS TREES AND BUILDINGS (it is a copy of the whole opaque
+        // depth after the terrain prepass, not a terrain-only buffer). Taking it at face value
+        // made every trunk standing in the water pull the depth up to its CANOPY, so the water
+        // around it read as ankle-deep: a white foam outline traced around every tree and roof.
+        // The reconstructed point is therefore accepted only if it IS the ground — i.e. it sits
+        // on the heightfield. Anything hovering above it by more than the LOD tolerance is an
+        // object and is ignored (the heightmap value for that pixel stands).
+        //   * lateral guard: the sample must belong to roughly this spot (a far bank seen past
+        //     the water is metres away in XZ);
+        //   * height guard : |pRaster.y − heightmap(pRaster.xz)| within tolerance. The tolerance
+        //     has to swallow the CDLOD morph (which is the whole point of this correction) but
+        //     stay far below tree/building height, so it scales with the screen footprint.
+        [branch]
+        if (terrainDepthTextureIndex >= 0 && ppDepth < 6.0)
+        {
+            const float2 sUV = input.pos.xy * GetCamera().internal_resolution_rcp;
+            const float  zRaster = bindless_textures_float[descriptor_index(terrainDepthTextureIndex)]
+                                    .SampleLevel(sampler_point_clamp, sUV, 0);
+            [branch]
+            if (zRaster > 0.0)   // reversed-Z: 0 = far plane / nothing drawn
+            {
+                const float3 pRaster = reconstruct_position(sUV, zRaster);
+                const float2 lateral = pRaster.xz - input.worldPos.xz;
+                const float  latMax  = cellSize * 2.0;
+                [branch]
+                if (dot(lateral, lateral) < latMax * latMax)
+                {
+                    // Is this pixel the ground, or something standing on it?
+                    const float2 rtuv = saturate((pRaster.xz - waterTerrainWorldMin) / waterTerrainWorldSize);
+                    const float  rh   = bindless_textures_float[descriptor_index(terrainHeightmapIndex)]
+                                          .SampleLevel(sampler_linear_clamp, rtuv, 0);
+                    const float  groundY = lerp(terrainHeightMin, terrainHeightMax, rh);
+                    const float  tol     = max(1.5, WaterWavePixelFootprint(input.worldPos) * 6.0);
+                    [branch]
+                    if (abs(pRaster.y - groundY) < tol)
+                    {
+                        // Conservative: never DEEPER than the drawn ground says.
+                        ppDepth = min(ppDepth, input.worldPos.y - pRaster.y);
+                    }
+                }
+            }
+        }
     }
     else
     {
@@ -341,20 +459,32 @@ float4 main(WaterPSInput input) : SV_TARGET
         ppDepth = (float)flow.x;
     }
 
-    if (ppDepth < 0.001)
+    // ── Draw threshold ────────────────────────────────────────────────────────
+    // Below waterMinDrawDepth the surface is not drawn at all (see the CB note): a sheet-flow
+    // river otherwise trails a rash of cells holding thousandths of a millimetre, which read as
+    // flat grey puddles with no shoreline.
+    const float minDraw = max(waterMinDrawDepth, 0.001);
+    if (ppDepth < minDraw)
         discard;
-    if (ppDepth < 0.1 && ppDepth < ditherPattern(input.pos.xy) * 0.15)
-        discard;
+    // NOTE: the old second discard here was a DITHER (`aboveMin < ditherPattern(pos)*0.15`),
+    // meant as a cheap soft edge. It is a screen-space checker, so it showed up as visible
+    // speckle along every shoreline — exactly the noise a "solid" waterline must not have. The
+    // soft edge is done properly by the alpha ramp anchored at the same threshold further down
+    // (smoothstep(minDraw, minDraw + drawFadeBand, ppDepth)), which is smooth and view-stable.
 
     // ── Per-cell freeze STATE (cooled, from flow.y): blend water vs ice locally ──
     float  freeze = saturate((float)flow.y);
     float4 surf;
+    // Screen footprint taken in UNIFORM flow (before the freeze branch): the ice shading needs
+    // it for its crack LOD, and derivatives inside a divergent branch are undefined.
+    const float icePixelWorld = WaterWavePixelFootprint(input.worldPos);
 
     [branch]
     if (freeze >= 0.999)
     {
         surf = ComputeIceSurface(input.worldPos, input.GetViewDir(), input.pos.xy, input.uv,
-                                 ppDepth, 1.0, fresnelPower, ICE_LEGACY_REFL_SCALE, specularPower);
+                                 ppDepth, 1.0, fresnelPower, ICE_LEGACY_REFL_SCALE, specularPower,
+                                 maxVisibleDepth, icePixelWorld);
     }
     else
     {
@@ -363,7 +493,8 @@ float4 main(WaterPSInput input) : SV_TARGET
         if (freeze > 0.001)
         {
             float4 ice = ComputeIceSurface(input.worldPos, input.GetViewDir(), input.pos.xy, input.uv,
-                                           ppDepth, freeze, fresnelPower, ICE_LEGACY_REFL_SCALE, specularPower);
+                                           ppDepth, freeze, fresnelPower, ICE_LEGACY_REFL_SCALE, specularPower,
+                                           maxVisibleDepth, icePixelWorld);
             surf = lerp(surf, ice, freeze);                     // boundary blend
         }
     }

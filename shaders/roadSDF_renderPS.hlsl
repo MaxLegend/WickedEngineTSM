@@ -164,7 +164,9 @@ float2 RoadPOM(Texture2D<float4> dispTex, float2 baseUV, float2 dx, float2 dy,
 // falls back to a flat dirt tint if GRAVEL has none configured. World-planar UV, not the
 // lane-relative U1/V1 — those swirl badly off the road body.
 // =============================================================================
-void SampleRoadGravel(int roadTypeBufferIdx, float3 worldPos,
+// `lodScale` multiplies the sampling gradients (section 7c): the pad shares the road's
+// distance texel-density LOD so the two never disagree about how sharp the ground is.
+void SampleRoadGravel(int roadTypeBufferIdx, float3 worldPos, float lodScale,
                       out float3 gravelAlbedo, out float gravelRoughness, out float gravelAO)
 {
     gravelAlbedo    = float3(0.30f, 0.24f, 0.17f); // flat dirt fallback
@@ -172,6 +174,9 @@ void SampleRoadGravel(int roadTypeBufferIdx, float3 worldPos,
     gravelAO        = 0.85f;
 
     float2 worldUV = worldPos.xz * 0.15f;
+    // World-planar and continuous → hardware derivatives are valid, they only need scaling.
+    float2 dx = ddx_coarse(worldUV) * lodScale;
+    float2 dy = ddy_coarse(worldUV) * lodScale;
 
     [branch]
     if (roadTypeBufferIdx >= 0)
@@ -183,12 +188,12 @@ void SampleRoadGravel(int roadTypeBufferIdx, float3 worldPos,
         [branch]
         if (albedoIdx >= 0)
             gravelAlbedo = bindless_textures[descriptor_index(albedoIdx)]
-                            .Sample(sampler_objectshader, float4(worldUV, 0, 0)).rgb;
+                            .SampleGrad(sampler_objectshader, worldUV, dx, dy).rgb;
         [branch]
         if (surfaceIdx >= 0)
         {
             float4 s        = bindless_textures[descriptor_index(surfaceIdx)]
-                                .Sample(sampler_objectshader, float4(worldUV, 0, 0));
+                                .SampleGrad(sampler_objectshader, worldUV, dx, dy);
             gravelAO        = s.r;
             gravelRoughness = s.g;
         }
@@ -532,6 +537,62 @@ float4 main(PixelInput input) : SV_TARGET
     float laneMask = 1.0f - smoothstep(0.76f, 0.84f, edgeDist);
 
     // =========================================================================
+    // 7c. TEXEL-DENSITY LOD + ANALYTIC SAMPLING GRADIENTS  (socrep)
+    //
+    // TWO problems this fixes, both invisible up close and both loud at distance:
+    //
+    // 1. FRAC BREAKS THE HARDWARE MIP SELECTION. Every road UV above is frac()'d, so the
+    //    2x2 quad that straddles a tile seam sees a ~1.0 jump in UV. Sample() derives its
+    //    mip from that jump, so the seam pixels snap to the COARSEST mip — a one-pixel
+    //    line of mush along every tile boundary, and unreliable mips in general. U1/V1
+    //    themselves are continuous inside a road, so the correct gradients are analytic:
+    //    differentiate U1/V1 (already done in section 6) and scale by the tiling factors.
+    //
+    // 2. THE ROAD HAD NO DISTANCE LOD OF ITS OWN. Its texel density is several times the
+    //    terrain's (a road tile is ~2 lane widths of a 1k texture ≈ hundreds of texels/m,
+    //    against the terrain's virtual texture at ~16 tx/m), and nothing lowered that with
+    //    distance: far asphalt kept resolving full-density detail, which reads as a
+    //    shimmering over-detailed ribbon laid over a smooth landscape (and costs bandwidth
+    //    for detail below one pixel). Scaling the gradients pushes the sampled mip up
+    //    smoothly with camera distance, so the road's EFFECTIVE density falls off to meet
+    //    the terrain instead of staying pinned at its near-field value.
+    //
+    // Strength = MaterialComponent::displacementMapping (unused by this custom shader
+    // otherwise), pushed live from Graphics Settings "road_texel_lod" by RoadSDFSystem.
+    // It is the gradient multiplier reached at ROAD_TEXEL_LOD_FAR: 2 = one mip coarser,
+    // 4 = two, 8 = three. <= 1 disables the distance LOD (analytic gradients stay).
+    // =========================================================================
+
+    const float ROAD_TEXEL_LOD_NEAR = 25.0f;    // m — full density closer than this
+    const float ROAD_TEXEL_LOD_FAR  = 400.0f;   // m — maximum coarsening reached here
+
+    float roadCamDist  = length(GetCamera().position - worldPos);
+    float roadLodMax   = (float)material.GetDisplacement();
+    float roadLodScale = 1.0f;
+    [branch]
+    if (roadLodMax > 1.0f)
+    {
+        float t = saturate((roadCamDist - ROAD_TEXEL_LOD_NEAR) /
+                           max(ROAD_TEXEL_LOD_FAR - ROAD_TEXEL_LOD_NEAR, 1.0f));
+        // Squared ramp: keep the near field untouched, spend the coarsening where the road is
+        // already sub-pixel-detailed.
+        roadLodScale = lerp(1.0f, roadLodMax, t * t);
+    }
+
+    // Analytic gradients (dUdx/dVdx from section 6) x tiling x distance LOD.
+    const float2 asphaltUVRate = float2((float)laneCount * asphaltScale, asphaltScale);
+    const float2 laneUVRate    = float2(markVRepeat * markVStripeScale, texScale * markURepeat);
+
+    float2 roadUVdx = float2(dVdx * asphaltUVRate.x, dUdx * asphaltUVRate.y) * roadLodScale;
+    float2 roadUVdy = float2(dVdy * asphaltUVRate.x, dUdy * asphaltUVRate.y) * roadLodScale;
+    float2 laneUVdx = float2(dVdx * laneUVRate.x,    dUdx * laneUVRate.y)    * roadLodScale;
+    float2 laneUVdy = float2(dVdy * laneUVRate.x,    dUdy * laneUVRate.y)    * roadLodScale;
+    // patchUV is affine and continuous (no frac), so its hardware derivatives are already
+    // correct — they only need the same distance scaling.
+    float2 patchUVdx = ddx_coarse(patchUV) * roadLodScale;
+    float2 patchUVdy = ddy_coarse(patchUV) * roadLodScale;
+
+    // =========================================================================
     // 8. PBR MATERIAL SAMPLING — per-type bindless textures
     //
     // userdata.w = SRV index of road-type texture buffer (ByteAddressBuffer).
@@ -609,8 +670,8 @@ float4 main(PixelInput input) : SV_TARGET
             float  pomFade = 1.0f - saturate((camDist - 150.0f) / 250.0f);
             float3 Vw      = normalize(GetCamera().position - worldPos);
             float3 Vts     = float3(dot(Vw, T), dot(Vw, B), dot(Vw, N_geom));
-            float2 pomOff  = RoadPOM(dispTex, roadUV1,
-                                     ddx_coarse(roadUV1), ddy_coarse(roadUV1),
+            // Analytic gradients (section 7c) — ddx_coarse(roadUV1) explodes on every frac seam.
+            float2 pomOff  = RoadPOM(dispTex, roadUV1, roadUVdx, roadUVdy,
                                      Vts, pomScale * pomFade, 24u);
             roadUV1 += pomOff;
             laneUV  += pomOff;
@@ -624,14 +685,14 @@ float4 main(PixelInput input) : SV_TARGET
     {
         // Per-type buffer path: separate texture per road type
         Texture2D<float4> albedoTex = bindless_textures[descriptor_index(perTypeAlbedoIdx)];
-        float3 sampled = albedoTex.Sample(sampler_objectshader, float4(roadUV1, 0, 0)).rgb;
+        float3 sampled = albedoTex.SampleGrad(sampler_objectshader, roadUV1, roadUVdx, roadUVdy).rgb;
         // Junction circle: crossfade to the patch tiling (same texel size, uniform orientation).
         // patchUV is affine and continuous over the whole disk (no frac), so plain Sample mips
         // cleanly and the stamp cannot swirl.
         [branch]
         if (jbTex > 0.01f)
         {
-            float3 ws = albedoTex.Sample(sampler_objectshader, float4(patchUV, 0, 0)).rgb;
+            float3 ws = albedoTex.SampleGrad(sampler_objectshader, patchUV, patchUVdx, patchUVdy).rgb;
             sampled   = lerp(sampled, ws, jbTex);
         }
         // Different coverage on the crossing road → crossfade into it across the medial line.
@@ -639,7 +700,7 @@ float4 main(PixelInput input) : SV_TARGET
         if (jbType > 0.01f)
         {
             float3 cs = bindless_textures[descriptor_index(crossAlbedoIdx)]
-                        .Sample(sampler_objectshader, float4(patchUV, 0, 0)).rgb;
+                        .SampleGrad(sampler_objectshader, patchUV, patchUVdx, patchUVdy).rgb;
             sampled   = lerp(sampled, cs, jbType);
         }
         albedo = sampled                                  * asphaltMask
@@ -649,14 +710,16 @@ float4 main(PixelInput input) : SV_TARGET
     else if (material.textures[BASECOLORMAP].IsValid())
     {
         // Fallback: BASECOLORMAP loaded by ApplyRoadTextures() — used when per-type buffer isn't ready yet
-        float3 sampled = (float3)material.textures[BASECOLORMAP].Sample(
-            sampler_objectshader, float4(roadUV1, 0, 0)).rgb;
+        float3 sampled = (float3)material.textures[BASECOLORMAP].SampleGrad(
+            sampler_objectshader, float4(roadUV1, 0, 0),
+            float4(roadUVdx, 0, 0), float4(roadUVdy, 0, 0)).rgb;
         // Junction circle: crossfade to the patch tiling (same texel size, uniform orientation).
         [branch]
         if (jbTex > 0.01f)
         {
-            float3 ws = (float3)material.textures[BASECOLORMAP].Sample(
-                sampler_objectshader, float4(patchUV, 0, 0)).rgb;
+            float3 ws = (float3)material.textures[BASECOLORMAP].SampleGrad(
+                sampler_objectshader, float4(patchUV, 0, 0),
+                float4(patchUVdx, 0, 0), float4(patchUVdy, 0, 0)).rgb;
             sampled   = lerp(sampled, ws, jbTex);
         }
         albedo = sampled                                  * asphaltMask
@@ -676,7 +739,7 @@ float4 main(PixelInput input) : SV_TARGET
     if (perTypeNormalIdx >= 0)
     {
         Texture2D<float4> normalTex = bindless_textures[descriptor_index(perTypeNormalIdx)];
-        float4 ns  = normalTex.Sample(sampler_objectshader, float4(roadUV1, 0, 0));
+        float4 ns  = normalTex.SampleGrad(sampler_objectshader, roadUV1, roadUVdx, roadUVdy);
         float3 Nts;
         Nts.xy = ns.rg * 2.0f - 1.0f;
         Nts.z  = sqrt(saturate(1.0f - dot(Nts.xy, Nts.xy)));
@@ -688,7 +751,7 @@ float4 main(PixelInput input) : SV_TARGET
         [branch]
         if (jbTex > 0.01f)
         {
-            float4 nsP = normalTex.Sample(sampler_objectshader, float4(patchUV, 0, 0));
+            float4 nsP = normalTex.SampleGrad(sampler_objectshader, patchUV, patchUVdx, patchUVdy);
             float3 NtsP;
             NtsP.xy = nsP.rg * 2.0f - 1.0f;
             NtsP.z  = sqrt(saturate(1.0f - dot(NtsP.xy, NtsP.xy)));
@@ -702,7 +765,7 @@ float4 main(PixelInput input) : SV_TARGET
         if (jbType > 0.01f && crossNormalIdx >= 0)
         {
             float4 nsC = bindless_textures[descriptor_index(crossNormalIdx)]
-                         .Sample(sampler_objectshader, float4(patchUV, 0, 0));
+                         .SampleGrad(sampler_objectshader, patchUV, patchUVdx, patchUVdy);
             float3 NtsC;
             NtsC.xy = nsC.rg * 2.0f - 1.0f;
             NtsC.z  = sqrt(saturate(1.0f - dot(NtsC.xy, NtsC.xy)));
@@ -719,16 +782,16 @@ float4 main(PixelInput input) : SV_TARGET
     {
         // Per-type surface map
         Texture2D<float4> surfTex = bindless_textures[descriptor_index(perTypeSurfaceIdx)];
-        float4 s  = surfTex.Sample(sampler_objectshader, float4(roadUV1, 0, 0));
+        float4 s  = surfTex.SampleGrad(sampler_objectshader, roadUV1, roadUVdx, roadUVdy);
         // Junction ribbon: same re-tiling as albedo/normal so AO+roughness match the patch.
         [branch]
         if (jbTex > 0.01f)
-            s = lerp(s, surfTex.Sample(sampler_objectshader, float4(patchUV, 0, 0)), jbTex);
+            s = lerp(s, surfTex.SampleGrad(sampler_objectshader, patchUV, patchUVdx, patchUVdy), jbTex);
         // Crossing coverage: its own surface map (gravel is far rougher than asphalt).
         [branch]
         if (jbType > 0.01f && crossSurfaceIdx >= 0)
             s = lerp(s, bindless_textures[descriptor_index(crossSurfaceIdx)]
-                        .Sample(sampler_objectshader, float4(patchUV, 0, 0)), jbType);
+                        .SampleGrad(sampler_objectshader, patchUV, patchUVdx, patchUVdy), jbType);
         ao        = s.r;
         roughness = s.g * (float)material.GetRoughness();
         metalness = s.b * (float)material.GetMetalness();
@@ -738,12 +801,15 @@ float4 main(PixelInput input) : SV_TARGET
     else if (material.textures[SURFACEMAP].IsValid())
     {
         // Fallback: SURFACEMAP loaded by ApplyRoadTextures — ao from texture prevents road from being too bright vs terrain
-        float4 s  = (float4)material.textures[SURFACEMAP].Sample(sampler_objectshader, float4(roadUV1, 0, 0));
+        float4 s  = (float4)material.textures[SURFACEMAP].SampleGrad(
+            sampler_objectshader, float4(roadUV1, 0, 0),
+            float4(roadUVdx, 0, 0), float4(roadUVdy, 0, 0));
         // Junction circle: same re-tiling as albedo/normal so AO+roughness match the stamp.
         [branch]
         if (jbTex > 0.01f)
-            s = lerp(s, (float4)material.textures[SURFACEMAP].Sample(
-                sampler_objectshader, float4(patchUV, 0, 0)), jbTex);
+            s = lerp(s, (float4)material.textures[SURFACEMAP].SampleGrad(
+                sampler_objectshader, float4(patchUV, 0, 0),
+                float4(patchUVdx, 0, 0), float4(patchUVdy, 0, 0)), jbTex);
         ao        = s.r;
         roughness = s.g * (float)material.GetRoughness();
         metalness = s.b * (float)material.GetMetalness();
@@ -766,8 +832,9 @@ float4 main(PixelInput input) : SV_TARGET
     [branch]
     if (material.textures[OCCLUSIONMAP].IsValid() && laneMask > 0.01f)
     {
-        float4 markSample  = material.textures[OCCLUSIONMAP].Sample(
-            sampler_objectshader, float4(laneUV, 0, 0));
+        float4 markSample  = material.textures[OCCLUSIONMAP].SampleGrad(
+            sampler_objectshader, float4(laneUV, 0, 0),
+            float4(laneUVdx, 0, 0), float4(laneUVdy, 0, 0));
         float  blendWeight = markSample.a * laneMask * (1.0f - jbZone); // no lane stripes across the crossing
         albedo    = lerp(albedo,    markSample.rgb, blendWeight);
         roughness = lerp(roughness, 0.45f,          blendWeight);
@@ -788,7 +855,8 @@ float4 main(PixelInput input) : SV_TARGET
         float3 gravelAlbedo;
         float  gravelRoughness;
         float  gravelAO;
-        SampleRoadGravel(roadTypeBufferIdx, worldPos, gravelAlbedo, gravelRoughness, gravelAO);
+        SampleRoadGravel(roadTypeBufferIdx, worldPos, roadLodScale,
+                         gravelAlbedo, gravelRoughness, gravelAO);
 
         albedo    = lerp(gravelAlbedo,    albedo,    roadMask);
         roughness = lerp(gravelRoughness, roughness, roadMask);

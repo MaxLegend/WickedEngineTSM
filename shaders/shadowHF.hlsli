@@ -320,6 +320,156 @@ inline half3 shadow_cube(in ShaderEntity light, in float3 Lunnormalized, in min1
 
 #endif // SHADOW_SAMPLING_DISK
 
+// ============================================================================================
+// VSM — VIRTUAL SHADOW MAPS (socrep). Pixel-shader-side sampler for the sun.
+// --------------------------------------------------------------------------------------------
+// Replaces the cascade lookup in light_directional when FrameCB.vsm.enabled != 0. Structure:
+//   world P -> light space -> pick the FINEST clipmap level whose window contains it
+//           -> page coords -> page table -> physical page in the pool -> SampleCmp
+// Returns false when no resident page covers P (level windows exhausted, or the page has not
+// been rasterized yet). The caller then runs the ordinary cascade path, which is why a cold or
+// budget-starved cache degrades to "slightly coarser shadows" instead of holes.
+//
+// The PCF kernel never leaves the page it started in: pages are stored padded by
+// VSM_PAGE_BORDER texels and FrameCB.vsm.filter_radius is clamped to that border on the CPU.
+// That is what allows ONE page-table resolve per pixel instead of one per PCF tap.
+// ============================================================================================
+inline bool vsm_shadow_directional(in float3 P, in float NdotL, out half3 shadow)
+{
+	shadow = 1;
+
+	[branch]
+	if (GetFrame().vsm.enabled == 0 || GetFrame().vsm.buffer_pagetable < 0 || GetFrame().vsm.texture_pool < 0)
+		return false;
+
+	// Page table is a flat typed buffer, level-major:
+	//   index = level * VSM_PAGES_PER_LEVEL_SIDE^2 + py * VSM_PAGES_PER_LEVEL_SIDE + px
+	// A buffer rather than a texture because GraphicsDevice exposes UpdateBuffer but no
+	// UpdateTexture, and this 20 KB table is rewritten from the CPU every frame.
+	Buffer<uint> buffer_pagetable = bindless_buffers_uint[descriptor_index(GetFrame().vsm.buffer_pagetable)];
+	Texture2D<float> texture_pool = bindless_textures_float[descriptor_index(GetFrame().vsm.texture_pool)];
+
+	// Level from VIEW DISTANCE, mirroring VirtualShadowMap::LevelForDistance on the CPU: level i
+	// serves (d0*2^(i-1), d0*2^i]. Picking by distance rather than by "finest window that contains
+	// me" is what keeps a level's page count small and roughly constant — level 0 then covers a few
+	// tens of metres around the camera instead of its entire window.
+	const float view_distance = distance(P, GetCamera().position);
+	uint level_start = 0;
+	[flatten]
+	if (view_distance > GetFrame().vsm.level0_distance)
+	{
+		level_start = (uint)min(ceil(log2(view_distance / GetFrame().vsm.level0_distance)),
+			(float)(GetFrame().vsm.level_count - 1));
+	}
+
+	// Walk outwards from there: a coarser level is always an acceptable answer (it merely looks
+	// softer), which is what lets a not-yet-resident page degrade instead of punching a hole.
+	[loop]
+	for (uint level = level_start; level < GetFrame().vsm.level_count; ++level)
+	{
+		const float4 origin = GetFrame().vsm.level_origin[level];	// xy = window corner, z = texels/m, w = extent
+		const float texel_size = 1.0 / origin.z;
+
+		const float3 ls = mul(GetFrame().vsm.light_view, float4(P, 1)).xyz;
+		const float2 local = ls.xy - origin.xy;
+
+		// One page of margin on every side, half-open at the top. This is exactly the region the CPU
+		// allocates pages for (VirtualShadowMap::CollectRequests skips the outer page ring), so a
+		// pixel can never select a level whose page was deliberately never allocated. The margin
+		// itself exists so the coarser level always has somewhere to take over.
+		const float page_world = float(VSM_PAGE_SIZE) / origin.z;
+		[branch]
+		if (any(local < page_world) || any(local >= origin.w - page_world))
+			continue;
+
+		const float2 virtual_texel = local * origin.z;
+		const uint2 page_xy = uint2(virtual_texel) / VSM_PAGE_SIZE;
+
+		const uint entry = buffer_pagetable[level * (VSM_PAGES_PER_LEVEL_SIDE * VSM_PAGES_PER_LEVEL_SIDE) +
+			page_xy.y * VSM_PAGES_PER_LEVEL_SIDE + page_xy.x];
+		[branch]
+		if (!VSM_IsPageValid(entry))
+			continue; // not rasterized yet -> try a coarser level, then the cascade fallback
+
+		const uint2 slot = uint2(VSM_UnpackPageX(entry), VSM_UnpackPageY(entry));
+		const float2 in_page = virtual_texel - float2(page_xy * VSM_PAGE_SIZE);
+
+		// Y IS FLIPPED, X IS NOT. The page was rasterized through an ortho projection whose light
+		// space +Y maps to NDC +1, and a viewport puts NDC +1 at the TOP row of the page's rectangle
+		// in the pool — the same flip clipspace_to_uv (globals.hlsli) applies on the cascade path.
+		// Sampling with an unflipped row mirrors every page about its own horizontal centre line:
+		// exact at the centre, wrong by (terrain slope x distance from centre) towards the edges.
+		// That reads on screen as parallel bands of constant light-space Y, one per page row, which
+		// do not deform over terrain because they are defined purely in light space.
+		const float2 in_pool = float2(
+			float(VSM_PAGE_BORDER) + in_page.x,
+			float(VSM_PAGE_SIZE + VSM_PAGE_BORDER) - in_page.y);
+		const float2 uv = (float2(slot * VSM_PAGE_SIZE_PADDED) + in_pool) * GetFrame().vsm.pool_texel_rcp;
+
+		// Reversed Z, mirroring the ortho projection the page was rendered with
+		// (light-space level_depth.x maps to 0, level_depth.x - 1/level_depth.y maps to 1).
+		const float4 depth_params = GetFrame().vsm.level_depth[level];
+		float cmp = (depth_params.x - ls.z) * depth_params.y;
+
+		// SLOPE-SCALED RECEIVER BIAS, in metres along the light axis, converted to depth by
+		// depth_params.y (= 1 / metres of Z range) so one setting behaves the same on every level.
+		//
+		// This has to be done on the DEPTH, never by displacing P. An earlier version pushed the
+		// receiver along its normal by (filter_radius + 1) texels: fine at level 0 (0.19 m) but
+		// 6 m at level 5 and 12 m at level 6, because the texel doubles per level. That moved the
+		// sample point metres away from the surface, detached shadows, and — since which level a
+		// pixel can actually use is quantized to the page grid — drew the boundary as hard-edged
+		// squares. Biasing the comparison instead leaves the sample position exactly where it is.
+		//
+		// The slope term is the real anti-acne quantity: one texel of lateral extent hides
+		// texel * tan(angle between the surface and the light) of depth range, and that is exactly
+		// how far a flat-shaded texel can self-occlude. The rasterizer's own constant bias cannot
+		// help here — it is expressed in units of the depth FORMAT, and on the D32_FLOAT pool the
+		// values tuned for the D16 cascade atlas (RSTYPE_SHADOW's -10, the terrain's -1) come out
+		// effectively zero.
+		const float cos_l = max(NdotL, 0.15);					// clamped: tan explodes at grazing angles
+		const float tan_l = sqrt(saturate(1.0 - cos_l * cos_l)) / cos_l;
+		const float slope_bias = texel_size * (GetFrame().vsm.filter_radius + 1.0) * min(tan_l, 4.0);
+		cmp += (slope_bias + GetFrame().vsm.depth_bias) * depth_params.y;
+
+		// Clamp region: the padded page, inset by half a texel so filtering cannot bleed into the
+		// neighbouring page's border.
+		const float2 clamp_min = (float2(slot * VSM_PAGE_SIZE_PADDED) + 0.5) * GetFrame().vsm.pool_texel_rcp;
+		const float2 clamp_max = (float2(slot * VSM_PAGE_SIZE_PADDED) + float(VSM_PAGE_SIZE_PADDED) - 0.5) * GetFrame().vsm.pool_texel_rcp;
+
+		// Accumulate in float: 16 comparison taps summed in half lose visible precision in the
+		// penumbra, which shows up as banded soft edges.
+		float sum = 0;
+#ifdef DISABLE_SOFT_SHADOWMAP
+		sum = texture_pool.SampleCmpLevelZero(sampler_cmp_depth, clamp(uv, clamp_min, clamp_max), cmp);
+#else
+		const float2 spread = GetFrame().vsm.filter_radius * GetFrame().vsm.pool_texel_rcp;
+#ifdef SHADOW_SAMPLING_DISK
+		for (min16uint i = 0; i < soft_shadow_sample_count; ++i)
+		{
+			const float2 sample_uv = clamp(mad(vogel_points[i], spread, uv), clamp_min, clamp_max);
+			sum += texture_pool.SampleCmpLevelZero(sampler_cmp_depth, sample_uv, cmp);
+		}
+		sum *= soft_shadow_sample_count_rcp;
+#else
+		// Fixed 3x3 grid fallback for builds that compile out the Vogel disk.
+		for (int y = -1; y <= 1; ++y)
+		for (int x = -1; x <= 1; ++x)
+		{
+			const float2 sample_uv = clamp(mad(float2(x, y), spread, uv), clamp_min, clamp_max);
+			sum += texture_pool.SampleCmpLevelZero(sampler_cmp_depth, sample_uv, cmp);
+		}
+		sum /= 9.0;
+#endif // SHADOW_SAMPLING_DISK
+#endif // DISABLE_SOFT_SHADOWMAP
+
+		shadow = (half3)sum.xxx;
+		return true;
+	}
+
+	return false;
+}
+
 inline half shadow_2D_volumetricclouds(float3 P)
 {
 	// Project into shadow map space (no need to divide by .w because ortho projection!):

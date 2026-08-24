@@ -154,6 +154,7 @@ namespace wi::enums
 		VSTYPE_LENSFLARE,
 		VSTYPE_DDGI_DEBUG,
 		VSTYPE_SCREEN,
+		VSTYPE_VSM_PAGECLEAR, // MODIFY (socrep): VSM page pool clear, viewport per instance
 
 
 		// pixel shaders

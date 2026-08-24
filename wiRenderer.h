@@ -13,6 +13,7 @@
 #include "wiVector.h"
 #include "wiSpinLock.h"
 #include "wiAllocator.h"
+#include "wiVirtualShadowMap.h" // MODIFY (socrep): VSM config/stats types in the public API
 
 #include <memory>
 #include <limits>
@@ -138,6 +139,28 @@ namespace wi::renderer
 	void SetCDLODTerrainShadowsEnabled(bool value);
 	bool GetCDLODTerrainShadowsEnabled();
 
+	// MODIFY (socrep): VIRTUAL SHADOW MAPS — the alternative sun-shadow technique, chosen in
+	// Graphics Settings ("Shadow Technique"). See wiVirtualShadowMap.h for the design and
+	// shadowHF.hlsli::vsm_shadow_directional for the sampler. Switching is live and safe: with VSM
+	// off, frameCB.vsm is zeroed and every shader stays on the cascade path bit for bit.
+	void SetVirtualShadowMapsEnabled(bool value);
+	bool GetVirtualShadowMapsEnabled();
+	// Applies clipmap/pool/budget settings. A change to the pool size or the level layout drops the
+	// whole page cache and reallocates the GPU pool on the next frame.
+	void SetVirtualShadowMapConfig(const wi::vsm::Config& config);
+	const wi::vsm::Config& GetVirtualShadowMapConfig();
+	// Per-frame page accounting (resident / requested / rendered / evicted). For the debug panel.
+	const wi::vsm::Stats& GetVirtualShadowMapStats();
+	// Tells the shadow system that world geometry inside `aabb` appeared, moved or disappeared, so
+	// every cached page covering it must be redrawn. Call it from building placement/removal, tree
+	// planting, road building, terrain sculpting, quarry carving — anything that changes a caster.
+	// No-op while VSM is disabled (the cascade path redraws everything anyway).
+	void InvalidateShadowRegion(const wi::primitive::AABB& aabb);
+	// World-scale discontinuity (save loaded, terrain regenerated, camera teleported across the map):
+	// every cached page is stale at once. Refills gradually under the page budget, still sampling the
+	// old content in the meantime, so there is no flash of missing shadows.
+	void InvalidateAllShadowRegions();
+
 	// MODIFY: master switch for WATER PLANAR REFLECTIONS ("Water Planar Reflections" in Graphics
 	// Settings). The engine only raises visibility_main.planar_reflection_visible for its own
 	// ocean (weather.IsOceanEnabled()) or for objects flagged IsRequestPlanarReflection — this
@@ -162,6 +185,14 @@ namespace wi::renderer
 		float height_min = 0.0f;               // heightmap 0.0 -> this world Y
 		float height_max = 0.0f;               // heightmap 1.0 -> this world Y
 		int heightmap = -1;                    // bindless SRV descriptor index of the R32F heightfield
+		// MEASURED relief span of the loaded heightfield, as opposed to the ENCODING range above.
+		// Every shipped map uses a fraction of [height_min, height_max] (which on this project is
+		// -220 .. 3120 m), so anything that reasons about "how thick is the band of ground" — the
+		// VSM receiver slab, for one — must use these or it inflates its answer by an order of
+		// magnitude. CPU-side only; the shader side keeps decoding with height_min/height_max.
+		// Leave max <= min to say "not measured", and callers fall back to the encoding range.
+		float relief_min = 0.0f;
+		float relief_max = 0.0f;
 	};
 	void SetCDLODGroundParams(const CDLODGroundParams& params);
 	const CDLODGroundParams& GetCDLODGroundParams();
@@ -476,6 +507,17 @@ namespace wi::renderer
 	void DrawMoon(wi::graphics::CommandList cmd);
 	// Draw shadow maps for each visible light that has associated shadow maps
 	void DrawShadowmaps(
+		const Visibility& vis,
+		wi::graphics::CommandList cmd
+	);
+	// MODIFY (socrep): VIRTUAL SHADOW MAPS. Rasterizes this frame's dirty clipmap pages into the
+	// physical page pool. Call it right after DrawShadowmaps, in the same command list — the two
+	// coexist by design: the cascade path stays alive as the guaranteed-coverage fallback for
+	// pixels whose page is not resident yet, and for the consumers that still expect cascades
+	// (volumetric light / clouds through furthest_cascade_volumetrics, the rain blocker, and
+	// coloured transparent shadows). With VSM on, the game reduces the sun to a SINGLE far cascade,
+	// so that fallback costs a quarter of what the 4-cascade layout did.
+	void DrawVirtualShadowMaps(
 		const Visibility& vis,
 		wi::graphics::CommandList cmd
 	);

@@ -413,6 +413,14 @@ namespace wi
 		// Must fire BEFORE RenderPassBegin, same as terrainDecalPrepareCallback.
 		std::function<void(wi::graphics::CommandList)> oreOverlayPrepareCallback;
 		std::function<void(wi::graphics::CommandList)> oreOverlayRenderCallback;
+		// MODIFY - Vegetation impostors (socrep far forest, TreeImpostorSystem).
+		// PREPARE bakes the billboard atlas and uploads the instance buffer, so it must run
+		// OUTSIDE any render pass — it is issued in the main-camera prepass command list next
+		// to RefreshImpostors, and rebinds the camera CB when it is done.
+		// RENDER draws the billboards inside the opaque scene pass, AFTER the CDLOD terrain
+		// callback: the terrain is what writes the depth that hides trees behind hills.
+		std::function<void(wi::graphics::CommandList)> vegetationImpostorPrepareCallback;
+		std::function<void(wi::graphics::CommandList)> vegetationImpostorRenderCallback;
 		// MODIFY - Citizens instanced rendering (after ore overlay, inside scene render pass)
 		std::function<void(wi::graphics::CommandList)> citizensRenderCallback;
 		// MODIFY - Infrastructure GPU wire rendering (alpha-blended catenary wires, after citizens)

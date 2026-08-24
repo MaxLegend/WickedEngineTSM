@@ -41,8 +41,12 @@ if (waterHeightTextureIndex >= 0 && waterFlowTextureIndex >= 0)
 
     waterDepthVal = centerDepth;
 
-    // Wet-cell guard: if bilinear depth is zero, keep surfaceHeight at terrain level
-    // (dry cells in height texture store terrainHeight+0, bilinear blends naturally)
+    // The height texture already carries the correct surface for BOTH cases: a wet cell
+    // holds its water level, and a dry cell adjacent to water holds the EXTRAPOLATED level
+    // of its wettest 4-neighbour (waterBufferToTextureCS). That extrapolation is what keeps
+    // the surface horizontal past the shore instead of ramping up to the dry cell's terrain
+    // height — the ramp was the "water climbs the bank as a triangle" artifact, because the
+    // per-pixel shoreline can only cut where the surface is below the ground.
     surfaceHeight = centerHeight;
 
     // Depth gradient for PS edge detection (using linear sampling for consistency)
@@ -61,14 +65,20 @@ if (waterHeightTextureIndex >= 0 && waterFlowTextureIndex >= 0)
     worldPos.y = surfaceHeight;
 
     const float ABSOLUTE_MIN_DEPTH = 0.001;
-    bool hasWater = (waterDepthVal >= ABSOLUTE_MIN_DEPTH);
+    // Geometry gate follows the PS draw threshold at HALF strength. The PS cuts on the true
+    // per-pixel depth while this is the coarser per-cell depth, so gating at the full threshold
+    // would punch holes in cells whose pixels are individually deeper than their cell average.
+    // Half keeps a margin of geometry for the PS to carve, while still removing the vast sheet
+    // of sub-millimetre cells a spreading river leaves behind.
+    const float MIN_DEPTH_VS = max(ABSOLUTE_MIN_DEPTH, waterMinDrawDepth * 0.5);
+    bool hasWater = (waterDepthVal >= MIN_DEPTH_VS);
 
     // With the per-pixel shoreline available, a dry vertex ADJACENT to water must stay on
     // screen: its triangle is exactly where the PS carves the real (terrain-following)
     // water edge. Only vertices with no water in the 4-neighbourhood are culled, which
     // keeps the "don't rasterize the whole dry map" gate intact.
     bool perPixelShore = (terrainHeightmapIndex >= 0);
-    bool nearWater     = (neighborDepthMax >= ABSOLUTE_MIN_DEPTH);
+    bool nearWater     = (neighborDepthMax >= MIN_DEPTH_VS);
     bool keepVertex    = hasWater || (perPixelShore && nearWater);
 
     float edgeBlendFactor = 1.0;

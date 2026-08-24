@@ -57,19 +57,43 @@ struct WaterSimulationPushConstants
     float pressureMul;
     float inertiaMul;
 };
+// ---------------------------------------------------------------------------------------
+// WATER MODIFICATION BATCH
+// Every modification of one frame (brush clicks + every water source) is uploaded as an
+// ARRAY and applied by a SINGLE dispatch, which accumulates all of them into the cell
+// before writing it back.
+//
+// Why: the old path issued one dispatch per modification against the same UAV with no
+// barrier in between. Each dispatch is an independent read-modify-write of the same cell,
+// so two overlapping modifications in one frame could read the same "before" value and the
+// last writer would WIN — the second modification overwrote the first instead of adding to
+// it (classic lost update). Summing inside one dispatch makes overlap exact and also drops
+// the per-modification dispatch cost (a full-grid dispatch each).
+// ---------------------------------------------------------------------------------------
+#ifndef WATER_MODIFICATION_MAX_BATCH
+#define WATER_MODIFICATION_MAX_BATCH 128
+#endif
+
+// One queued add/remove (32 bytes, 16-byte aligned).
+struct WaterModificationEntry
+{
+    float3 worldPosition;      // Center of modification (Y unused — the grid is 2D)
+    float  amount;             // Metres of water column at the centre (+add / -remove)
+
+    float  radius;             // Radius of effect (smoothstep falloff to 0 at the edge)
+    float3 padding;
+};
+
 // Push constants for water modification compute shader
 struct WaterModificationPushConstants
 {
     uint gridWidth;
     uint gridHeight;
     float cellSize;
-    float padding0;
+    uint modCount;             // entries to read from the batch buffer
 
-    float3 worldPosition;      // Center of modification
-    float amount;              // Amount to add/remove
-
-    float radius;              // Radius of effect
     float3 gridOrigin;         // Grid origin in world space
+    float padding0;
 };
 // Constant buffer for water rendering parameters
 CBUFFER(WaterRenderParams, CBSLOT_RENDERER_WATER)

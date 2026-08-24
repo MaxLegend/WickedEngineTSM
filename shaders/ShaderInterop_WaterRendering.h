@@ -117,8 +117,27 @@ CBUFFER(WaterSurfaceParams, CBSLOT_RENDERER_WATER_SURFACE)
     // Primary octave count — the hardest lever on NEAR water cost (one octave = 6 noise+pow per
     // pixel once the finite-difference normal is counted). Was a static const in the shader.
     int   waterWaveIterations;
-    float waterSurfacePad1;
-    float waterSurfacePad2;
+
+    // --- SCENE INTEGRATION (replaces the terrain wetmap) ---
+    // The wetmap darkened the ground under the water grid per terrain VERTEX, which never lined
+    // up with the per-pixel shoreline. Instead the water grounds itself:
+    //   * screen-space AO (camera texture_ao_index) scales ambient + sky/probe reflection, so
+    //     water in a gorge or under a bridge is no longer lit as if it were in the open;
+    //   * a CONTACT band darkens the last waterContactDepth metres of depth toward the shore
+    //     by waterContactStrength, which reads as the contact shadow of the bank.
+    float waterContactDepth;        // metres of depth the contact band spans (0 = off)
+    float waterContactStrength;     // 0 = no darkening, 1 = black at the waterline
+
+    // --- DRAW THRESHOLD (visual only, the simulation keeps every drop) ---
+    // A spreading river leaves a trail of cells holding thousandths of a millimetre of water.
+    // They are physically real but read as a rash of flat grey puddles with no shoreline, which
+    // is exactly what a sheet-flow river should NOT look like. Anything shallower than
+    // waterMinDrawDepth is simply not drawn; the band above it ramps alpha in so the new edge
+    // is a shoreline, not a hard cut.
+    float waterMinDrawDepth;        // metres; 0 = draw everything (old behaviour)
+    float waterDrawFadeBand;        // metres above the threshold that alpha ramps over
+    float waterSurfacePad3;
+    float waterSurfacePad4;
 };
 // Push constants for water surface rendering
 // struct WaterSurfacePushConstants
