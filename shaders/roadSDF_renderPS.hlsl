@@ -54,6 +54,9 @@
 #include "objectHF.hlsli"
 #include "ShaderInterop_RoadSDF.h"
 #include "texelChecker.hlsli"   // shared texel-density checker (debug mode ROAD_DEBUG_CHECKER_BASE + cell)
+#include "terrainFBM.hlsli"     // ANTI-TILING C: kTerrainDualFreqRatio + TerrainDualFreqMix, shared
+                                // verbatim with the terrain so asphalt and ground dissolve their
+                                // repeat with the SAME field at the SAME scale
 
 // =============================================================================
 // Noise helpers (procedural asphalt fallback)
@@ -82,7 +85,7 @@ float ValueNoise(float2 uv)
 // Decode packed G channel: intH + roadType * 0.01 + fracH * 0.001
 // =============================================================================
 
-void DecodeHeightType(float packedG, out float outHeight, out uint outType)
+void DecodeHeightType(float packedG, out float outHeight, out uint outType, out bool outIsApron)
 {
     float intG  = floor(packedG);
     float fracG = packedG - intG;
@@ -92,9 +95,14 @@ void DecodeHeightType(float packedG, out float outHeight, out uint outType)
     // floor() then decodes type-1 — a road type with no per-type texture → BASECOLORMAP
     // (the random yellow squares on inclined SDF roads). Rounding to nearest tolerates ±0.5 of
     // noise and is still exact (the fracH contribution <0.1 never reaches the next type).
-    outType     = (uint)clamp(floor(fracG * 100.0f + 0.5f), 0.0f, (float)(ROAD_TYPE_COUNT - 1u));
-    float fracH = (fracG - (float)outType * 0.01f) * 1000.0f;
-    outHeight   = intG + fracH;
+    // (socrep) Bit 3 of the type (+8) is the BUILDING APRON marker — see roadSDF_generateCS.
+    // Types only ever reach 6, so the raw value 0..14 stays inside the same encoding budget and
+    // costs no precision; mask it off before the value is used as a type.
+    uint rawType = (uint)clamp(floor(fracG * 100.0f + 0.5f), 0.0f, 15.0f);
+    outIsApron   = (rawType & 8u) != 0u;
+    float fracH  = (fracG - (float)rawType * 0.01f) * 1000.0f;
+    outHeight    = intG + fracH;
+    outType      = min(rawType & 7u, ROAD_TYPE_COUNT - 1u);
 }
 
 // ============================================================================
@@ -246,12 +254,17 @@ float4 main(PixelInput input) : SV_TARGET
     // Lane count from the POINT-sampled alpha (the laneCount*10 term is non-interpolable).
     // V1 stays smooth: take it from the bilinear alpha minus the exact lane term
     // (laneCount is uniform across the visible road body, so the two agree there).
-    uint  laneCount = (uint)clamp(floor(sdfPacked.a * 0.1f), 1.0f, 12.0f);
+    // (socrep) Upper bound raised 12 -> 64. A building apron is ONE wide capsule, and it declares
+    // a laneCount of (apron width / lane width) precisely so its perLaneWidth — and therefore its
+    // asphalt tile size in METRES — comes out identical to a real road's. A 40 m yard needs ~13
+    // of those, so the old cap of 12 would have silently re-stretched exactly what it fixes.
+    uint  laneCount = (uint)clamp(floor(sdfPacked.a * 0.1f), 1.0f, 64.0f);
     float V1        = saturate(sdfSample.a - (float)laneCount * 10.0f);
 
     float roadHeight1;
     uint  roadType;
-    DecodeHeightType(sdfPacked.g, roadHeight1, roadType); // POINT sample: no cross-texel type bleed
+    bool  isApron;
+    DecodeHeightType(sdfPacked.g, roadHeight1, roadType, isApron); // POINT sample: no cross-texel type bleed
 
     // Debug mode — stored as int cast to float in userdata.z.
     int debugMode = (int)material.userdata.z;
@@ -311,7 +324,11 @@ float4 main(PixelInput input) : SV_TARGET
 
     const float curbHeightVal = 0.15f;
     // abs(V1-0.5)*2 > 0.76: in curb/sidewalk zone — lift by curbHeight (edgeDist defined below in section 7)
-    float displacedHeight = (abs(V1 - 0.5f) * 2.0f > 0.76f) ? roadHeight1 + curbHeightVal : roadHeight1;
+    // (socrep) A building apron has no kerb — section 7 zeroes its curb/sidewalk MASKS, and this is
+    // the matching geometric half: without it the yard would keep a 15 cm lip around its rim, and
+    // that lip would run right across the seam where the apron meets the carriageway.
+    float displacedHeight = (!isApron && abs(V1 - 0.5f) * 2.0f > 0.76f)
+                          ? roadHeight1 + curbHeightVal : roadHeight1;
 
     // =========================================================================
     // 4. GEOMETRIC NORMAL
@@ -340,21 +357,53 @@ float4 main(PixelInput input) : SV_TARGET
     if (roadHeight1 - worldPos.y > 1.5f)
         discard;
 
-    // ASPHALT TILE SIZE (socrep): how many LANE WIDTHS one texture tile spans.
-    //   1.0 = one tile per lane  — a 2-lane road showed TWO tiles across its width (old look:
-    //         the asphalt pattern visibly repeated per lane and read as a small, busy texture);
-    //   0.5 = one tile per TWO lane widths — exactly ONE tile across a standard 2-lane road.
-    // Applied to BOTH axes so texels stay square, and to the junction patch below so a crossing
-    // keeps the same texel density as the roads feeding it. Lane MARKINGS deliberately keep the
-    // raw texScale (section 7b): their stripe length must not double along with the asphalt.
-    const float ROAD_ASPHALT_TILE_SCALE = 0.5f;
-    const float asphaltScale = texScale * ROAD_ASPHALT_TILE_SCALE;
+    // ASPHALT TILE SIZE (socrep) — expressed in METRES, not in lane widths.
+    //
+    // It used to be "how many lane widths one tile spans" (0.5 = one tile per two lane widths).
+    // That reads fine for a road, where perLaneWidth is always the config lane width, but it is
+    // a RELATIVE unit: anything whose perLaneWidth differs — a building apron is one wide
+    // capsule — got its texture scaled by its own size. A small yard came out near the terrain's
+    // density and a big one several times coarser, purely because it was bigger.
+    //
+    // Metric instead: one tile spans ROAD_ASPHALT_TILE_METERS of ground, full stop. U1 and
+    // V1*laneCount are both in units of perLaneWidth, and perLaneWidth is ROAD_LANE_WIDTH_M for
+    // roads AND (by construction, see RoadSDFSystem::AddBuildingApron) for aprons, so
+    //   uv = (distance in perLaneWidth units) * (ROAD_LANE_WIDTH_M / tileMetres)
+    // is metric for both. texScale is deliberately NOT part of this any more — it stays the lane
+    // MARKING knob (section 7b), whose stripe length must not move with the asphalt.
+    //
+    // ROAD_LANE_WIDTH_M mirrors RoadSDFConfig::laneWidth. Keep the two in step; the SDF has no
+    // channel left to carry it per-texel.
+    // THE one knob for asphalt texel density. Reference points on the default world (1024^2
+    // asphalt texture, 4096 m map, xzScale 4, VT tiling 128):
+    //     6 m ≈ 171 texels/m — the original. Several times denser than anything around it: the
+    //                          tile went sub-pixel at strategy camera heights and the road read
+    //                          as featureless grey mush laid over a landscape that has visible
+    //                          structure.
+    //   256 m ≈   4 texels/m — the terrain's VIRTUAL TEXTURE density (16384 texels / 4096 m),
+    //                          i.e. what the ground actually resolves. Tried, and it is the
+    //                          opposite extreme: the terrain rescues its coarse VT base with a
+    //                          live high-frequency DETAIL layer, the road has no equivalent, so
+    //                          the asphalt simply lost all surface detail.
+    //    32 m ≈  32 texels/m — HERE. Between the two: the tile is comfortably above pixel size
+    //                          at gameplay distances (so the asphalt reads as asphalt at a
+    //                          believable scale) without out-resolving the ground it lies on.
+    //                          Also back under ROAD_ANTITILE_MAX_TILE_M, so the dual-frequency
+    //                          anti-tiling below switches itself back on to break up the repeat.
+    // ROAD_LANE_WIDTH_M mirrors RoadSDFConfig::laneWidth — the SDF has no channel left to carry
+    // it per-texel, so the two must be kept in step by hand.
+    const float ROAD_LANE_WIDTH_M        = 3.0f;
+    const float ROAD_ASPHALT_TILE_METERS = 32.0f;
+    const float asphaltScale = ROAD_LANE_WIDTH_M / ROAD_ASPHALT_TILE_METERS;
 
     // V1 spans [0..1] across full road width; U1 = arcLength / perLaneWidth.
     // For 1:1 texel density V must advance at the same world-space rate as U:
     //   V1 * laneCount = signedLat / perLaneWidth  (one tile per lane-width, like U).
     // asphaltScale applied to both axes keeps square tiles at any scale setting.
-    float2 roadUV1 = float2(frac(V1 * (float)laneCount * asphaltScale), frac(U1 * asphaltScale));
+    // Keep the UNFRAC'd value: the anti-tiling second sample must be frac(raw * ratio), and
+    // frac(frac(raw) * ratio) is a different (broken) function.
+    const float2 roadUVraw = float2(V1 * (float)laneCount * asphaltScale, U1 * asphaltScale);
+    float2 roadUV1 = frac(roadUVraw);
     float2 worldUV = worldPos.xz * 0.05f;
 
     // =========================================================================
@@ -510,6 +559,16 @@ float4 main(PixelInput input) : SV_TARGET
     curbMask     *= (1.0f - jbZone);
     sidewalkMask *= (1.0f - jbZone);
 
+    // (socrep) A BUILDING APRON is a paved yard, not a road: no kerb, no pavement strip. Beyond
+    // looking wrong, the ring would run straight through the seam where the apron meets the
+    // street — a kerb across the carriageway.
+    [flatten]
+    if (isApron)
+    {
+        curbMask     = 0.0f;
+        sidewalkMask = 0.0f;
+    }
+
     float asphaltMask  = saturate(1.0f - curbMask - sidewalkMask);
 
     // =========================================================================
@@ -534,7 +593,10 @@ float4 main(PixelInput input) : SV_TARGET
 
     float2 laneUV  = float2(frac(V1 * markVRepeat * markVStripeScale), frac(U1 * texScale * markURepeat));
     // Lane markings visible only on asphalt zone; fade out at curb boundary (edgeDist > 0.76).
-    float laneMask = 1.0f - smoothstep(0.76f, 0.84f, edgeDist);
+    // (socrep) Never on a building apron — a yard has no lanes to mark, and with the apron's
+    // laneCount (chosen for metric tiling, so 10+ on a big plot) the stripe texture would tile
+    // across it a dozen times.
+    float laneMask = isApron ? 0.0f : (1.0f - smoothstep(0.76f, 0.84f, edgeDist));
 
     // =========================================================================
     // 7c. TEXEL-DENSITY LOD + ANALYTIC SAMPLING GRADIENTS  (socrep)
@@ -591,6 +653,41 @@ float4 main(PixelInput input) : SV_TARGET
     // correct — they only need the same distance scaling.
     float2 patchUVdx = ddx_coarse(patchUV) * roadLodScale;
     float2 patchUVdy = ddy_coarse(patchUV) * roadLodScale;
+
+    // =========================================================================
+    // 7d. ANTI-TILING C — dual-frequency mix (socrep), the terrain's mechanism reused verbatim.
+    //
+    // Asphalt now tiles at a fixed size in METRES, which is exactly what a building apron needed
+    // — but it also means a big paved yard is a continuous surface showing that tile a hundred
+    // times over. The terrain solved the identical problem for its material layers: sample a
+    // second time at a NON-HARMONIC scale (0.41 — the two periods never re-align into a bigger
+    // visible period) and cross-fade by a low-frequency FBM mask, so the obvious repeat
+    // dissolves. Ratio and mask come from terrainFBM.hlsli, so asphalt and ground break up
+    // with the same field at the same world scale instead of fighting each other.
+    //
+    // Bounded cost: ONE extra albedo tap (the repeat you notice is colour, not normal/roughness)
+    // and only in the near field — past ROAD_ANTITILE_FAR the tile is already sub-pixel and the
+    // distance LOD above has taken over, so the tap would buy nothing at full price.
+    // =========================================================================
+    // Auto-disabled once the tile is too big to repeat visibly (the mask + second tap exist to
+    // dissolve a repeat, and a 256 m tile never shows twice on one road). Comparison of two
+    // compile-time constants → the block folds away entirely when it is off, so retuning
+    // ROAD_ASPHALT_TILE_METERS switches the anti-tiling on and off by itself at no idle cost.
+    // At the current 32 m it is ON: a large paved yard shows that tile dozens of times.
+    const float ROAD_ANTITILE_MAX_TILE_M = 48.0f;
+    const float ROAD_ANTITILE_FAR        = 150.0f;   // m — fully faded out here
+    float  antiTileFade = (ROAD_ASPHALT_TILE_METERS <= ROAD_ANTITILE_MAX_TILE_M)
+                        ? saturate(1.0f - roadCamDist / ROAD_ANTITILE_FAR) : 0.0f;
+    float  antiTileMix  = 0.0f;
+    float2 roadUV2 = 0, roadUV2dx = 0, roadUV2dy = 0;
+    [branch]
+    if (antiTileFade > 0.01f)
+    {
+        antiTileMix = TerrainDualFreqMix(worldPos.xz) * antiTileFade; // [0.25,0.75] near, 0 far
+        roadUV2     = frac(roadUVraw * kTerrainDualFreqRatio);
+        roadUV2dx   = roadUVdx * kTerrainDualFreqRatio;
+        roadUV2dy   = roadUVdy * kTerrainDualFreqRatio;
+    }
 
     // =========================================================================
     // 8. PBR MATERIAL SAMPLING — per-type bindless textures
@@ -686,6 +783,15 @@ float4 main(PixelInput input) : SV_TARGET
         // Per-type buffer path: separate texture per road type
         Texture2D<float4> albedoTex = bindless_textures[descriptor_index(perTypeAlbedoIdx)];
         float3 sampled = albedoTex.SampleGrad(sampler_objectshader, roadUV1, roadUVdx, roadUVdy).rgb;
+        // Anti-tiling C (section 7d): dissolve the base repeat against a second, non-harmonic
+        // scale. Before the junction crossfades below — the junction stamp is deliberately a
+        // single clean tiling and must not be broken up.
+        [branch]
+        if (antiTileMix > 0.01f)
+        {
+            float3 s2 = albedoTex.SampleGrad(sampler_objectshader, roadUV2, roadUV2dx, roadUV2dy).rgb;
+            sampled   = lerp(sampled, s2, antiTileMix);
+        }
         // Junction circle: crossfade to the patch tiling (same texel size, uniform orientation).
         // patchUV is affine and continuous over the whole disk (no frac), so plain Sample mips
         // cleanly and the stamp cannot swirl.
@@ -713,6 +819,15 @@ float4 main(PixelInput input) : SV_TARGET
         float3 sampled = (float3)material.textures[BASECOLORMAP].SampleGrad(
             sampler_objectshader, float4(roadUV1, 0, 0),
             float4(roadUVdx, 0, 0), float4(roadUVdy, 0, 0)).rgb;
+        // Anti-tiling C (section 7d) — same treatment as the per-type path above.
+        [branch]
+        if (antiTileMix > 0.01f)
+        {
+            float3 s2 = (float3)material.textures[BASECOLORMAP].SampleGrad(
+                sampler_objectshader, float4(roadUV2, 0, 0),
+                float4(roadUV2dx, 0, 0), float4(roadUV2dy, 0, 0)).rgb;
+            sampled = lerp(sampled, s2, antiTileMix);
+        }
         // Junction circle: crossfade to the patch tiling (same texel size, uniform orientation).
         [branch]
         if (jbTex > 0.01f)
@@ -904,8 +1019,10 @@ float4 main(PixelInput input) : SV_TARGET
             bindless_textures[descriptor_index(perTypeAlbedoIdx)].GetDimensions(tw, th);
             texDim = float2((float)tw, (float)th);
         }
-        float2 uvRaw = float2(V1 * (float)laneCount * asphaltScale, U1 * asphaltScale);
-        albedo    = CheckerAlbedo(uvRaw * texDim / cellTexels);
+        // Same UNFRAC'd asphalt UV the surface uses (roadUVraw), so the checker always measures
+        // exactly the density the road is actually shaded at — no second copy of the expression
+        // to drift out of sync when the tile size changes.
+        albedo    = CheckerAlbedo(roadUVraw * texDim / cellTexels);
         N_surface = N_geom;
         ao        = 1.0f;
         roughness = 0.9f;

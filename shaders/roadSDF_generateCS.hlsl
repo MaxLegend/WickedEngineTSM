@@ -295,6 +295,14 @@ void main(uint3 DTid : SV_DispatchThreadID)
 
         bool isMaster  = (flags & ROAD_FLAG_IS_MASTER)  != 0u;
 
+        // (socrep) APRON MARKER rides in the ROAD TYPE field. There is no spare channel — R/G/B/A
+        // are distance / height+type / U / V+laneCount — but the type only ever uses 0..6, so
+        // bit 3 of it is free. +8 flags the texel as a building apron; the PS masks it off before
+        // using the type to pick per-type textures, so an apron still gets exactly the asphalt of
+        // the road it copied its type from.
+        if ((flags & ROAD_FLAG_IS_APRON) != 0u)
+            roadType += 8.0f;
+
         float startY = data3.x;
         float endY   = data3.y;
         float ctrl1Y = data3.z;

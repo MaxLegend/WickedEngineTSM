@@ -68,6 +68,11 @@ static const uint ROAD_FLAG_HAS_SIDEWALK = (1u << 1);
 static const uint ROAD_FLAG_HAS_MARKING  = (1u << 2);
 static const uint ROAD_FLAG_IS_MASTER    = (1u << 3);  // master lane → road SDF + UV reference
 static const uint ROAD_FLAG_IS_TRAFFIC   = (1u << 4);  // traffic lane → lane marking SDF
+// (socrep) Building apron: cosmetic asphalt under a building's road zone. Rasterised like any
+// master lane, but the PS must know it is NOT a road — no lane markings and no kerb/pavement
+// bands, otherwise a stretched stripe and a kerb ring would be painted across the yard (and the
+// ring would cut straight through the point where the apron meets the street).
+static const uint ROAD_FLAG_IS_APRON     = (1u << 11);
 
 // =============================================================================
 // GPU Structures
