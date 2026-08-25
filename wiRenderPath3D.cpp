@@ -1419,6 +1419,13 @@ namespace wi
 			cmd = device->BeginCommandList();
 			wi::jobsystem::Execute(ctx, [this, cmd](wi::jobsystem::JobArgs args) {
 				wi::renderer::DrawShadowmaps(visibility_main, cmd);
+				// MODIFY (socrep): DYNAMIC CASCADE ATLAS. DrawShadowmaps above is frame-gated by
+				// SetShadowUpdateInterval and does nothing on most frames; this one runs EVERY
+				// frame and rasterises only the SHADOW_DYNAMIC casters (vehicles) into their own
+				// small atlas, using the same frozen cascade matrices. Must come after
+				// DrawShadowmaps: on update frames that pass is what (re)collects the caster list.
+				// No-op while the feature is off / interval == 1 / VSM is the active technique.
+				wi::renderer::DrawShadowmapsDynamic(visibility_main, cmd);
 				// MODIFY (socrep): VSM. Same command list, right after the cascade atlas: the two
 				// techniques coexist, with the (single, far) cascade acting as the guaranteed
 				// fallback for pages that are not resident yet. No-op while VSM is disabled.

@@ -6,6 +6,66 @@
 //#define SHADOW_SAMPLING_DITHERING		// enables dithering and temporal dithering for sampling, with this, shadows can use lower sample count but noise might be visible
 //#define SHADOW_SAMPLING_PCSS			// enables penumbra computation based on blocker search (percentage closer soft shadows)
 
+// ============================================================================================
+// DYNAMIC CASCADE ATLAS (socrep) — pixel-shader side.
+// --------------------------------------------------------------------------------------------
+// The main shadow atlas is redrawn only once every SetShadowUpdateInterval() frames. That is
+// invisible on buildings/trees/terrain and enormous for performance, but a vehicle's shadow then
+// lags its body by (interval x speed) metres. So MOVING casters (ObjectComponent::SHADOW_DYNAMIC)
+// are pulled OUT of that atlas and rasterised every frame into a second, small depth atlas that
+// holds ONLY the sun's cascades, using the SAME (frozen) cascade matrices — which is what lets a
+// pixel test both maps with one shadow_pos and take the darker answer:
+//
+//     shadow = min(static_atlas_pcf, dynamic_atlas_pcf)
+//
+// Cost is one extra 5-tap SampleCmp on a small texture, for the directional light only. Disabled
+// (index < 0) it compiles down to nothing.
+// ============================================================================================
+static const float2 dynamic_shadow_taps[4] = {
+	float2(-0.7,  0.3), float2( 0.3,  0.7),
+	float2( 0.7, -0.3), float2(-0.3, -0.7),
+};
+
+// uv01 = the cascade-local [0,1] uv (BEFORE shadowAtlasMulAdd) — the dynamic atlas has its own
+// layout (cascade slices side by side), so it cannot reuse the main atlas' mul-add.
+inline half3 sample_shadow_dynamic(float2 uv01, float cmp, uint cascade)
+{
+	const uint packed = GetFrame().shadow_dynamic_packed;
+	const uint cascade_count = packed & 0xFF;
+	const uint res = packed >> 8u;
+
+	[branch]
+	if (cascade_count == 0 || res == 0 || cascade >= cascade_count)
+		return 1;
+
+	Texture2D<half4> texture_shadowatlas_dynamic = bindless_textures_half4[descriptor_index(GetFrame().texture_shadowatlas_dynamic_index)];
+
+	const float slice_w = 1.0 / (float)cascade_count;
+	const float2 texel  = float2(1.0 / (float(res) * float(cascade_count)), 1.0 / float(res));
+
+	const float2 uv = float2((uv01.x + (float)cascade) * slice_w, uv01.y);
+	// The kernel must never leave this cascade's slice, or a car in cascade 1 would darken
+	// pixels at the matching uv of cascade 0. One texel of inset on every side.
+	const float2 lo = float2((float)cascade * slice_w + texel.x, texel.y);
+	const float2 hi = float2((float)(cascade + 1u) * slice_w - texel.x, 1.0 - texel.y);
+
+	float sum = texture_shadowatlas_dynamic.SampleCmpLevelZero(sampler_cmp_depth, clamp(uv, lo, hi), cmp).r;
+	[unroll]
+	for (uint i = 0; i < 4; ++i)
+	{
+		const float2 sample_uv = clamp(mad(dynamic_shadow_taps[i], texel * 1.5, uv), lo, hi);
+		sum += texture_shadowatlas_dynamic.SampleCmpLevelZero(sampler_cmp_depth, sample_uv, cmp).r;
+	}
+	return (half3)((sum * 0.2).xxx);
+}
+
+// True when the dynamic atlas exists AND this light is the one it was rendered for (the sun).
+inline bool dynamic_shadow_applies(in ShaderEntity light)
+{
+	return GetFrame().texture_shadowatlas_dynamic_index >= 0 &&
+		light.GetType() == ENTITY_TYPE_DIRECTIONALLIGHT;
+}
+
 #ifdef SHADOW_SAMPLING_DISK
 
 // "Vogel disk" sampling pattern based on: https://github.com/corporateshark/poisson-disk-generator/blob/master/PoissonGenerator.h
@@ -238,9 +298,17 @@ inline float4 shadow_border_clamp(in ShaderEntity light, in float slice)
 
 inline half3 shadow_2D(in ShaderEntity light, in float z, in float2 shadow_uv, in uint cascade, min16uint2 pixel = 0)
 {
+	const float2 uv01 = shadow_uv; // cascade-local uv, kept for the dynamic atlas (socrep)
 	shadow_uv.x += cascade;
 	shadow_uv = mad(shadow_uv, light.shadowAtlasMulAdd.xy, light.shadowAtlasMulAdd.zw);
-	return sample_shadow(shadow_uv, z, shadow_border_clamp(light, cascade), light.GetType() == ENTITY_TYPE_RECTLIGHT ? (half2(light.GetRadius(), light.GetLength()) * 0.025) : light.GetRadius(), pixel);
+	half3 shadow = sample_shadow(shadow_uv, z, shadow_border_clamp(light, cascade), light.GetType() == ENTITY_TYPE_RECTLIGHT ? (half2(light.GetRadius(), light.GetLength()) * 0.025) : light.GetRadius(), pixel);
+
+	// MODIFY (socrep): moving casters live in their own per-frame atlas — darker of the two wins.
+	[branch]
+	if (dynamic_shadow_applies(light))
+		shadow = min(shadow, sample_shadow_dynamic(uv01, z, cascade));
+
+	return shadow;
 }
 
 inline half3 shadow_cube(in ShaderEntity light, in float3 Lunnormalized, min16uint2 pixel = 0)
@@ -302,9 +370,17 @@ inline void shadow_border_shrink(in ShaderEntity light, inout float2 shadow_uv)
 inline half3 shadow_2D(in ShaderEntity light, in float z, in float2 shadow_uv, in uint cascade, in min16uint2 pixel = 0)
 {
 	shadow_border_shrink(light, shadow_uv);
+	const float2 uv01 = shadow_uv; // cascade-local uv, kept for the dynamic atlas (socrep)
 	shadow_uv.x += cascade;
 	shadow_uv = mad(shadow_uv, light.shadowAtlasMulAdd.xy, light.shadowAtlasMulAdd.zw);
-	return sample_shadow(shadow_uv, z, pixel);
+	half3 shadow = sample_shadow(shadow_uv, z, pixel);
+
+	// MODIFY (socrep): moving casters live in their own per-frame atlas — darker of the two wins.
+	[branch]
+	if (dynamic_shadow_applies(light))
+		shadow = min(shadow, sample_shadow_dynamic(uv01, z, cascade));
+
+	return shadow;
 }
 
 inline half3 shadow_cube(in ShaderEntity light, in float3 Lunnormalized, in min16uint2 pixel = 0)

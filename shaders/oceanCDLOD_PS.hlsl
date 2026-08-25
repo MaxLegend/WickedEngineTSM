@@ -257,19 +257,28 @@ float4 main(OceanPixelInput input) : SV_TARGET
 {
     // Per-pixel depth from heightmap — eliminates staircase from vertex-interpolated depth.
     // Falls back to oceanMaxVisibleDepth in open ocean (no heightmap or outside terrain bounds).
-    float pixelDepth = oceanMaxVisibleDepth;
+    // tUV / terrainUVValid are HOISTED out of the branch: the shore-foam block far below now
+    // computes the terrain slope from this same texel (it used to arrive interpolated from the
+    // VS, at a cost of 3 heightmap fetches per vertex over the entire sea — see
+    // oceanCDLOD_Common.hlsli). Keeping the UV alive costs 2 registers; recomputing it there
+    // would cost the same math twice.
+    float  pixelDepth     = oceanMaxVisibleDepth;
+    float2 tUV            = float2(0.0, 0.0);
+    float  terrainEnc     = 0.0;   // the centre heightmap sample, kept for the foam slope below
+    bool   terrainUVValid = false;
     [branch]
     if (oceanTerrainHeightmapIndex >= 0)
     {
-        float2 tUV = float2(
+        tUV = float2(
             (input.worldPos.x - terrainOriginX) * terrainInvSizeX,
             (input.worldPos.z - terrainOriginZ) * terrainInvSizeZ);
+        terrainUVValid = all(saturate(tUV) == tUV);
         [branch]
-        if (all(saturate(tUV) == tUV))
+        if (terrainUVValid)
         {
-            float enc      = bindless_textures_float[descriptor_index(oceanTerrainHeightmapIndex)]
+            terrainEnc     = bindless_textures_float[descriptor_index(oceanTerrainHeightmapIndex)]
                                  .SampleLevel(sampler_linear_clamp, tUV, 0);
-            float terrainY = terrainYMin + enc * terrainYRange;
+            float terrainY = terrainYMin + terrainEnc * terrainYRange;
             pixelDepth     = clamp(oceanLevelY - terrainY, 0.0, oceanMaxVisibleDepth);
         }
     }
@@ -383,8 +392,19 @@ float4 main(OceanPixelInput input) : SV_TARGET
         underwaterColor *= 1.0 + caustic * 0.45 * shallowVis;
     }
 
+    // PERF (depth gate): what comes back from the refraction fetch is immediately weighted by
+    // calculateExtinction() == exp(-opticalDepth * oceanExtinctionColor). Past the depth where the
+    // SLOWEST-decaying channel drops under one 8-bit step the sample cannot change the pixel by a
+    // representable amount, so the fetch (a full rtSceneCopy read + a UV perturb + the blend) is
+    // pure waste — and on a city-builder camera that is nearly EVERY water pixel on screen: the
+    // gate below fires at ~7.9 m with the shipped extinction (0.70,0.80,0.90) while the open sea
+    // sits at oceanMaxVisibleDepth == 25 m. The cutoff is derived from the CB rather than hardcoded
+    // so retuning the extinction colour moves it automatically; ln(255) = 5.545.
+    const float refrCutoff = 5.545 / max(min(min(oceanExtinctionColor.r, oceanExtinctionColor.g),
+                                             oceanExtinctionColor.b), 0.02);
     [branch]
-    if (oceanRefractionStrength > 0.001 && GetCamera().texture_refraction_index >= 0)
+    if (oceanRefractionStrength > 0.001 && opticalDepth < refrCutoff &&
+        GetCamera().texture_refraction_index >= 0)
     {
         float2 refrUV     = saturate(screenUV + N.xz * oceanRefractionStrength * 0.1 + rippleOffset);
         float3 refracted  = bindless_textures[descriptor_index(GetCamera().texture_refraction_index)]
@@ -460,9 +480,28 @@ float4 main(OceanPixelInput input) : SV_TARGET
         // Sync with wave crests: foam surges when a crest reaches the shore
         float wavePulse = smoothstep(0.0, SEA_HEIGHT * 0.6, waveH0) * foamDistFade;
 
+        // Terrain slope at the waterline. This USED to arrive as an interpolated VS output, which
+        // meant three heightmap SampleLevel calls on every vertex of the whole sea to serve a term
+        // read only inside this branch — a band a couple of metres of depth wide. Here it is TWO
+        // taps (the centre one is terrainEnc, already fetched for pixelDepth), on foam pixels
+        // only, and per-pixel rather than a 32x32-grid interpolation of the slope.
+        float depthGradient = 0.0;
+        [branch]
+        if (terrainUVValid)
+        {
+            const float gStep = 0.005;
+            const float hXn = bindless_textures_float[descriptor_index(oceanTerrainHeightmapIndex)]
+                                  .SampleLevel(sampler_linear_clamp, tUV + float2(gStep, 0), 0);
+            const float hZn = bindless_textures_float[descriptor_index(oceanTerrainHeightmapIndex)]
+                                  .SampleLevel(sampler_linear_clamp, tUV + float2(0, gStep), 0);
+            const float dX = abs(hXn - terrainEnc) * terrainYRange;
+            const float dZ = abs(hZn - terrainEnc) * terrainYRange;
+            depthGradient  = saturate(max(dX, dZ) * 1.5);
+        }
+
         // Steeper terrain gradient → sharper, more persistent foam band
         float edgeSharp = smoothstep(0.0, 0.7, foamDepthFade)
-                        * (1.0 + input.depthGradient * 2.0);
+                        * (1.0 + depthGradient * 2.0);
 
         float foamAmt = saturate((foamNoise * 0.65 + wavePulse * 0.35) * edgeSharp)
                       * oceanFoamIntensity;

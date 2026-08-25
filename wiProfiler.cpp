@@ -55,8 +55,23 @@ namespace wi::profiler
 
 		wi::Timer cpuTimer;
 
+		// MODIFY: these were UNINITIALIZED. -1 means "this buffer slot holds no timestamp pair".
+		// A GPU range that runs every frame overwrote the garbage before it was ever read, but a
+		// range that SKIPS frames (throttled shadow atlas, VT residency, ocean wave CS) leaves the
+		// slot of the frames it skipped untouched forever — and BeginFrame then indexed the mapped
+		// readback buffer with that garbage int. That is an out-of-bounds read of the mapped page
+		// AND the source of the 1e13..1e16 ms rows in the profiler overlay.
 		int gpuBegin[arraysize(queryResultBuffer)];
 		int gpuEnd[arraysize(queryResultBuffer)];
+
+		Range()
+		{
+			for (int i = 0; i < (int)arraysize(gpuBegin); ++i)
+			{
+				gpuBegin[i] = -1;
+				gpuEnd[i] = -1;
+			}
+		}
 
 		bool IsCPURange() const { return !cmd.IsValid(); }
 	};
@@ -97,6 +112,17 @@ namespace wi::profiler
 				assert(success);
 			}
 
+			// One-shot state line: proves the running binary has the per-slot query bookkeeping
+			// (a range that skips frames now reports its last REAL timing instead of whatever
+			// integer happened to be in the uninitialised slot). Norms: tsFreq is the GPU
+			// timestamp frequency in Hz (~1e7..1e9 on desktop parts); every row in the overlay
+			// must land in the 0..33 ms range after this.
+			wi::backlog::post("[wi::profiler] GPU timing ready | queries=" + std::to_string(desc.query_count) +
+				" slots=" + std::to_string((int)arraysize(queryResultBuffer)) +
+				" tsFreq=" + std::to_string(device->GetTimestampFrequency()) +
+				" | per-slot query bookkeeping ACTIVE",
+				wi::backlog::LogLevel::Success);
+
 #if PERFORMANCEAPI_ENABLED
 			superluminal_handle = PerformanceAPI_LoadFrom(L"PerformanceAPI.dll", &superluminal_functions);
 			if (superluminal_handle)
@@ -119,22 +145,44 @@ namespace wi::profiler
 		for (auto& x : ranges)
 		{
 			auto& range = x.second;
-			if (!range.in_use)
-				continue;
 
+			// MODIFY: the GPU readback is driven by the SLOT's own bookkeeping, not by in_use.
+			// in_use describes the PREVIOUS frame, while queryheap_idx alternates every frame, so
+			// the old `if (!range.in_use) continue;` gate meant a range was always asked about the
+			// OTHER slot than the one it had just written. For a range that runs every frame that
+			// happened to work out (the other slot was written one frame earlier); for a range that
+			// SKIPS frames it read a slot that may never have been written at all — garbage indices
+			// into the mapped readback page and the absurd row values that came with them.
+			// Timestamps written into a slot become readable exactly one buffer cycle later, which
+			// is the frame this loop sees them in, so nothing else about the timing changes.
 			if (!range.IsCPURange())
 			{
 				const int begin_idx = range.gpuBegin[queryheap_idx];
 				const int end_idx = range.gpuEnd[queryheap_idx];
-				if (queryResults != nullptr && begin_idx >= 0 && end_idx >= 0)
+				if (begin_idx >= 0 && end_idx >= 0 && queryResults != nullptr &&
+					begin_idx < (int)queryHeap.desc.query_count &&
+					end_idx < (int)queryHeap.desc.query_count)
 				{
 					const uint64_t begin_result = queryResults[begin_idx];
 					const uint64_t end_result = queryResults[end_idx];
-					range.time = (float)abs((double)(end_result - begin_result) / gpu_frequency);
+					// Reject an inverted pair instead of abs()-ing it: end < begin means the two
+					// timestamps are not from the same submission (the old code turned that into
+					// a ~1.8e16 ms row via unsigned wraparound), so the previous value is kept.
+					if (end_result >= begin_result)
+					{
+						range.time = (float)((double)(end_result - begin_result) / gpu_frequency);
+					}
 				}
+				// Release the slot unconditionally — including a begin with no matching end (an
+				// early return between BeginRangeGPU and EndRange), which would otherwise pin it
+				// forever. Safe here: this loop runs before any BeginRangeGPU of the new frame.
 				range.gpuBegin[queryheap_idx] = -1;
 				range.gpuEnd[queryheap_idx] = -1;
 			}
+
+			if (!range.in_use)
+				continue;
+
 			range.times[range.avg_counter++ % arraysize(range.times)] = range.time;
 
 			if (range.avg_counter > arraysize(range.times))

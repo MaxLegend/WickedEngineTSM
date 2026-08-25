@@ -1169,6 +1169,7 @@ namespace wi::scene
 			WETMAP_ENABLED = 1 << 10,
 			DISABLE_FRUSTUM_CULLING = 1 << 11, // MODIFY
 			RAYTRACED_WHEN_HIDDEN = 1 << 12,   // keep in the TLAS (RTAO/RT reflections/RT shadows) even when not raster-renderable
+			SHADOW_DYNAMIC = 1 << 13,          // MODIFY (socrep): cast into the PER-FRAME dynamic cascade atlas
 		};
 		uint32_t _flags = RENDERABLE | CAST_SHADOW;
 
@@ -1232,6 +1233,13 @@ namespace wi::scene
 		// but whose BLAS should still occlude/appear in ray-traced effects. Without this,
 		// RunObjectUpdateSystem forces the object's TLAS instance mask to 0 (never hit by any ray).
 		constexpr void SetRaytracedWhenHidden(bool value) { if (value) { _flags |= RAYTRACED_WHEN_HIDDEN; } else { _flags &= ~RAYTRACED_WHEN_HIDDEN; } }
+		// MODIFY (socrep): mark this object as a MOVING shadow caster. The sun's cascade atlas is
+		// redrawn only once every wi::renderer::SetShadowUpdateInterval() frames, which is fine for
+		// buildings/trees/terrain but smears a vehicle's shadow across the map. Objects flagged here
+		// are EXCLUDED from that throttled atlas and instead drawn every frame into a small
+		// dedicated dynamic cascade atlas (SetDynamicShadowResolution). Purely a renderer hint:
+		// unset, or with the dynamic atlas disabled, the object behaves exactly as before.
+		constexpr void SetShadowDynamic(bool value) { if (value) { _flags |= SHADOW_DYNAMIC; } else { _flags &= ~SHADOW_DYNAMIC; } }
 
 		constexpr bool IsRenderable() const { return (_flags & RENDERABLE) && (GetTransparency() < 0.99f); }
 		constexpr bool IsCastingShadow() const { return _flags & CAST_SHADOW; }
@@ -1244,6 +1252,7 @@ namespace wi::scene
 		constexpr bool IsNotVisibleInReflections() const { return _flags & NOT_VISIBLE_IN_REFLECTIONS; }
 		constexpr bool IsWetmapEnabled() const { return _flags & WETMAP_ENABLED; }
 		constexpr bool IsRaytracedWhenHidden() const { return _flags & RAYTRACED_WHEN_HIDDEN; }
+		constexpr bool IsShadowDynamic() const { return _flags & SHADOW_DYNAMIC; } // MODIFY (socrep)
 
 		// Disable frustum culling for this object - it will ALWAYS be rendered regardless of camera frustum
 		// Useful for skyboxes, global water planes, and other always-visible objects

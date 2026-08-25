@@ -68,26 +68,18 @@ OceanPixelInput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceI
     // --- UV for wave texture: map world XZ to [0,1] across ocean coverage ---
     float2 uv = saturate((morphedXZ - oceanWorldMin) / float2(oceanWorldSizeX, oceanWorldSizeZ));
 
-    // --- Terrain lookup ---
-    // Only tUV / inTerrain are produced here. The water depth itself is NOT computed: the PS
-    // re-samples the heightmap per pixel anyway (interpolating it per vertex gave a visibly
-    // stair-stepped shoreline), so the vertex-side depth was dead — and with it the extra
-    // heightmap fetch, which sampled the exact same texel the depthGradient block reads below.
-    float2 tUV = float2(0, 0);
-    bool   inTerrain = false;
-    [branch]
-    if (oceanTerrainHeightmapIndex >= 0)
-    {
-        tUV = float2(
-            (morphedXZ.x - terrainOriginX) * terrainInvSizeX,
-            (morphedXZ.y - terrainOriginZ) * terrainInvSizeZ);
-        inTerrain = all(saturate(tUV) == tUV);
-    }
+    // --- NO terrain lookup here ---
+    // This VS used to fetch the terrain heightmap FOUR times per vertex: once for a water depth
+    // nothing read (the PS re-samples per pixel — interpolating it gave a stair-stepped
+    // shoreline) and three more for the depthGradient the shore foam wanted. Both are gone.
+    // The gradient is now computed in the PS, inside the foam branch, off the heightmap texel
+    // the PS reads anyway — see oceanCDLOD_Common.hlsli. What is left in this shader is ONE
+    // texture fetch (the wave displacement below) for the whole vertex.
 
     // --- Wave displacement (precomputed in oceanCDLOD_WaveCS) ---
-    // Height only. The .yz normal in the wave texture is deliberately ignored: the PS shades
-    // with its own procedural Seascape normal, so decoding this one (plus the sqrt to rebuild
-    // .y) produced a value nothing ever consumed.
+    // Height only — and as of the WaveCS rewrite the texture no longer even CONTAINS a normal:
+    // the PS shades with its own procedural Seascape normal, so the CS was computing (and this
+    // VS was carrying the plumbing for) a value nothing ever consumed.
     float waveHeight = 0.0;
     [branch]
     if (oceanWaveTexIndex >= 0)
@@ -99,27 +91,9 @@ OceanPixelInput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceI
 
     float3 worldPos = float3(morphedXZ.x, oceanLevelY + waveHeight, morphedXZ.y);
 
-    // Terrain slope -> depth gradient for PS edge softening
-    float depthGradient = 0.0;
-    [branch]
-    if (inTerrain)
-    {
-        const float gStep = 0.005;
-        float hC = bindless_textures_float[descriptor_index(oceanTerrainHeightmapIndex)]
-            .SampleLevel(sampler_linear_clamp, tUV, 0);
-        float hXn = bindless_textures_float[descriptor_index(oceanTerrainHeightmapIndex)]
-            .SampleLevel(sampler_linear_clamp, tUV + float2(gStep, 0), 0);
-        float hZn = bindless_textures_float[descriptor_index(oceanTerrainHeightmapIndex)]
-            .SampleLevel(sampler_linear_clamp, tUV + float2(0, gStep), 0);
-        float dX = abs(hXn - hC) * terrainYRange;
-        float dZ = abs(hZn - hC) * terrainYRange;
-        depthGradient = saturate(max(dX, dZ) * 1.5);
-    }
-
-    output.pos           = mul(GetCamera().view_projection, float4(worldPos, 1.0));
-    output.worldPos      = worldPos;
-    output.uv            = uv;
-    output.depthGradient = depthGradient;
+    output.pos      = mul(GetCamera().view_projection, float4(worldPos, 1.0));
+    output.worldPos = worldPos;
+    output.uv       = uv;
 
     return output;
 }

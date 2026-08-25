@@ -1,16 +1,23 @@
 // oceanCDLOD_WaveCS.hlsl
 // Wave compute shader for CDLOD ocean — uses CDLODOceanCB instead of OceanSurfaceAllParams.
-// Identical wave logic to oceanWaveCS.hlsl, adapted for CDLOD CB field names.
-// Outputs float4: x=wave height (shallowFade applied), y=normal.x, z=normal.z, w=unused.
-// Normal precomputed via groupshared central differences so VS needs only 1 sample.
+// Pipeline stage: Compute. Output: x = wave VERTEX DISPLACEMENT in metres (shallow-water fade
+// already baked in); .yzw are zero.
+//
+// PERF (this shader used to be ~4x this cost for nothing):
+//   It also wrote a surface NORMAL into .yz, computed with a groupshared 18x18 tile, a
+//   GroupMemoryBarrierWithGroupSync and four border-thread branches — each border thread paying a
+//   second GetDepthAndShoreDir (3 heightmap fetches) plus a second full ComputeWaveHeight, i.e.
+//   ~25 % of every group doing double work. Nothing ever read that normal: oceanCDLOD_VS samples
+//   `.x` only, and the PS shades with its own procedural Seascape normal (waterWavesHF.hlsli).
+//   The whole normal path is deleted here, and OCEAN_WAVE_TEX_SIZE dropped 1024 -> 512 on the C++
+//   side (the shortest wave in ComputeWaveHeight is the shore train at k = 0.055 -> a ~114 m
+//   period, still ~14 texels across at 512 over a 4 km map). Each thread now does exactly one
+//   GetDepthAndShoreDir and one ComputeWaveHeight, and there are 4x fewer of them.
 
 #include "globals.hlsli"
 #include "ShaderInterop_CDLODOcean.h"
 
 RWTexture2D<float4> outputWaveData : register(u0);
-
-// 16x16 thread group + 1-texel border on each side for central differences.
-groupshared float gs_heights[18][18];
 
 float GetDepthAndShoreDir(float2 worldXZ, out float2 shoreDir)
 {
@@ -76,10 +83,17 @@ float ComputeWaveHeight(float worldX, float worldZ, float t, float depth, float2
 }
 
 [numthreads(16, 16, 1)]
-void main(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID)
+void main(uint3 DTid : SV_DispatchThreadID)
 {
     uint texW, texH;
     outputWaveData.GetDimensions(texW, texH);
+
+    // Bounds check FIRST now. It used to sit after the group barrier (it had to: every thread of
+    // the group has to reach GroupMemoryBarrierWithGroupSync or the result is undefined), which
+    // meant out-of-range threads still ran the full wave evaluation. With the barrier gone they
+    // can leave immediately.
+    if (DTid.x >= texW || DTid.y >= texH)
+        return;
 
     float2 uv = float2((float)DTid.x / (float)(texW - 1),
                        (float)DTid.y / (float)(texH - 1));
@@ -91,56 +105,9 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID)
     float t = oceanTime * oceanWaveSpeed;
 
     float2 shoreDir;
-    float  depth = GetDepthAndShoreDir(float2(worldX, worldZ), shoreDir);
+    float  depth  = GetDepthAndShoreDir(float2(worldX, worldZ), shoreDir);
+    float  height = ComputeWaveHeight(worldX, worldZ, t, depth, shoreDir);
 
-    float height = ComputeWaveHeight(worldX, worldZ, t, depth, shoreDir);
-    gs_heights[GTid.y + 1][GTid.x + 1] = height;
-
-    // Border threads compute neighboring texel heights for central differences.
-    // wStep = one texel in world space
-    float wStepX = oceanWorldSizeX / (float)(texW - 1);
-    float wStepZ = oceanWorldSizeZ / (float)(texH - 1);
-
-    if (GTid.x == 0)
-    {
-        float2 sd; float d = GetDepthAndShoreDir(float2(worldX - wStepX, worldZ), sd);
-        gs_heights[GTid.y + 1][0] = ComputeWaveHeight(worldX - wStepX, worldZ, t, d, sd);
-    }
-    if (GTid.x == 15)
-    {
-        float2 sd; float d = GetDepthAndShoreDir(float2(worldX + wStepX, worldZ), sd);
-        gs_heights[GTid.y + 1][17] = ComputeWaveHeight(worldX + wStepX, worldZ, t, d, sd);
-    }
-    if (GTid.y == 0)
-    {
-        float2 sd; float d = GetDepthAndShoreDir(float2(worldX, worldZ - wStepZ), sd);
-        gs_heights[0][GTid.x + 1] = ComputeWaveHeight(worldX, worldZ - wStepZ, t, d, sd);
-    }
-    if (GTid.y == 15)
-    {
-        float2 sd; float d = GetDepthAndShoreDir(float2(worldX, worldZ + wStepZ), sd);
-        gs_heights[17][GTid.x + 1] = ComputeWaveHeight(worldX, worldZ + wStepZ, t, d, sd);
-    }
-
-    GroupMemoryBarrierWithGroupSync();
-
-    if (DTid.x >= texW || DTid.y >= texH)
-        return;
-
-    // Central differences for wave normal
-    float hL = gs_heights[GTid.y + 1][GTid.x    ];
-    float hR = gs_heights[GTid.y + 1][GTid.x + 2];
-    float hD = gs_heights[GTid.y    ][GTid.x + 1];
-    float hU = gs_heights[GTid.y + 2][GTid.x + 1];
-
-    // Texel world size derived from ocean coverage / texture resolution
-    float tWX = oceanWorldSizeX / (float)(texW - 1);
-    float tWZ = oceanWorldSizeZ / (float)(texH - 1);
-
-    float3 tX = normalize(float3(tWX * 2.0, hR - hL, 0));
-    float3 tZ = normalize(float3(0, hU - hD, tWZ * 2.0));
-    float3 normal = normalize(cross(tZ, tX));
-
-    // Store: x=height (shallowFade baked in), y=normal.x, z=normal.z, w=0
-    outputWaveData[DTid.xy] = float4(height, normal.x, normal.z, 0);
+    // Store: x = displacement (shallowFade baked in). yzw unused — see the header note.
+    outputWaveData[DTid.xy] = float4(height, 0, 0, 0);
 }

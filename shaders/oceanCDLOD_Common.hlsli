@@ -5,12 +5,19 @@
 // used to be written by the VS and never read: the PS re-samples the terrain heightmap for its
 // own anti-aliased depth and computes its own Seascape wave normal, so the VS ones were dead
 // weight (an extra heightmap fetch + a sqrt per vertex, plus 6 interpolated floats per pixel).
+//
+// depthGradient went the same way, for a stronger reason. It cost THREE heightmap SampleLevel
+// calls PER VERTEX (~1089 verts per CDLOD node, on every node of the sea) and it is consumed in
+// exactly ONE place: the shore-foam block of the PS, which only runs on the thin band where the
+// water is shallower than oceanFoamThreshold. The PS already samples that same heightmap texel
+// for its own pixelDepth, so recomputing the gradient THERE costs 2 taps on the foam band alone
+// instead of 3 taps on the whole ocean — and it is per-pixel rather than vertex-interpolated,
+// so the surf line follows the real slope instead of a 32x32 grid approximation of it.
 struct OceanPixelInput
 {
     float4 pos           : SV_POSITION;
     float3 worldPos      : TEXCOORD0;
     float2 uv            : TEXCOORD1;
-    float  depthGradient : TEXCOORD2;
 };
 
 #endif // OCEAN_CDLOD_COMMON_HLSLI

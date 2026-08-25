@@ -125,6 +125,19 @@ bool variableRateShadingClassificationDebug = false;
 float GameSpeed = 1;
 bool debugLightCulling = false;
 bool occlusionCulling = true;
+// MODIFY: occlusion-query SIZE GATE. An occlusion query is not free: per object it is a
+// PushConstants + QueryBegin + Draw(14) + QueryEnd, and the GPU serialises around every pair.
+// The test only pays for itself when the object it might hide is expensive to draw, i.e. when it
+// is LARGE ON SCREEN. A vegetation-heavy map has thousands of ObjectComponents (one per plant);
+// pointed at the horizon they all enter the frustum at a few pixels each, and the queries cost
+// more than drawing every one of them would. Objects whose AABB projects to fewer than this many
+// pixels (screen-space diameter) are not tested at all — they are simply drawn, which is what the
+// occlusion history already falls back to when no query exists. 0 = test everything (old
+// behaviour).
+float occlusionCullingMinScreenPixels = 24.0f;
+// Diagnostics for the gate: filled by UpdateVisibility, reported by OcclusionCulling_Resolve.
+std::atomic<uint32_t> occlusionQueriesIssued{ 0 };
+std::atomic<uint32_t> occlusionQueriesSkippedSmall{ 0 };
 bool temporalAA = false;
 bool temporalAADEBUG = false;
 uint32_t raytraceBounceCount = 8;
@@ -3139,6 +3152,57 @@ uint32_t GetShadowUpdateInterval()
 {
 	return s_shadowUpdateInterval;
 }
+
+// MODIFY (socrep): DYNAMIC CASCADE ATLAS — the other half of the throttle above.
+// -------------------------------------------------------------------------------------------
+// Problem the throttle creates: at interval N the atlas holds geometry from up to N frames ago.
+// Static geometry does not care. A vehicle at 15 m/s at N=10 is 2.5 m away from its own shadow.
+// Fix: split the caster set by MOTION, not by cascade.
+//   * static casters (terrain, buildings, trees)  -> the existing atlas, redrawn every N frames;
+//   * SHADOW_DYNAMIC casters (vehicles)           -> this atlas, redrawn EVERY frame.
+// Both use the SAME frozen cascade matrices (s_cachedDirLightShadowCams), which is the whole
+// trick: one shadow_pos indexes both maps, and shading takes the darker of the two.
+// Depth-only pass (no transparent RT) — same as the VSM page pass, which already renders
+// RENDERPASS_SHADOW PSOs into a lone depth attachment.
+static Texture   shadowMapAtlas_Dynamic;
+static uint32_t  s_dynamicShadowResolution = 0;         // REQUESTED px/cascade (0 = feature off)
+// What the LIVE texture actually holds. Kept separate from the requested values on purpose: the
+// setting can change from the settings screen at any point in a frame, while the texture is only
+// re-created inside the draw pass. FrameCB must describe the texture that exists right now, or a
+// single frame would sample the old atlas with the new resolution's uv scaling.
+static uint32_t  s_dynamicShadowAtlasResolution = 0;
+static uint32_t  s_dynamicShadowCascadeCount = 0;
+// Caster cache. Rebuilt by the STATIC pass (which already walks every ObjectComponent, so this
+// costs nothing extra) and replayed every frame in between — a vehicle spawned mid-interval joins
+// up to N frames late, which is invisible. `entity` is kept so a stale index cannot draw the
+// wrong object after a despawn compacts the component array.
+struct DynamicShadowCaster { uint32_t objectIndex; Entity entity; };
+static wi::vector<DynamicShadowCaster> s_dynamicShadowCasters;
+
+void SetDynamicShadowResolution(uint32_t resolution)
+{
+	if (s_dynamicShadowResolution == resolution)
+		return;
+	s_dynamicShadowResolution = resolution;
+	// The texture itself is NOT dropped here — the draw pass re-creates it when it sees the size
+	// mismatch, so no in-flight frame ever loses the resource it is sampling.
+	wi::backlog::post("[wi::renderer::SetDynamicShadowResolution] Dynamic cascade atlas " +
+		std::string(resolution == 0 ? "DISABLED (moving casters go back into the throttled atlas)"
+		                            : "enabled at " + std::to_string(resolution) + " px/cascade"),
+		wi::backlog::LogLevel::Success);
+}
+uint32_t GetDynamicShadowResolution()
+{
+	return s_dynamicShadowResolution;
+}
+// The split is only worth anything while the main atlas is actually throttled; at interval 1 the
+// static atlas is already frame-exact and a second pass would be pure cost. VSM has its own
+// per-caster invalidation, so it never wants this either.
+inline bool IsDynamicShadowAtlasActive()
+{
+	return s_dynamicShadowResolution > 0 && s_shadowUpdateInterval > 1 &&
+		IsShadowsEnabled() && !GetVirtualShadowMapsEnabled();
+}
 // True on frames where the shadow atlas / cascade matrices are allowed to refresh. Both DrawShadowmaps
 // (atlas redraw) and UpdatePerFrameData (shading matrices, via GetDirLightShadowCams below) gate on
 // this SAME predicate so the two never drift out of sync with each other.
@@ -3805,6 +3869,15 @@ void UpdateVisibility(Visibility& vis)
 	// Initialize visible indices:
 	vis.Clear();
 
+	// Occlusion-query gate counters (see occlusionCullingMinScreenPixels). Reset per visibility
+	// pass; the MAIN pass is the only one that allocates queries, so this is not racing the
+	// reflection pass for the numbers reported in OcclusionCulling_Resolve.
+	if (vis.flags & Visibility::ALLOW_OCCLUSION_CULLING)
+	{
+		occlusionQueriesIssued.store(0, std::memory_order_relaxed);
+		occlusionQueriesSkippedSmall.store(0, std::memory_order_relaxed);
+	}
+
 	if (!GetFreezeCullingCameraEnabled())
 	{
 		vis.frustum = vis.camera->frustum;
@@ -3944,7 +4017,40 @@ void UpdateVisibility(Visibility& vis)
 						}
 						else
 						{
-							occlusion_result.occlusionQueries[vis.scene->queryheap_idx] = vis.scene->queryAllocator.fetch_add(1); // allocate new occlusion query from heap
+							// MODIFY: SIZE GATE (see occlusionCullingMinScreenPixels). Screen-space
+							// diameter of the bounding sphere: 2r * (H/2) / (tan(fov/2) * dist).
+							// Below the threshold the query is not allocated at all, which makes
+							// the object permanently "visible" (RunObjectUpdateSystem sets the
+							// history bit whenever no query exists) — the safe direction: it can
+							// only draw something that might have been hidden, never hide
+							// something visible.
+							bool testWorthIt = true;
+							if (occlusionCullingMinScreenPixels > 0.0f && vis.camera->fov > 0.0f)
+							{
+								const XMFLOAT3 c = aabb.getCenter();
+								const float dx = c.x - vis.camera->Eye.x;
+								const float dy = c.y - vis.camera->Eye.y;
+								const float dz = c.z - vis.camera->Eye.z;
+								const float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+								if (dist > 0.001f)
+								{
+									const float projScale = (vis.camera->height * 0.5f) /
+										std::max(0.0001f, tanf(vis.camera->fov * 0.5f));
+									const float screenDiameterPx = 2.0f * aabb.getRadius() * projScale / dist;
+									testWorthIt = screenDiameterPx >= occlusionCullingMinScreenPixels;
+								}
+							}
+
+							if (testWorthIt)
+							{
+								occlusion_result.occlusionQueries[vis.scene->queryheap_idx] = vis.scene->queryAllocator.fetch_add(1); // allocate new occlusion query from heap
+								occlusionQueriesIssued.fetch_add(1, std::memory_order_relaxed);
+							}
+							else
+							{
+								occlusion_result.occlusionHistory |= 1; // drawn untested
+								occlusionQueriesSkippedSmall.fetch_add(1, std::memory_order_relaxed);
+							}
 						}
 					}
 				}
@@ -4888,6 +4994,21 @@ void UpdatePerFrameData(
 	frameCB.shadow_atlas_resolution.y = shadowMap.desc.height;
 	frameCB.shadow_atlas_resolution_rcp.x = 1.0f / frameCB.shadow_atlas_resolution.x;
 	frameCB.shadow_atlas_resolution_rcp.y = 1.0f / frameCB.shadow_atlas_resolution.y;
+
+	// MODIFY (socrep): DYNAMIC CASCADE ATLAS. -1 = the shader takes the plain cascade path, which is
+	// also what happens on the very first frames before DrawShadowmapsDynamic has created the
+	// texture. Published here (not in the draw pass) so shading and rasterisation always agree
+	// about whether the atlas exists this frame.
+	frameCB.texture_shadowatlas_dynamic_index = -1;
+	frameCB.shadow_dynamic_packed = 0;
+	if (IsDynamicShadowAtlasActive() && shadowMapAtlas_Dynamic.IsValid() &&
+		s_dynamicShadowCascadeCount > 0 && s_dynamicShadowAtlasResolution > 0)
+	{
+		frameCB.texture_shadowatlas_dynamic_index = device->GetDescriptorIndex(&shadowMapAtlas_Dynamic, SubresourceType::SRV);
+		// bits [0..7] cascade count, bits [8..31] per-cascade resolution (see shadowHF.hlsli).
+		// LIVE texture values, never the requested ones — see s_dynamicShadowAtlasResolution.
+		frameCB.shadow_dynamic_packed = (s_dynamicShadowCascadeCount & 0xFFu) | (s_dynamicShadowAtlasResolution << 8u);
+	}
 
 	// MODIFY (socrep): VSM. Runs here so the page table and the clipmap constants are decided in the
 	// same CPU pass that fills the rest of FrameCB; DrawVirtualShadowMaps later just consumes the
@@ -6603,6 +6724,24 @@ void OcclusionCulling_Resolve(const Visibility& vis, CommandList cmd)
 	const GPUQueryHeap& queryHeap = vis.scene->queryHeap;
 	uint32_t queryCount = vis.scene->queryAllocator.load();
 
+	// Throttled diagnostic. THE line to read when "Occlusion Culling" climbs the GPU list: every
+	// issued query is a PushConstants + QueryBegin + Draw(14) + QueryEnd pair on the GPU, so the
+	// pass cost is essentially linear in `issued`. Norms: a few hundred issued is healthy; several
+	// thousand means the frustum is full of small objects (a horizon view over a forested map) and
+	// the size gate should be raised. `skippedSmall` is what the gate saved this frame.
+	{
+		static uint32_t s_occLogFrame = 0;
+		if ((++s_occLogFrame % 120) == 0)
+		{
+			wi::backlog::post("[wi::renderer::OcclusionCulling] queries issued=" +
+				std::to_string(occlusionQueriesIssued.load(std::memory_order_relaxed)) +
+				" skippedSmall=" + std::to_string(occlusionQueriesSkippedSmall.load(std::memory_order_relaxed)) +
+				" heapUsed=" + std::to_string(queryCount) + "/" + std::to_string(queryHeap.desc.query_count) +
+				" visibleObjects=" + std::to_string(vis.visibleObjects.size()) +
+				" | minScreenPx=" + std::to_string(occlusionCullingMinScreenPixels));
+		}
+	}
+
 	// Resolve into readback buffer:
 	device->QueryResolve(
 		&queryHeap,
@@ -7649,6 +7788,15 @@ void DrawShadowmaps(
 			SHCAM* shcams = (SHCAM*)alloca(sizeof(SHCAM) * cascade_count);
 			CreateDirLightShadowCams(light, *vis.camera, shcams, cascade_count, shadow_rect, vis.scene->character_dedicated_shadows.data(), vis.scene->character_dedicated_shadows.size());
 
+			// MODIFY (socrep): dynamic-caster split. This loop is the ONLY place in the frame that
+			// already touches every ObjectComponent, so the dynamic caster list is (re)built here
+			// and replayed by DrawShadowmapsDynamic on the N-1 frames where this pass never runs.
+			const bool dynamicSplit = IsDynamicShadowAtlasActive();
+			if (dynamicSplit)
+			{
+				s_dynamicShadowCasters.clear();
+			}
+
 			for (size_t i = 0; i < vis.scene->aabb_objects.size(); ++i)
 			{
 				const AABB& aabb = vis.scene->aabb_objects[i];
@@ -7657,6 +7805,17 @@ void DrawShadowmaps(
 					if (i >= vis.scene->objects.GetCount()) continue;
 
 					const ObjectComponent& object = vis.scene->objects[i];
+					// Moving casters are pulled OUT of the throttled atlas entirely — leaving them in
+					// as well would paint a second, up-to-N-frames-stale ghost next to the live one.
+					if (dynamicSplit && object.IsShadowDynamic())
+					{
+						if (object.IsRenderable() && object.IsCastingShadow() &&
+							object.mesh_index < vis.scene->meshes.GetCount())
+						{
+							s_dynamicShadowCasters.push_back({ (uint32_t)i, vis.scene->objects.GetEntity(i) });
+						}
+						continue;
+					}
 					if (object.IsRenderable() && object.IsCastingShadow())
 					{
 						const float distanceSq = wi::math::DistanceSquared(EYE, object.center);
@@ -8175,6 +8334,225 @@ void DrawShadowmaps(
 	}
 
 	device->RenderPassEnd(cmd);
+
+	wi::profiler::EndRange(range_gpu);
+	wi::profiler::EndRange(range_cpu);
+	device->EventEnd(cmd);
+}
+
+// =================================================================================================
+// MODIFY (socrep): DYNAMIC CASCADE ATLAS PASS.
+// -------------------------------------------------------------------------------------------------
+// Runs EVERY frame, right after DrawShadowmaps (which itself runs once every N frames). Draws only
+// the SHADOW_DYNAMIC casters collected by that pass, into a small depth-only atlas laid out as
+// cascade slices side by side.
+//
+// THE INVARIANT that makes the two atlases combinable in one shader lookup: this pass MUST use the
+// exact cascade matrices the shading pass is sampling with — i.e. the FROZEN, cached ones
+// (s_cachedDirLightShadowCams, refreshed by UpdatePerFrameData through GetDirLightShadowCams), not
+// freshly computed ones. Recomputing here would make the dynamic map track the moving camera while
+// the static map and the sampling matrices stayed frozen, and every dynamic shadow would slide
+// against its own object between update frames.
+// =================================================================================================
+void DrawShadowmapsDynamic(
+	const Visibility& vis,
+	CommandList cmd
+)
+{
+	if (IsWireRender() || !IsDynamicShadowAtlasActive())
+		return;
+	if (vis.scene == nullptr || vis.camera == nullptr)
+		return;
+	if (!s_cachedDirLightShadowCams.valid || s_cachedDirLightShadowCams.shcams.empty())
+		return; // no cascade cameras cached yet (first frame)
+	// NOTE: an empty caster list does NOT early-out. The atlas is published to shaders every frame,
+	// so skipping the pass would leave the LAST rendered vehicle depths frozen in it — a shadow
+	// stuck on the ground after its car despawned. The pass still runs and clears.
+
+	// The sun: same filter DrawShadowmaps applies, and it must be the light the cache belongs to.
+	const LightComponent* sun = nullptr;
+	for (uint32_t lightIndex : vis.visibleLights)
+	{
+		const LightComponent& light = vis.scene->lights[lightIndex];
+		if (light.GetType() != LightComponent::DIRECTIONAL || light.IsInactive())
+			continue;
+		if (!light.IsCastingShadow() || light.IsStatic())
+			continue;
+		if (vis.scene->lights.GetEntity(lightIndex) != s_cachedDirLightShadowCams.entity)
+			continue;
+		sun = &light;
+		break;
+	}
+	if (sun == nullptr)
+		return;
+
+	// 8 is a hard cap, not a preference: RenderBatch::camera_mask is 8 bits, so a 9th viewport
+	// could never be addressed by a batch (the same reason the VSM page pass batches by 8).
+	const uint32_t cascade_count = std::min(std::min((uint32_t)s_cachedDirLightShadowCams.shcams.size(),
+		device->GetMaxViewportCount()), 8u);
+	if (cascade_count == 0)
+		return;
+
+	// (Re)create the atlas when the resolution or the cascade count changed.
+	const uint32_t atlas_w = s_dynamicShadowResolution * cascade_count;
+	const uint32_t atlas_h = s_dynamicShadowResolution;
+	if (!shadowMapAtlas_Dynamic.IsValid() ||
+		shadowMapAtlas_Dynamic.desc.width != atlas_w ||
+		shadowMapAtlas_Dynamic.desc.height != atlas_h)
+	{
+		TextureDesc desc;
+		desc.width = atlas_w;
+		desc.height = atlas_h;
+		// SAME format as the main atlas: both are sampled with the same comparison sampler and the
+		// same shadow_pos.z, so any difference in depth encoding would show up as a bias mismatch.
+		desc.format = format_depthbuffer_shadowmap;
+		desc.bind_flags = BindFlag::DEPTH_STENCIL | BindFlag::SHADER_RESOURCE;
+		desc.layout = ResourceState::SHADER_RESOURCE;
+		desc.misc_flags = ResourceMiscFlag::TEXTURE_COMPATIBLE_COMPRESSION;
+		device->CreateTexture(&desc, nullptr, &shadowMapAtlas_Dynamic);
+		device->SetName(&shadowMapAtlas_Dynamic, "shadowMapAtlas_Dynamic");
+		s_dynamicShadowAtlasResolution = s_dynamicShadowResolution;
+		wi::backlog::post("[wi::renderer::DrawShadowmapsDynamic] Dynamic cascade atlas created " +
+			std::to_string(atlas_w) + "x" + std::to_string(atlas_h) + " (" +
+			std::to_string(cascade_count) + " cascades x " + std::to_string(s_dynamicShadowResolution) +
+			"px, " + std::to_string((atlas_w * atlas_h * 2ull) / (1024ull * 1024ull)) + " MB)",
+			wi::backlog::LogLevel::Success);
+	}
+	s_dynamicShadowCascadeCount = cascade_count;
+
+	device->EventBegin("DrawShadowmapsDynamic", cmd);
+	auto range_cpu = wi::profiler::BeginRangeCPU("Shadowmap Dynamic");
+	auto range_gpu = wi::profiler::BeginRangeGPU("Shadowmap Dynamic", cmd);
+
+	// DrawShadowmaps did NOT run this frame (that is the whole point), so nothing else has bound
+	// the common resource set on this command list.
+	BindCommonResources(cmd);
+
+	const SHCAM* shcams = s_cachedDirLightShadowCams.shcams.data();
+
+	// Cull the cached casters against each cascade with the CURRENT AABBs — the objects moved
+	// since the list was built, the cascades did not. (Reuses the file-scope thread_local queue
+	// DrawShadowmaps just finished with — same command list, strictly sequential.)
+	renderQueue.init();
+	uint32_t validCasters = 0;
+	for (const DynamicShadowCaster& caster : s_dynamicShadowCasters)
+	{
+		const size_t i = caster.objectIndex;
+		if (i >= vis.scene->objects.GetCount() || i >= vis.scene->aabb_objects.size())
+			continue;
+		// A despawn compacts the component arrays, so an index alone can silently point at a
+		// different object. The entity is the identity check that makes the cache safe to replay.
+		if (vis.scene->objects.GetEntity(i) != caster.entity)
+			continue;
+
+		const ObjectComponent& object = vis.scene->objects[i];
+		if (!object.IsRenderable() || !object.IsCastingShadow() || !object.IsShadowDynamic())
+			continue;
+		if (object.mesh_index >= vis.scene->meshes.GetCount())
+			continue;
+
+		const AABB& aabb = vis.scene->aabb_objects[i];
+		if ((aabb.layerMask & vis.layerMask) == 0)
+			continue;
+
+		uint8_t camera_mask = 0;
+		for (uint32_t cascade = 0; cascade < cascade_count; ++cascade)
+		{
+			if ((cascade < (cascade_count - object.cascadeMask)) && shcams[cascade].frustum.CheckBoxFast(aabb))
+			{
+				camera_mask |= 1 << cascade;
+			}
+		}
+		if (camera_mask == 0)
+			continue;
+
+		RenderBatch batch;
+		batch.Create(object.mesh_index, uint32_t(i), 0, object.sort_bits, camera_mask, 0xFF);
+		if (object.GetFilterMask() & FILTER_OPAQUE)
+		{
+			renderQueue.add(batch);
+			validCasters++;
+		}
+	}
+
+	// Depth-only render pass. CLEAR every frame — unlike the static atlas there is nothing worth
+	// keeping, and a cleared reverse-Z atlas reads as "nothing occludes" (shadow = 1), so an empty
+	// dynamic atlas is a no-op for the min() in the shader.
+	const RenderPassImage rp[] = {
+		RenderPassImage::DepthStencil(
+			&shadowMapAtlas_Dynamic,
+			RenderPassImage::LoadOp::CLEAR,
+			RenderPassImage::StoreOp::STORE,
+			ResourceState::SHADER_RESOURCE,
+			ResourceState::DEPTHSTENCIL,
+			ResourceState::SHADER_RESOURCE
+		),
+	};
+	device->RenderPassBegin(rp, arraysize(rp), cmd);
+
+	if (!renderQueue.empty())
+	{
+		CameraCB cb;
+		cb.init();
+		Viewport* viewports = (Viewport*)alloca(sizeof(Viewport) * cascade_count);
+		Rect* scissors = (Rect*)alloca(sizeof(Rect) * cascade_count);
+		for (uint32_t cascade = 0; cascade < cascade_count; ++cascade)
+		{
+			XMStoreFloat4x4(&cb.cameras[cascade].view_projection, shcams[cascade].view_projection);
+			cb.cameras[cascade].output_index = cascade;
+			for (int i = 0; i < arraysize(cb.cameras[cascade].frustum.planes); ++i)
+			{
+				cb.cameras[cascade].frustum.planes[i] = shcams[cascade].frustum.planes[i];
+			}
+			cb.cameras[cascade].options = SHADERCAMERA_OPTION_ORTHO;
+			cb.cameras[cascade].forward.x = -sun->direction.x;
+			cb.cameras[cascade].forward.y = -sun->direction.y;
+			cb.cameras[cascade].forward.z = -sun->direction.z;
+
+			// This atlas has its own layout: slice `cascade` is [cascade*res, res] wide.
+			Viewport vp;
+			vp.top_left_x = float(cascade * s_dynamicShadowResolution);
+			vp.top_left_y = 0.0f;
+			vp.width = float(s_dynamicShadowResolution);
+			vp.height = float(s_dynamicShadowResolution);
+			viewports[cascade] = vp;
+			scissors[cascade].from_viewport(vp);
+		}
+
+		device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
+		device->BindViewports(cascade_count, viewports, cmd);
+		device->BindScissorRects(cascade_count, scissors, cmd);
+
+		renderQueue.sort_opaque();
+		// No DRAWSCENE_TESSELLATION: these are small props a few metres across; tessellating them
+		// into a 1k shadow slice buys nothing and costs a hull/domain stage per draw.
+		RenderMeshes(vis, renderQueue, RENDERPASS_SHADOW, FILTER_OPAQUE, cmd, 0, cascade_count);
+	}
+
+	device->RenderPassEnd(cmd);
+
+	// One-shot state line: proof the pass is alive and actually rasterising something, with the
+	// numbers that matter. Unconditional (Success) — a diagnostic gated behind a flag that may not
+	// be set in the running build is a diagnostic that does not exist.
+	static bool s_dynFirstDraw = false;
+	if (!s_dynFirstDraw && validCasters > 0)
+	{
+		s_dynFirstDraw = true;
+		wi::backlog::post("[wi::renderer::DrawShadowmapsDynamic] ACTIVE: drawn=" +
+			std::to_string(validCasters) + "/" + std::to_string(s_dynamicShadowCasters.size()) +
+			" casters into " + std::to_string(cascade_count) + " cascades @" +
+			std::to_string(s_dynamicShadowResolution) + "px (static atlas interval=" +
+			std::to_string(s_shadowUpdateInterval) + "f)", wi::backlog::LogLevel::Success);
+	}
+	// Throttled counter (~10 s). `casters` is what the static pass handed over, `drawn` is how many
+	// survived this frame's per-cascade cull. drawn=0 with casters>0 for a long stretch means the
+	// vehicles are outside every cascade (too far), not that the pass is broken.
+	if ((device->GetFrameCount() % 600) == 0)
+	{
+		wi::backlog::post("[wi::renderer::DrawShadowmapsDynamic] casters=" +
+			std::to_string(s_dynamicShadowCasters.size()) + " drawn=" + std::to_string(validCasters) +
+			" cascades=" + std::to_string(cascade_count) + " res=" + std::to_string(s_dynamicShadowResolution));
+	}
 
 	wi::profiler::EndRange(range_gpu);
 	wi::profiler::EndRange(range_cpu);
@@ -20384,6 +20762,19 @@ void SetOcclusionCullingEnabled(bool value)
 	occlusionCulling = value;
 }
 bool GetOcclusionCullingEnabled() { return occlusionCulling; }
+void SetOcclusionCullingMinScreenPixels(float pixels)
+{
+	const float v = (pixels > 0.0f) ? pixels : 0.0f;
+	if (v == occlusionCullingMinScreenPixels)
+		return;   // ApplyTo runs on every settings change — only report an actual change
+	occlusionCullingMinScreenPixels = v;
+	wi::backlog::post("[wi::renderer] Occlusion query size gate: minScreenPixels=" +
+		std::to_string(occlusionCullingMinScreenPixels) +
+		(occlusionCullingMinScreenPixels <= 0.0f ? " (OFF - every frustum object is tested)"
+		                                         : " (smaller objects are drawn untested)"),
+		wi::backlog::LogLevel::Success);
+}
+float GetOcclusionCullingMinScreenPixels() { return occlusionCullingMinScreenPixels; }
 void SetTemporalAAEnabled(bool enabled) { temporalAA = enabled; }
 bool GetTemporalAAEnabled() { return temporalAA; }
 void SetTemporalAADebugEnabled(bool enabled) { temporalAADEBUG = enabled; }

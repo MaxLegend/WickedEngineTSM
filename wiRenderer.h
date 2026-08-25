@@ -1413,6 +1413,11 @@ namespace wi::renderer
 	bool GetVariableRateShadingClassificationDebug();
 	void SetOcclusionCullingEnabled(bool enabled);
 	bool GetOcclusionCullingEnabled();
+	// Minimum screen-space diameter (in pixels) an object's AABB must project to before it is
+	// worth spending an occlusion query on it. Smaller objects are drawn untested — the query
+	// pair costs more than the draw it could save. 0 = test every object in the frustum.
+	void SetOcclusionCullingMinScreenPixels(float pixels);
+	float GetOcclusionCullingMinScreenPixels();
 	void SetTemporalAAEnabled(bool enabled);
 	bool GetTemporalAAEnabled();
 	void SetTemporalAADebugEnabled(bool enabled);
@@ -1432,6 +1437,22 @@ namespace wi::renderer
 	// cascade cameras/matrices in between. See DrawShadowmaps() / UpdatePerFrameData() in wiRenderer.cpp.
 	void SetShadowUpdateInterval(uint32_t frames);
 	uint32_t GetShadowUpdateInterval();
+	// MODIFY (socrep): DYNAMIC CASCADE ATLAS. Companion to the throttle above. Objects flagged
+	// ObjectComponent::SetShadowDynamic(true) are removed from the throttled atlas and instead
+	// rasterised EVERY frame into a small second depth atlas covering the same sun cascades with
+	// the same (frozen) matrices; shading takes min(static, dynamic). That gives vehicles a
+	// shadow that tracks them frame-exactly while buildings/trees/terrain keep the cheap N-frame
+	// cadence. `resolution` = pixels per cascade slice (atlas is resolution x cascadeCount wide);
+	// 0 disables the feature entirely (dynamic casters fall back into the throttled atlas).
+	// Only takes effect while GetShadowUpdateInterval() > 1 — at interval 1 there is nothing to fix.
+	void SetDynamicShadowResolution(uint32_t resolution);
+	uint32_t GetDynamicShadowResolution();
+	// Per-frame dynamic cascade pass. Call right after DrawShadowmaps, in the same command list.
+	// No-op when the feature is off / VSM is the active technique / nothing is flagged dynamic.
+	void DrawShadowmapsDynamic(
+		const Visibility& vis,
+		wi::graphics::CommandList cmd
+	);
 	void SetRaytraceBounceCount(uint32_t bounces);
 	uint32_t GetRaytraceBounceCount();
 	void SetRaytraceDebugBVHVisualizerEnabled(bool value);

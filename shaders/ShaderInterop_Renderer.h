@@ -1388,8 +1388,15 @@ struct alignas(16) FrameCB
 
 	uint		capsuleshadow_fade_angle;
 	int			indirect_debugbufferindex;
-	int			padding0;
-	int			padding1;
+	// MODIFY (socrep): DYNAMIC CASCADE ATLAS. Second, small depth atlas holding only the sun's
+	// cascades for MOVING casters (ObjectComponent::SHADOW_DYNAMIC), redrawn EVERY frame while the
+	// main atlas stays throttled by SetShadowUpdateInterval. -1 = feature off (shaders take the
+	// plain cascade path). Layout: cascade slices side by side, each `res` x `res`.
+	//   shadow_dynamic_packed: bits [0..7] = cascade count, bits [8..31] = per-cascade resolution.
+	// One uint instead of two floats because both values are integers and FrameCB had exactly two
+	// int paddings free here — no struct growth, no alignment change.
+	int			texture_shadowatlas_dynamic_index;
+	uint		shadow_dynamic_packed;
 
 	float		blue_noise_phase;
 	int			texture_random64x64_index;

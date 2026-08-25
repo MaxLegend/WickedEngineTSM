@@ -55,7 +55,7 @@ namespace wi::audio
 
 		inline void SetEnableReverb(bool value = true) { if (value) { _flags |= ENABLE_REVERB; } else { _flags &= ~ENABLE_REVERB; } }
 		inline bool IsEnableReverb() const { return _flags & ENABLE_REVERB; }
-		inline void SetLooped(bool value = true) { if (value) { _flags |= LOOPED; } else { _flags &= ~LOOPED; } }
+		inline void SetLooped(bool value = true) { if (value) { _flags |= LOOPED; } else { _flags &= ~LOOPED;    } }
 		inline bool IsLooped() const { return _flags & LOOPED; }
 	};
 
