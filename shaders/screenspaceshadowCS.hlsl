@@ -9,6 +9,19 @@ PUSHCONSTANT(postprocess, PostProcess);
 static const uint MAX_RTSHADOWS = 16;
 static const uint DOWNSAMPLE = 2;
 
+// MODIFY (socrep): absolute ceiling (metres) on how far the normal-offset may push the ray origin
+// off the shaded surface. The existing clamp was `sss_range * 0.5`, which scales with a USER slider:
+// dial contact_shadows_range up to 7.5 m and the guard silently permits a 3.75 m offset, i.e. the ray
+// starts metres above the ground and marches against whatever happens to be there. A contact-shadow
+// offset is a depth-precision nudge, so it has an absolute size regardless of how the range is tuned.
+static const float SSS_MAX_NORMAL_OFFSET = 0.25;
+
+// MODIFY (socrep): multiplier on the thickness slab past which the ray is considered to have ducked
+// BEHIND a foreground surface (see the march loop). Generous enough that grazing self-surface depth
+// noise on a slope never reaches it, tight enough that a ridge silhouette (metres of delta) trips it
+// on the first step.
+static const float SSS_BEHIND_SURFACE_MUL = 4.0;
+
 // MODIFY (socrep): contact-shadow tunables, pushed from Postprocess_ScreenSpaceShadow instead of
 // being hardcoded, so the debug panel / GraphicsConfig can dial the effect in. params0.x/.y stay
 // range/samplecount (unchanged); the rest are new and only read on the screen-space path (the
@@ -37,14 +50,51 @@ RWStructuredBuffer<uint4> output_tiles : register(u2);
 [numthreads(POSTPROCESS_BLOCKSIZE, POSTPROCESS_BLOCKSIZE, 1)]
 void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID, uint groupIndex : SV_GroupIndex)
 {
-	const float2 uv = ((float2)DTid.xy + 0.5) * postprocess.resolution_rcp;
-	const float depth = texture_depth.SampleLevel(sampler_linear_clamp, uv, 0);
+	// MODIFY (socrep): PHANTOM SHADED POINT AT SILHOUETTES — the cause of "contact shadows of
+	// objects hidden behind a hill showing through the hill".
+	// This pass runs at HALF resolution while texture_depth / texture_normal / texture_primitiveID
+	// are FULL resolution. Stock read the normal and the primitiveID with an INTEGER tap (the
+	// top-left texel of the 2x2 block) but read the DEPTH BILINEARLY: sampler_linear_clamp at the
+	// half-res texel centre lands exactly on the corner shared by all four full-res texels, so the
+	// returned depth is their average. On a silhouette that average belongs to NO surface — averaging
+	// a near and a far reversed-Z depth reconstructs a point tens of metres BEHIND the near surface,
+	// out in the open air where exactly the geometry that silhouette hides is living. The march then
+	// starts from that phantom point, finds the hidden geometry (a tree canopy behind a ridge) as a
+	// legitimate occluder, and the upsample accepts the result at FULL weight: its depth test compares
+	// the point-decimated mip1 (which holds the NEAR surface) against the near full-res pixel, the two
+	// agree, weight = 1. Result is a dark fringe hugging every silhouette that has geometry behind it,
+	// which vanishes as soon as the camera moves the hidden geometry out from behind the ridge.
+	// Reading the depth from the SAME texel the normal and primitiveID come from removes the phantom
+	// outright: P is always a point that really exists, on the surface those two describe.
+	// The top-left texel is the CANONICAL representative of a half-res texel everywhere in this
+	// pipeline: visibility_resolveCS and terrainDepthPatchCS decimate the depth pyramid the same way
+	// (mip1[p] = full[p*2]), and rtshadow_upsampleCS validates this mask against that very mip1. So
+	// taking depth here from the same texel as the normal/primitiveID also makes the mask agree with
+	// the depth the upsample will judge it by.
+	const uint2 fullres_pixel = DTid.xy * DOWNSAMPLE;
+	const float depth = texture_depth[fullres_pixel];
+	[branch]
 	if (depth == 0)
+	{
+		// MODIFY (socrep): STALE MASK ON SKY TEXELS. res.lowres is NEVER cleared between frames —
+		// Postprocess_ScreenSpaceShadow clears only the full-res `output`, and this shader is the sole
+		// writer of the low-res one. Stock returned here without writing, so a texel that shows sky
+		// keeps LAST FRAME's mask indefinitely. The upsample cannot tell: it validates the mask
+		// against the CURRENT mip1 depth (perfectly valid), so the stale value is accepted at full
+		// weight the moment geometry pans under that texel. Against the sky that happens along every
+		// tree canopy and every ridge line, and the ghost reads as tree-shaped shadows printed onto
+		// bare ground where no tree stands.
+		// This got noticeably worse when the depth read above moved from a BILINEAR tap (zero only
+		// when the whole 2x2 block is sky) to this integer tap (zero whenever the TOP-LEFT texel is
+		// sky) — a strictly larger stale set. Sky is never a shadow receiver, so write "lit" and
+		// leave nothing stale behind. All bits set = every one of the 4 slots = 0xFF = fully lit.
+		output[DTid.xy] = uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
 		return;
+	}
+	const float2 uv = ((float2)fullres_pixel + 0.5) * GetCamera().internal_resolution_rcp;
 
 	float3 P = reconstruct_position(uv, depth);
-	float3 N = decode_oct(texture_normal[DTid.xy * DOWNSAMPLE]);
-	bool normal_reconstructed = false;
+	float3 N = decode_oct(texture_normal[fullres_pixel]);
 
 	// MODIFY (socrep): the custom CDLOD terrain — and the SDF road decks drawn over it — have no
 	// primitiveID, so visibility_surfaceCS never writes a normal for those pixels and texture_normal
@@ -54,21 +104,38 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint3 GTid :
 	// mask stays 0 == fully shadowed — i.e. any shader that consumes the mask turns pitch black. That
 	// is why contact shadows had to be opted out of on terrain/roads (CLAUDE_AO.md §3.2).
 	[branch]
-	if (GetCamera().texture_primitiveID_index < 0 || texture_primitiveID[DTid.xy * DOWNSAMPLE] == 0)
+	if (GetCamera().texture_primitiveID_index < 0 || texture_primitiveID[fullres_pixel] == 0)
 	{
-		normal_reconstructed = true;
 		// Fallback for the cases the finite difference below cannot serve (screen border, sky
 		// neighbour): face the camera. Never keep the stale texture_normal value.
 		N = normalize(GetCamera().position - P);
 
-		const float2 texel = GetCamera().internal_resolution_rcp;
-		const float depth_r = texture_depth.SampleLevel(sampler_point_clamp, uv + float2(texel.x, 0), 0);
-		const float depth_d = texture_depth.SampleLevel(sampler_point_clamp, uv + float2(0, texel.y), 0);
+		// MODIFY (socrep): integer taps on the SAME full-res grid as the centre. The old form offset
+		// a HALF-res-centre uv by one FULL-res texel and point-sampled it, which lands on a texel
+		// boundary — which of the two neighbours comes back is rounding-dependent, so the finite
+		// difference was not even guaranteed to be the +1 neighbour it claims to be.
+		const uint2 dim_full = uint2(GetCamera().internal_resolution) - 1;
+		const uint2 px_r = uint2(min(fullres_pixel.x + 1, dim_full.x), fullres_pixel.y);
+		const uint2 px_d = uint2(fullres_pixel.x, min(fullres_pixel.y + 1, dim_full.y));
+		const float depth_r = texture_depth[px_r];
+		const float depth_d = texture_depth[px_d];
+		// MODIFY (socrep): SILHOUETTE REJECT. A neighbour on the far side of a depth discontinuity
+		// makes (Pr - P) a vector tens of metres long, and the cross product built from it does not
+		// describe this surface at all — it typically ends up pointing near the view ray. That bogus
+		// normal then drives BOTH the NdotL gate and the normal-offset ray origin below, i.e. it
+		// throws the march's starting point off the surface in an arbitrary direction, right at the
+		// silhouettes where a screen-space march is least able to recover. Keep the camera-facing
+		// fallback there instead. Tolerance is depth-relative (a grazing slope legitimately moves a
+		// few cm of depth per texel; a silhouette moves metres).
+		const float lin_c = compute_lineardepth(depth);
+		const float edge_tol = max(0.10, lin_c * 0.03);
 		[branch]
-		if (depth_r > 0 && depth_d > 0)
+		if (depth_r > 0 && depth_d > 0 &&
+			abs(compute_lineardepth(depth_r) - lin_c) < edge_tol &&
+			abs(compute_lineardepth(depth_d) - lin_c) < edge_tol)
 		{
-			const float3 Pr = reconstruct_position(uv + float2(texel.x, 0), depth_r);
-			const float3 Pd = reconstruct_position(uv + float2(0, texel.y), depth_d);
+			const float3 Pr = reconstruct_position(((float2)px_r + 0.5) * GetCamera().internal_resolution_rcp, depth_r);
+			const float3 Pd = reconstruct_position(((float2)px_d + 0.5) * GetCamera().internal_resolution_rcp, depth_d);
 			float3 Ngeo = cross(Pr - P, Pd - P);
 			const float len2 = dot(Ngeo, Ngeo);
 			[branch]
@@ -124,7 +191,11 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint3 GTid :
 		// touch the shaded point at all. Reads as contact shadows bleeding through the terrain,
 		// and only became visible once alpha-tested vegetation put high-frequency depth all over
 		// the map. Half the ray length is the most an offset can be and still leave a march.
-		const float sss_offset = min(sss_normalbias * sss_texel_world * 2.0, sss_range * 0.5);
+		// MODIFY (socrep): ...and `sss_range * 0.5` alone was not enough, because it is a fraction of
+		// a user-tunable slider — it grows with the very setting that makes the artifact worse. Cap
+		// it with an absolute world distance too (SSS_MAX_NORMAL_OFFSET).
+		const float sss_offset = min(min(sss_normalbias * sss_texel_world * 2.0, sss_range * 0.5),
+									 SSS_MAX_NORMAL_OFFSET);
 		originVS += normalVS * sss_offset;
 		ray.Origin = originVS;
 	}
@@ -140,6 +211,11 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint3 GTid :
 	const float thickness = max(sss_thickness, 0.001);          // was a hardcoded 0.5
 	const float depthbias = max(sss_depthbias, 0.0);            // was a hardcoded 0.02
 	const float strength  = saturate(sss_strength);
+	// MODIFY (socrep): how far from the shaded point an occluder may sit and still be a CONTACT.
+	// The ray never travels further than `range`, and the surface it hits is allowed to be up to
+	// `thickness` behind it — anything past that is simply not touching the shaded point.
+	const float contact_reach  = range + thickness;
+	const float contact_reach2 = contact_reach * contact_reach;
 #endif // RTSHADOW
 
 	[branch]
@@ -372,6 +448,10 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint3 GTid :
 					const float sss_ndotl = saturate(dot(N, L));
 					const float depthbias_eff = depthbias +
 						sss_texel_world * (1.0 + 3.0 * (1.0 - sss_ndotl));
+					// Ray is BEHIND a foreground surface past this delta — see the abort below. Built
+					// from depthbias_eff (not the raw bias) so it grows with the depth uncertainty of
+					// the mip the march samples, exactly like the acceptance window does.
+					const float behind_surface = max(thickness, depthbias_eff) * SSS_BEHIND_SURFACE_MUL;
 
 					float occlusion = 0;
 					[loop]
@@ -387,8 +467,41 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint3 GTid :
 							const float ray_depth_real = proj.w;
 							const float ray_depth_sample = texture_lineardepth.SampleLevel(sampler_point_clamp, proj.xy, 1) * GetCamera().z_far;
 							const float ray_depth_delta = ray_depth_real - ray_depth_sample;
+
+							// MODIFY (socrep): ABORT ONCE THE RAY IS BEHIND A FOREGROUND SURFACE.
+							// A delta far larger than the thickness slab means the ray has ducked
+							// behind something NEARER to the camera. From that step on the depth
+							// buffer holds no information whatsoever about the ray's surroundings —
+							// it only knows what is drawn in front — so every later sample is a
+							// guess against unrelated geometry. That is precisely how a shadow
+							// "shows through" a hill: the ray crosses the ridge silhouette and keeps
+							// depth-testing against the tree canopy behind it. Aborting cannot
+							// remove a shadow the stock code produced, because stock never accepts a
+							// hit at delta > thickness either; it only stops the march from
+							// inventing one afterwards.
+							if (ray_depth_delta > behind_surface)
+								break;
+
 							if (ray_depth_delta > depthbias_eff && ray_depth_delta < thickness)
 							{
+								// MODIFY (socrep): CONTACT REACH TEST. The thickness window only asks
+								// "is the recorded surface a few centimetres in front of the ray"; it
+								// never asks whether that surface is anywhere NEAR the shaded point.
+								// Several steps in, the ray can be over completely unrelated geometry
+								// whose depth happens to land inside the window, and a "contact"
+								// shadow appears for an occluder the shaded point never touches.
+								// The eye ray through this pixel is t*rayPos (the eye sits at the
+								// view-space origin), so the recorded surface's view-space position is
+								// rayPos scaled by the depth ratio — handedness-agnostic, one divide.
+								// Require it to lie within the march's own reach of the shaded point.
+								const float3 sample_pos = rayPos * (ray_depth_sample / max(ray_depth_real, 1e-4));
+								const float3 sample_to_origin = sample_pos - ray.Origin;
+								if (dot(sample_to_origin, sample_to_origin) > contact_reach2)
+								{
+									rayPos += ray.Direction * stepsize;
+									continue;
+								}
+
 								float hit = 1 - pow(float(i) / float(samplecount), 8);
 
 								// MODIFY (socrep): soften both ends of the acceptance window instead of a
@@ -423,14 +536,32 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint3 GTid :
 					uint mask_bucket = shadow_index / 4;
 					shadow_mask[mask_bucket] |= mask << mask_shift;
 				}
-				// MODIFY (socrep): no ray was traced (surface faces away from the light), so this slot
-				// keeps its cleared value 0 == "fully shadowed". Fine for a visibility-buffer pixel,
-				// where the consumer shades with the SAME normal and is unlit anyway — but on the
-				// reconstructed-normal path the receiver (terrain / road) shades with its NORMAL-MAPPED
-				// normal, which near the terminator can still face the sun. Leaving 0 there hard-clips
-				// the terminator to black, so default those slots to "lit" instead and let the cascade
-				// shadow do its job.
-				else if (normal_reconstructed)
+				// MODIFY (socrep): NO RAY TRACED => "LIT", FOR EVERY PIXEL (was: only when the normal
+				// had been reconstructed from depth).
+				// `shadow_mask` starts at 0, and 0 means FULLY SHADOWED. So any slot the march never
+				// fills paints the receiver black. The march is skipped whenever NdotL <= 0, i.e.
+				// whenever the normal used HERE faces away from the light — and that normal is not
+				// necessarily the normal the receiver is shaded with:
+				//   * the mask is HALF resolution, so one texel speaks for a 2x2 block. When its
+				//     representative texel is a back-facing foliage pixel, the black slot is upsampled
+				//     onto the terrain pixels sharing that block — canopy-shaped black patches lying on
+				//     the ground around every tree.
+				//   * a pixel can carry a primitiveID from geometry that is in the Z-prepass but not in
+				//     the main pass (the log's `draws PREPASS=95 MAIN=12` asymmetry). The eye sees
+				//     terrain, this shader sees that object's normal, no ray is traced, and the slot
+				//     stays black in the exact silhouette of an object that was never drawn.
+				//   * terrain/road receivers shade with a NORMAL-MAPPED normal that can still face the
+				//     sun near the terminator (the original reason this branch was added).
+				// Restricting the fallback to `normal_reconstructed` covered only the third case.
+				// "Lit" is safe in ALL of them: where a pixel genuinely faces away from the light its
+				// consumer shades it with that same normal and it is unlit regardless, so writing 0xFF
+				// changes nothing there — while 0 hard-clips to black everywhere the two normals
+				// disagree. The real occlusion still comes from the cascade shadow map; this mask is
+				// only ever meant to ADD small-scale contact darkening, never to author a shadow on its
+				// own. Diagnosed from two measurements: contact_shadows_strength = 0 and
+				// contact_shadows_range = 0.05 both left the patches untouched, which rules the march
+				// out entirely and leaves only a slot that is never written.
+				else
 				{
 					const uint lit_shift = (shadow_index % 4) * 8;
 					const uint lit_bucket = shadow_index / 4;

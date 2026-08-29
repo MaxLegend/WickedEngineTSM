@@ -8646,14 +8646,14 @@ void DrawScene(
 						Entity e = vis.scene->objects.GetEntity(instanceIndex);
 						const NameComponent* nc = vis.scene->names.GetComponent(e);
 						const MeshComponent* msh = vis.scene->meshes.GetComponent(object.meshID);
-						wi::backlog::post(std::string("[AO][DrawScene] skipFilter in ") +
-							(renderPass == RENDERPASS_PREPASS ? "PREPASS" : "MAIN") +
-							(foreground ? " FOREGROUND" : " regular") +
-							" obj='" + (nc ? nc->name : std::string("?")) +
-							"' objFilter=" + std::to_string(object.GetFilterMask()) +
-							" passFilter=" + std::to_string(filterMask) +
-							" subsets=" + (msh ? std::to_string(msh->subsets.size()) : std::string("?")) +
-							" meshIdx=" + std::to_string(object.mesh_index));
+						// wi::backlog::post(std::string("[AO][DrawScene] skipFilter in ") +
+						// 	(renderPass == RENDERPASS_PREPASS ? "PREPASS" : "MAIN") +
+						// 	(foreground ? " FOREGROUND" : " regular") +
+						// 	" obj='" + (nc ? nc->name : std::string("?")) +
+						// 	"' objFilter=" + std::to_string(object.GetFilterMask()) +
+						// 	" passFilter=" + std::to_string(filterMask) +
+						// 	" subsets=" + (msh ? std::to_string(msh->subsets.size()) : std::string("?")) +
+						// 	" meshIdx=" + std::to_string(object.mesh_index));
 					}
 				}
 				{ aoSkFilter++; continue; }
@@ -17363,6 +17363,51 @@ void Postprocess_ScreenSpaceShadow(
 	// .x stays free (RT path uses it for InstanceInclusionMask)
 	postprocess.params1 = XMFLOAT4(0, strength, normalbias, jitter);
 	device->PushConstants(&postprocess, sizeof(postprocess), cmd);
+
+	// MODIFY (socrep): state-change line printing the raw sliders AND the guards derived from them
+	// inside screenspaceshadowCS (which cannot log anything itself). Read it like this:
+	//   reach      = range + thickness. An occluder further than this from the shaded point is
+	//                rejected as "not a contact". Norm: WELL under a metre. If this reads in the
+	//                metres, contact shadows are being asked to be general screen-space shadows and
+	//                will bleed through silhouettes no matter what the guards do.
+	//   behind     = max(thickness, bias) * 4 in the near field — the depth delta past which the
+	//                march decides it has ducked behind a foreground surface and aborts. Norm ~1 m
+	//                at default thickness; it grows with distance in-shader (depthbias_eff).
+	//   offset_cap = hard ceiling on the normal-offset ray start. Norm: <= 0.25 m ALWAYS, whatever
+	//                the range slider says (this is what used to scale with range and stop guarding).
+	{
+		static float s_last[7] = { -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f };
+		const float cur[7] = { range, (float)samplecount, thickness, depthbias, strength, normalbias, jitter };
+		bool changed = false;
+		for (int i = 0; i < (int)arraysize(cur); ++i)
+		{
+			if (s_last[i] != cur[i]) changed = true;
+			s_last[i] = cur[i];
+		}
+		// Repeat every ~600 frames as well as on change: a one-shot line prints during scene load and
+		// is long gone from the backlog's rolling tail by the time anyone looks at an artifact, which
+		// twice led to "the pass is not even running" being read out of its absence.
+		if (changed || (device->GetFrameCount() % 600) == 0)
+		{
+			auto f3 = [](float v) {
+				std::string s = std::to_string(v);
+				const size_t dot = s.find('.');
+				if (dot != std::string::npos && s.size() > dot + 4) s.resize(dot + 4);
+				return s;
+			};
+			wi::backlog::post(
+				"[AO][ContactShadow] range=" + f3(range) + "m samples=" + std::to_string(samplecount) +
+				" thickness=" + f3(thickness) + "m bias=" + f3(depthbias) + "m strength=" + f3(strength) +
+				" normalbias=" + f3(normalbias) + " jitter=" + f3(jitter) +
+				" | guards: reach=" + f3(range + thickness) +
+				"m behind=" + f3(std::max(thickness, depthbias) * 4.0f) +
+				"m offset_cap=" + f3(std::min(range * 0.5f, 0.25f)) + "m" +
+				// Contract, not a measurement: a slot the march never fills must read LIT, never the
+				// cleared 0 (= fully shadowed). Printed so a regression of that policy is greppable.
+				" | unlit-slot=LIT",
+				wi::backlog::LogLevel::Success);
+		}
+	}
 
 	const GPUResource* uavs[] = {
 		&res.lowres,

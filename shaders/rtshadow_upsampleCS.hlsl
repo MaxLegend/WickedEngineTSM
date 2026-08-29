@@ -51,7 +51,25 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID, uint3
 	float lineardepth_highres = texture_lineardepth[pixel] * GetCamera().z_far;
 
 	float threshold = 2;
-	float4 weights = max(0.001, 1 - saturate(abs(float4(lineardepth0, lineardepth1, lineardepth2, lineardepth3) - lineardepth_highres) * threshold));
+	const float4 tap_delta = abs(float4(lineardepth0, lineardepth1, lineardepth2, lineardepth3) - lineardepth_highres);
+	const float4 raw_weights = 1 - saturate(tap_delta * threshold);
+	// MODIFY (socrep): NO-VALID-TAP GUARD. When every one of the four low-res neighbours sits across
+	// a depth discontinuity from this full-res pixel (i.e. the pixel is on a silhouette and none of
+	// the half-res samples describe its surface), the stock max(0.001, ...) floor makes all four
+	// weights EQUAL instead of all-rejected — the depth rejection silently degrades into a plain
+	// average of four masks that belong to some other surface. In practice that paints the half-res
+	// shadow of whatever the silhouette HIDES onto the pixels in front of it, which is the residual
+	// "shadow shows through the hill" fringe. There is genuinely no information for this pixel, so
+	// leave it lit and let the cascade shadow map decide — a missing 1-pixel contact shadow is
+	// invisible, a wrong dark fringe along every ridge is not.
+	// The tolerance here is DISCONTINUITY-sized, deliberately much looser than `threshold` (0.5 m):
+	// reusing the weight threshold would also fire on a mountainside seen at a grazing angle, where
+	// neighbouring half-res taps legitimately sit a metre apart in depth, and would silently delete
+	// contact shadows across whole slopes. 2 % of depth (floor 1 m) is past anything a continuous
+	// surface produces between adjacent taps, so this only trips on a real silhouette.
+	const float no_tap_tol = max(1.0, lineardepth_highres * 0.02);
+	const bool no_valid_tap = all(tap_delta > no_tap_tol);
+	float4 weights = max(0.001, raw_weights);
 	float weights_norm = rcp(bilinear(weights, sam_pixel_frac));
 	
 	uint shadow_index = 0;
@@ -107,8 +125,8 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID, uint3
 
 					float shadow = bilinear(float4(shadow0,shadow1,shadow2,shadow3) * weights, sam_pixel_frac);
 					shadow *= weights_norm;
-		
-					output[uint3(pixel, shadow_index)] = shadow;
+
+					output[uint3(pixel, shadow_index)] = no_valid_tap ? 1.0 : shadow;
 				}
 			}
 		}
