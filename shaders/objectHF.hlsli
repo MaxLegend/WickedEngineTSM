@@ -51,6 +51,7 @@
 #include "ShaderInterop_DDGI.h"
 #include "shadingHF.hlsli"
 #include "socrepWetnessHF.hlsli"
+#include "socrepSnowHF.hlsli"
 
 // DEFINITIONS
 //////////////////
@@ -580,6 +581,22 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 				discard;
 		}
 	}
+
+	// MODIFY (socrep): CONSTRUCTION CUT — the building is going up, so this material only exists
+	// up to a moving world height: asfloat(userdata.y) is the cut plane, animated by
+	// ConstructionSystem from the bottom of the phase's geometry to its top as the phase runs.
+	// Per-pixel (not per-triangle) so a wall grows smoothly instead of popping triangle by
+	// triangle, and — like the terrain clip above — killing it HERE means the unbuilt part writes
+	// neither depth nor primitiveID, so contact shadows / AO / SSGI never see a wall that is not
+	// there yet. Excluded from the shadow layouts for the same reason as above (no usable world
+	// position); the CPU marks the in-progress material SetCastShadow(false) instead, so only the
+	// already-finished phases cast.
+	[branch]
+	if (material.userdata.x == MATERIAL_USERDATA_CONSTRUCTION_CUT)
+	{
+		if (input.GetPos3D().y > asfloat(material.userdata.y))
+			discard;
+	}
 #endif // !SHADOW layouts
 
 #ifdef OBJECTSHADER_USE_NORMAL
@@ -829,6 +846,23 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 		surface.albedo = (half3)rainAlbedo;
 		surface.roughness = (half)rainRough;
 		surface.N = (half3)rainN;
+	}
+	// GLOBAL SNOW (socrep): uniform winter cover on everything that stands on the ground —
+	// roofs, walls, props, tree canopies. The ground itself is covered by a real lifted mesh
+	// (socrep::snow::SnowRenderer), NOT here. Applied after the wetness branch on purpose:
+	// snow lies ON a wet roof, it does not become one. Branch is free while amount == 0, and a
+	// material can opt out entirely (vehicles) via SHADERMATERIAL_OPTION_BIT_NO_SNOW.
+	[branch]
+	if (GetScene().global_snow.amount > 0 && !material.IsSnowDisabled())
+	{
+		const float3 flatN = (float3)surface.facenormal;
+		float3 snowN = (float3)surface.N;
+		float3 snowAlbedo = (float3)surface.albedo;
+		float snowRough = (float)surface.roughness;
+		ApplyGlobalSnow(GetGlobalSnow(flatN), flatN, snowAlbedo, snowRough, snowN);
+		surface.albedo = (half3)snowAlbedo;
+		surface.roughness = (half)snowRough;
+		surface.N = (half3)snowN;
 	}
 #endif // OBJECTSHADER_USE_COMMON
 
@@ -1136,6 +1170,23 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 #ifdef UNLIT
 	color = surface.baseColor;
 #endif // UNLIT
+
+	// MODIFY (socrep): CONSTRUCTION CUT — darken the INSIDE of a building under construction.
+	// Site meshes are forced double-sided (ConstructionSystem) so a wall whose far side is not
+	// built yet no longer looks straight through the building; but an un-dimmed back face reads
+	// as a normal lit wall seen from the wrong side. Dimming it turns the interior into what it
+	// should be: unlit concrete inside an open shell. Only .rgb, so the alpha-to-coverage test
+	// in the prepass is untouched. Costs one scalar-uniform compare per pixel.
+	// GUARD: `is_frontface` is a parameter of the NON-prepass entry point only (see the
+	// `#ifdef PREPASS` split at the top of this file) — the prepass variants take no
+	// SV_IsFrontFace, and they shade nothing anyway, so there is nothing to dim there.
+#ifndef PREPASS
+	[branch]
+	if (material.userdata.x == MATERIAL_USERDATA_CONSTRUCTION_CUT && !is_frontface)
+	{
+		color.rgb *= (half)0.35;   // interior dim factor
+	}
+#endif // !PREPASS
 
 #ifdef INTERIORMAPPING
 	surface.baseColor.rgb += surface.emissiveColor;

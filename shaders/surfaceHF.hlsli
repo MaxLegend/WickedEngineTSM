@@ -2,6 +2,7 @@
 #define WI_SURFACE_HF
 #include "globals.hlsli"
 #include "socrepWetnessHF.hlsli"	// socrep: global rainfall wetness (ShaderScene::rain_wetness)
+#include "socrepSnowHF.hlsli"		// socrep: uniform global snow cover (ShaderScene::global_snow)
 
 // hard coded value for surfaces with simplified lighting:
 //	occlusion = 1
@@ -907,6 +908,22 @@ struct Surface
 			albedo = (half3)rainAlbedo;
 			roughness = (half)rainRough;
 			N = (half3)rainN;
+		}
+
+		// GLOBAL SNOW (socrep): mirror of the objectHF branch, so the visibility/raytracing
+		// shading path agrees with the raster path about how snowed-in the world is. Applied
+		// AFTER wetness: snow sits ON TOP of a wet surface, it is not a wet surface itself.
+		[branch]
+		if (GetScene().global_snow.amount > 0 && !is_hairparticle && !material.IsSnowDisabled())
+		{
+			const float3 flatN = (float3)facenormal;
+			float3 snowN = (float3)N;
+			float3 snowAlbedo = (float3)albedo;
+			float snowRough = (float)roughness;
+			ApplyGlobalSnow(GetGlobalSnow(flatN), flatN, snowAlbedo, snowRough, snowN);
+			albedo = (half3)snowAlbedo;
+			roughness = (half)snowRough;
+			N = (half3)snowN;
 		}
 
 		transmission = lerp(material.GetTransmission(), 1, material.GetCloak());

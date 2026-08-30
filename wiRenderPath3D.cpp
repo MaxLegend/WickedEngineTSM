@@ -1430,6 +1430,11 @@ namespace wi
 				// techniques coexist, with the (single, far) cascade acting as the guaranteed
 				// fallback for pages that are not resident yet. No-op while VSM is disabled.
 				wi::renderer::DrawVirtualShadowMaps(visibility_main, cmd);
+				// MODIFY (socrep): BAKED local-light atlas. Locally placed point/spot lights (the
+				// debug LIGHT tool) are rasterised into their own atlas ONCE and then only when the
+				// static scene, or the light itself, changes. Costs a boolean test on every other
+				// frame. Independent of the cascade path above, so its position here is free.
+				wi::renderer::DrawShadowmapsBaked(visibility_main, cmd);
 			});
 		}
 

@@ -485,10 +485,18 @@ half3 GetSunLuminance(float3 worldPosition, float3 worldDirection, float3 sunDir
 
 	return retval;
 }
-// Moon disk luminance — enlarged and sharper
+// Moon disk luminance.
+// MODIFY (socrep): the moon REFLECTS, it does not emit — so what belongs here is a crisp lit
+// sphere, not a glowing ball. Two things used to make it read as a light bulb: a rim softened over
+// 15% of the radius (0.22 deg = several pixels of gradient) and a halo whose falloff was written in
+// absolute radians (exp(-angle*40)), i.e. spread over degrees regardless of how big the disk is.
+// Both are now RADIUS-RELATIVE and tight. `pixelAngle` is the angular size of one screen pixel
+// (length(fwidth(V)) at the call site) — the rim is anti-aliased against it instead of being blurred
+// by a fixed fraction, so the disk stays hard-edged at any resolution without shimmering.
+// NOTE: the soft glow that remains around the moon on screen is BLOOM, a post-process, not this.
 half3 GetMoonLuminance(float3 worldPosition, float3 worldDirection, float3 moonDirection,
     half3 moonIlluminance, AtmosphereParameters atmosphere,
-    Texture2D<half4> transmittanceLutTexture)
+    Texture2D<half4> transmittanceLutTexture, float pixelAngle)
 {
     float3 retval = 0;
     float t = RaySphereIntersectNearest(worldPosition, worldDirection, 0, atmosphere.bottomRadius);
@@ -503,11 +511,13 @@ half3 GetMoonLuminance(float3 worldPosition, float3 worldDirection, float3 moonD
         float horizonBlend = 1.0 - saturate(moonElevation * 3.0 + 0.3);
         float moonRadiusRad = radians(lerp(1.5f, 2.5f, horizonBlend));
 
-        // Sharp disk edge with thin softening
-        float disk = 1.0 - smoothstep(moonRadiusRad * 0.85, moonRadiusRad, angleFromMoon);
+        // Hard limb, anti-aliased against the screen pixel (never softer than 2% of the radius).
+        float edge = max(pixelAngle, moonRadiusRad * 0.02);
+        float disk = 1.0 - smoothstep(moonRadiusRad - edge, moonRadiusRad + edge, angleFromMoon);
 
-        // Tiny, tight halo only — no wide glow
-        float halo = exp(-angleFromMoon * 40.0) * 0.12;
+        // Atmospheric corona hugging the limb — dead within a third of a radius, so it softens the
+        // silhouette without inflating the moon into a blob.
+        float halo = exp(-angleFromMoon / (moonRadiusRad * 0.35)) * 0.05;
 
         float totalGlow = disk + halo;
 

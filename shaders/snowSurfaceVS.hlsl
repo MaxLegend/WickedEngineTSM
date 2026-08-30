@@ -1,77 +1,108 @@
 // ============================================================================
-// SNOW SURFACE VERTEX SHADER
-// Static snow surface: samples height from GPU buffer, no wave deformation.
-// Normal is always (0,1,0) - snow lies flat on terrain.
+// SNOW COVER VERTEX SHADER  (socrep)
+// Pipeline stage: VERTEX SHADER.
+//
+// Draws the terrain's OWN CDLOD patches (same node buffer, same flat grid VB/IB, same morph
+// maths as terrainCDLOD_VS) with every vertex pushed UP by a constant snow depth along the
+// surface normal. Consequences, all of them the reason this replaced the old fixed grid:
+//   * the snow shell conforms to the relief exactly at every LOD — no faceting on hills,
+//     no z-fighting against the ground, no per-cell terrain height buffer to keep in sync;
+//   * LOD selection, morphing and frustum culling are inherited from the terrain for free;
+//   * one draw call, zero simulation state.
+//
+// The morph MUST be bit-identical to terrainCDLOD_VS: if the two disagree the snow shell and
+// the ground would slide against each other while the camera moves, and the constant offset
+// would stop being constant.
 // ============================================================================
 
 #include "globals.hlsli"
 #include "snowSurfaceHF.hlsli"
 
-// Minimum snow depth to consider a vertex as having snow
-static const float ABSOLUTE_MIN_DEPTH = 0.005;
+// Explicit bindings — fully custom pass, does NOT go through objectHF. Same slots the terrain
+// VS uses, filled by SurfaceTerrain::BindSnowLayerResources.
+StructuredBuffer<CDLODNodeData> g_snowNodeBuffer : register(t0);
+Texture2D<float>                g_snowHeightmap  : register(t1);
 
-SnowPSInput main(uint vertexID : SV_VertexID)
+// Sample heightmap -> world Y (identical decode to terrainCDLOD_VS::SampleHeight)
+float SnowSampleHeight(float2 worldXZ)
 {
-    SnowPSInput output;
+    float2 uv = saturate(
+        (worldXZ - terrainWorldMin) / float2(terrainWorldSizeX, terrainWorldSizeZ));
+    float h = g_snowHeightmap.SampleLevel(sampler_linear_clamp, uv, 0);
+    return lerp(heightMin, heightMax, h);
+}
 
-    // Grid coordinates from vertex ID
-    uint gridX = vertexID % snow.gridWidth;
-    uint gridZ = vertexID / snow.gridWidth;
+// CDLOD morph: snap odd-index grid vertices toward even neighbours (copy of terrainCDLOD_VS)
+float2 SnowMorphVertex(float2 gridUV, float2 worldXZ, float nodeSize, float morphK)
+{
+    float2 gridDim  = float2(CDLOD_GRID_DIM, CDLOD_GRID_DIM);
+    float2 fracPart = frac(gridUV * gridDim * 0.5) * 2.0 / gridDim;
+    return worldXZ - fracPart * nodeSize * morphK;
+}
 
-    float2 uv = float2(
-        (float)gridX / (float)(snow.gridWidth - 1),
-        (float)gridZ / (float)(snow.gridHeight - 1)
-    );
+SnowPSInput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
+{
+    SnowPSInput output = (SnowPSInput)0;
 
-    // World position on XZ plane
-    float3 worldPos;
-    worldPos.x = snow.gridOrigin.x + gridX * snow.cellSize;
-    worldPos.z = snow.gridOrigin.z + gridZ * snow.cellSize;
-    worldPos.y = 0.0;
+    CDLODNodeData node = g_snowNodeBuffer[instanceID];
 
-    // ========================================================================
-    // SAMPLE SURFACE HEIGHT AND SNOW DEPTH
-    // ========================================================================
+    uint col = vertexID % (CDLOD_GRID_DIM + 1);
+    uint row = vertexID / (CDLOD_GRID_DIM + 1);
 
-    float surfaceHeight = 0.0;
-    float snowDepth     = 0.0;
+    float2 gridUV  = float2(col, row) / float2(CDLOD_GRID_DIM, CDLOD_GRID_DIM);
+    float2 worldXZ = node.worldOffset + gridUV * node.nodeSize;
 
-    [branch]
-    if (snow.snowHeightTextureIndex >= 0 && snow.snowFlowTextureIndex >= 0)
+    // Morph factor from 3D distance — same formula as the terrain, so the two meshes morph
+    // together and the snow offset stays constant instead of breathing.
+    float  approxY = SnowSampleHeight(worldXZ);
+    float3 camPos  = GetCamera().position;
+    float  dist    = distance(camPos, float3(worldXZ.x, approxY, worldXZ.y));
+    float  morphK  = smoothstep(0.0, 1.0,
+                     saturate((dist - node.morphStart) /
+                     max(node.morphEnd - node.morphStart, 0.001)));
+
+    float2 morphedXZ  = SnowMorphVertex(gridUV, worldXZ, node.nodeSize, morphK);
+    float2 terrainMax = terrainWorldMin + float2(terrainWorldSizeX, terrainWorldSizeZ);
+    if (any(morphedXZ < terrainWorldMin) || any(morphedXZ > terrainMax))
     {
-        surfaceHeight = bindless_textures_float[descriptor_index(snow.snowHeightTextureIndex)]
-            .SampleLevel(sampler_linear_clamp, uv, 0);
-
-        float2 flowData = bindless_textures_float2[descriptor_index(snow.snowFlowTextureIndex)]
-            .SampleLevel(sampler_linear_clamp, uv, 0);
-        snowDepth = flowData.x;
+        // Degenerate position: reversed-Z clip (z < 0 is killed by the near plane)
+        output.pos  = float4(0.0, 0.0, -1.0, 1.0);
+        output.clip = 0.0;
+        return output;
     }
-    // Place the vertex on the surface (dry cells store terrainHeight in the height texture).
-    worldPos.y = surfaceHeight;
 
-    // A vertex carries snow only if it has depth AND is above ocean level.
-    bool hasSnow = (snowDepth >= ABSOLUTE_MIN_DEPTH) && (surfaceHeight > 0.0);
+    float groundY = SnowSampleHeight(morphedXZ);
 
-    // ========================================================================
-    // OUTPUT - Static flat snow surface (normal is always up, snow is not animated).
-    // Edge smoothing is per-pixel in the PS (bilinear flow-texture sample), so the VS
-    // keeps the boundary triangles instead of collapsing dry vertices: this is what makes
-    // the snow border a smooth iso-contour instead of a faceted per-vertex grid edge.
-    // ========================================================================
+    // Normal via finite differences — fixed step tied to the node's cell size, exactly as the
+    // terrain does it, so lighting matches across LOD seams.
+    float s  = max(xzScale, node.nodeSize / float(CDLOD_GRID_DIM));
+    float hL = SnowSampleHeight(morphedXZ + float2(-s, 0));
+    float hR = SnowSampleHeight(morphedXZ + float2( s, 0));
+    float hD = SnowSampleHeight(morphedXZ + float2(0, -s));
+    float hU = SnowSampleHeight(morphedXZ + float2(0,  s));
+    float3 normal = normalize(float3(hL - hR, 2.0 * s, hD - hU));
 
-    output.pos      = mul(GetCamera().view_projection, float4(worldPos, 1.0));
-    output.worldPos = worldPos;
-    output.uv       = uv;
-    output.detailUV = worldPos.xz * 20.0; // Dense world-space UV for sparkle detail
-    output.normal   = float3(0, 1, 0);    // Flat surface normal
+    // Lift straight UP in world Y, NOT along the normal.
+    // The normal here is a finite difference with an LOD-DEPENDENT step (`s` above), so two
+    // patches meeting at a LOD boundary compute slightly different normals for the same world
+    // XZ. Offsetting along it therefore moved the shared edge in DIFFERENT directions on the two
+    // sides — cracks along every patch seam, and a depth difference against the terrain that
+    // varied per patch (the rectangular banding in the "snow is a mess of noise" screenshots).
+    // A vertical lift depends only on (morphedXZ, heightmap, constant), exactly like the terrain
+    // vertex itself, so the shell is EXACTLY `lift` above the ground everywhere and at every LOD.
+    // Cost: on a slope the perpendicular thickness is lift*cos(slope) — irrelevant, because the
+    // slope mask has already removed the snow long before that matters.
+    // Thickness scales with coverage: a first dusting is thinner than midwinter.
+    float lift = snow.snowDepthMeters * saturate(snow.snowCoverage);
+    float3 finalPos = float3(morphedXZ.x, groundY + lift, morphedXZ.y);
 
-    // Dry vertices just carry a -1 signal so the PS can cull FULLY-dry triangles; we do NOT
-    // push them to the far plane (unlike waterSurfaceVS). Snow always sits at terrain+depth >=
-    // terrain, so it never punches through the terrain, and a far-plane push would
-    // clip the boundary triangle along the depth-test line — re-creating the hard edge and
-    // cutting short the PS coverage fade. Boundary triangles render in full; the PS dissolves
-    // them smoothly by per-pixel depth.
-    output.snowDepth = hasSnow ? snowDepth : -1.0;
+    output.pos      = mul(GetCamera().view_projection, float4(finalPos, 1.0));
+    output.worldPos = finalPos;
+    output.uv       = saturate(
+        (morphedXZ - terrainWorldMin) / float2(terrainWorldSizeX, terrainWorldSizeZ));
+    output.normal   = normal;
+    // 0 for the main camera; the planar-reflection pass sets clip_plane to the water plane.
+    output.clip     = dot(float4(finalPos, 1.0), GetCamera().clip_plane);
 
     return output;
 }

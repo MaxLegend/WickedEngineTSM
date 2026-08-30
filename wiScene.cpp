@@ -1087,6 +1087,19 @@ namespace wi::scene
 			shaderscene.rain_wetness.gloss = std::clamp(wet.gloss, 0.0f, 1.0f);
 		}
 
+		// GLOBAL_SNOW (socrep): mirror the game-published uniform snow cover. Consumed by
+		// socrepSnowHF.hlsli in objectHF / surfaceHF / treeImpostor_pS. amount = 0 (default
+		// until the game publishes anything) means no consumer branch ever runs.
+		{
+			const wi::renderer::GlobalSnowParams& snow = wi::renderer::GetGlobalSnowParams();
+			shaderscene.global_snow.amount = std::clamp(snow.amount, 0.0f, 1.0f);
+			shaderscene.global_snow.up_bias = std::clamp(snow.up_bias, 0.0f, 1.0f);
+			shaderscene.global_snow.roughness = std::clamp(snow.roughness, 0.01f, 1.0f);
+			shaderscene.global_snow.sparkle = std::clamp(snow.sparkle, 0.0f, 1.0f);
+			shaderscene.global_snow.color = snow.color;
+			shaderscene.global_snow._pad0 = 0.0f;
+		}
+
 		shaderscene.terrain.init();
 		if (terrains.GetCount() > 0)
 		{
@@ -4747,6 +4760,13 @@ namespace wi::scene
 					// RTAO / RT reflections / RT shadows still trace their BLAS. Only the object's raster
 					// visibility is suppressed; a flagged, non-renderable object keeps the full 0xFF mask.
 					if ((!object.IsRenderable() && !object.IsRaytracedWhenHidden()) || !mesh.IsRenderable())
+					{
+						instance.instance_mask = 0;
+					}
+					// MODIFY (socrep): NOT_RAYTRACED is the inverse case — raster-visible 3D HUD
+					// geometry (the building placement ghost) that no ray may hit, so it cannot
+					// act as an RTAO occluder / RT reflection caster over the real world.
+					if (object.IsNotRaytraced())
 					{
 						instance.instance_mask = 0;
 					}

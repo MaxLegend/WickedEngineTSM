@@ -124,6 +124,8 @@ static const uint IndirectDispatchArgsAlignment = 4u;
 #define CBSLOT_TERRAIN_DECAL                    9
 #define CBSLOT_ORE_OVERLAY                      10
 #define CBSLOT_RENDERER_CLOUDS                  11
+// MODIFY (socrep): cosmetic planets on the night sky. Bound by DrawMoon only, consumed by moonPS.
+#define CBSLOT_RENDERER_CELESTIAL               12
 
 #define CBSLOT_OTHER_CLOUDGENERATOR				3
 #define CBSLOT_OTHER_GPUSORTLIB					4

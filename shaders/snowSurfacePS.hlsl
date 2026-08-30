@@ -1,90 +1,60 @@
 // ============================================================================
-// SNOW SURFACE PIXEL SHADER
-// Realistic snow rendering with tiled material textures (albedo, normal,
-// surface map, displacement). Falls back to procedural look if textures
-// are not set (index == -1).
+// SNOW COVER PIXEL SHADER  (socrep)
+// Pipeline stage: PIXEL SHADER.
+//
+// Shades the lifted terrain shell as snow. The whole model is uniform: `snowCoverage` is one
+// number for the entire map, so there is nothing to sample to find out "how much snow is here".
+// The only per-pixel reads left are the two EXCLUSION gates the design demands — open water
+// (ocean plane + dynamic water simulation) must never be covered — and the material textures.
+//
+// OPAQUE, and it takes part in the Z-PREPASS (snowSurfacePrepassPS writes the depth). That is
+// what lets screen-space AO / SSGI / SSR / contact shadows shade the snow SURFACE instead of the
+// bare ground metres below it, and what makes a building sunk in a drift actually disappear.
+// This pass therefore runs with DepthWriteMask::ZERO + ComparisonFunc::GREATER_EQUAL against the
+// depth the prepass laid down — exactly the pattern the CDLOD terrain uses.
+//
+// Coverage is a BINARY world-space mask (SnowEvaluateCoverage in snowSurfaceHF.hlsli), shared
+// verbatim with the prepass so the two can never disagree about a pixel. Two earlier attempts
+// are worth remembering:
+//   * screen-door dither — the layer covers the WHOLE screen and the hash was re-rolled every
+//     frame, so "50% snow" rendered as full-screen static that TAA never resolved, and it came
+//     back at 100% coverage wherever the SLOPE mask sat mid-band (shimmering distant hills);
+//   * real alpha blending — smooth, but snow is not glass: a building buried in a 5 m drift
+//     still showed its foundations through the "snow", and the layer took no part in AO.
 // ============================================================================
 
-#define TRANSPARENT
-#define SNOW
 #include "globals.hlsli"
 #include "snowSurfaceHF.hlsli"
 #include "lightingHF.hlsli"
+#include "texelChecker.hlsli"   // shared texel-density checker (CB checkerTexels)
 
-
-// NOTE: no [earlydepthstencil] here. Snow now writes depth (DepthWriteMask::ALL) so it
-// occludes transparent geometry drawn afterwards. Early depth-stencil would force the
-// depth write BEFORE the shader runs, so the discard below could not suppress depth on
-// empty (no-snow) cells -> the whole snow grid would occlude the terrain underneath.
-// Late depth-stencil lets the discard run first, writing depth only on real snow.
 float4 main(SnowPSInput input) : SV_TARGET
 {
-    // Early-out for FULLY-dry triangles only: dry verts carry -1, so an all-dry triangle stays
-    // ~-1 everywhere. Keep the threshold near -1 (-0.95) so a mixed boundary triangle is barely
-    // touched — the smooth border is defined entirely by the per-pixel ppDepth coverage below,
-    // and this coarse per-vertex cut must not clip that fade. (Note: dry verts carry -1 while the
-    // depth texture stores 0, so these two fields are NOT the same iso-line.)
-    if (input.snowDepth < -0.95)
+    float3 N_geom = normalize(input.normal);
+    float3 V      = input.GetViewDir();
+    float  dist   = input.GetDistance();
+
+    // ── Coverage / exclusions ──────────────────────────────────────────────────────────
+    // ONE shared evaluation with snowSurfacePrepassPS (see SnowEvaluateCoverage): slope mask,
+    // world-space patches, ocean and dynamic water. The two passes MUST agree pixel for pixel —
+    // the prepass wrote this pixel's depth and this pass runs GREATER_EQUAL against it.
+    SnowMask mask = SnowEvaluateCoverage(input.worldPos, N_geom, dist);
+    if (!mask.present)
         discard;
 
-    // Per-pixel snow depth from the flow texture (hardware bilinear) so the discard boundary
-    // follows a smooth iso-contour instead of the faceted per-vertex grid edge. This is the
-    // snow analogue of waterSurfacePS sampling texture_waterFlow per pixel.
-    float ppDepth = input.snowDepth;
-    [branch]
-    if (snow.snowFlowTextureIndex >= 0)
-    {
-        ppDepth = bindless_textures_float2[descriptor_index(snow.snowFlowTextureIndex)]
-            .Sample(sampler_linear_clamp, input.uv).x;
-    }
-
-    if (ppDepth < 0.004)
-        discard; // absolute floor: genuinely empty cell -> no depth write
-
-    // ── Underwater cull (per-pixel z-test vs ocean) ──
-    // Snow grid cells that fall partly under the ocean on slopes must not poke through the
-    // (shallow/transparent) sea surface. Discard fragments whose snow surface is below the sea
-    // level so the ocean covers them per-pixel; discarded pixels write no depth, so the ocean
-    // (and the seabed under it) shows instead of snow. Tiny bias keeps a clean shoreline rim.
-    if (snow.oceanActive > 0.5 && input.worldPos.y < snow.oceanLevelY - 0.02)
-        discard;
-
-    // ── Soft edge: dissolve snow over a world-space band near the boundary ──
-    // The depth field is per-cell, so a fixed threshold makes a whole cell pop in/out at once.
-    // Snow is opaque (blend off), so the gradual fade is screen-door coverage: the discarded-
-    // pixel fraction rises as coverage falls, and TAA (camera sub-pixel jitter remaps the static
-    // hash each frame) averages it into a clean gradient.
-    //
-    // The fade width is set in WORLD METERS via the depth GRADIENT, which has two key effects:
-    //   * the flat interior of a drift has ~0 depth gradient -> fadeDepth ~0 -> coverage = 1, so
-    //     uniformly-shallow snow stays fully SOLID (no patchiness) — only real edges, where the
-    //     depth actually changes, fade out;
-    //   * the band is tied to cell size, so on a huge map (high xzScale, stretched snow grid) the
-    //     fade widens together with the cells instead of collapsing to a hard cell-aligned line.
-    // A little world-space noise on the width keeps the boundary from running straight along the grid.
-    float edgeNoise  = fbm(input.worldPos.xz * 0.12, 3) * 0.5 + 0.5;                 // 0..1
-    float dDepth     = fwidth(ppDepth);                                              // depth / pixel
-    float dWorld     = max(fwidth(input.worldPos.x) + fwidth(input.worldPos.z), 1e-3); // ~meters / pixel
-    float fadeMeters = snow.cellSize * 0.5 * lerp(0.7, 1.4, edgeNoise);             // band width (world m)
-    float fadeDepth  = (dDepth / dWorld) * fadeMeters;                              // -> depth units
-    float coverage   = (fadeDepth > 1e-5) ? saturate(ppDepth / fadeDepth) : 1.0;    // 1 solid -> 0 gone
-    float snowDither = hash(floor(input.pos.xy));
-    if (snowDither >= coverage)
-        discard;
+    const float detailFade = mask.detailFade;
+    const float cov        = mask.coverage;
 
     // ========================================================================
-    // SETUP
+    // SETUP  (V / dist / detailFade were resolved at the top — the coverage mask needs them)
     // ========================================================================
 
-    float3 V        = input.GetViewDir();
-    float  dist     = input.GetDistance();
-    float  depthMix = saturate(ppDepth / max(snow.maxVisibleDepth, 0.001));
-
-    // World-space tiling UV for material textures
+    // World-space tiling UV — matches the terrain's material tiling so the two never disagree
+    // about scale (SurfaceTerrain::GetMaterialWorldTiling feeds textureTiling).
     float2 tiledUV = input.worldPos.xz / max(snow.textureTiling, 0.01);
 
     // ========================================================================
-    // BASE COLOR — albedo texture or fallback to color constants
+    // BASE COLOR
     // ========================================================================
 
     float3 baseColor;
@@ -92,102 +62,101 @@ float4 main(SnowPSInput input) : SV_TARGET
     [branch]
     if (snow.albedoTextureIndex >= 0)
     {
+        // BC3_UNORM with a gamma-storage default SRV -> the manual pow is the linearisation.
         float3 albedo = bindless_textures[descriptor_index(snow.albedoTextureIndex)]
             .Sample(sampler_linear_wrap, tiledUV).rgb;
-albedo = pow(max(albedo, 0.001), 2.2);
-        // Blend albedo toward white: snow bleaches the surface details
-        // Deep snow is whiter, shallow snow shows more of the texture
-        // Keep the biome texture the dominant look: only a light snow tint, more for deep
-        // snow. A strong bleach here is what washed the material out to a flat overexposed white.
-        float snowBleach = lerp(0.08, 0.30, depthMix);
-        baseColor = lerp(albedo, float3(0.96, 0.97, 1.0), snowBleach);
+        albedo = pow(max(albedo, 0.001), 2.2);
+        // Light bleach only: a strong push to white is what used to wash the material out into
+        // a flat overexposed plate. Deeper cover bleaches slightly more.
+        float bleach = lerp(0.10, 0.30, saturate(cov));
+        baseColor = lerp(albedo, float3(0.96, 0.97, 1.0), bleach);
     }
     else
     {
-        // Procedural fallback: flat white-blue gradient
-        baseColor = lerp(float3(0.85, 0.87, 0.92), snow.deepSnowColor.rgb, depthMix);
+        baseColor = float3(0.90, 0.92, 0.96);
     }
 
+    baseColor *= snow.snowTint.rgb;
+
     // ========================================================================
-    // NORMAL MAP — tangent-space normal from texture or procedural sparkles
+    // NORMAL
     // ========================================================================
 
-    float3 N = normalize(input.normal);
+    float3 N = N_geom;
 
     [branch]
     if (snow.normalTextureIndex >= 0)
     {
         float3 nmSample = bindless_textures[descriptor_index(snow.normalTextureIndex)]
             .Sample(sampler_linear_wrap, tiledUV).rgb;
-
-        // Decode from [0,1] to [-1,1] tangent-space normal
         float3 tsNormal = normalize(nmSample * 2.0 - 1.0);
 
-        // Build TBN — snow surface is mostly Y-up, use world-space approach
-        float3 up = float3(0.0, 1.0, 0.0);
-        float3 T  = normalize(cross(up, float3(1.0, 0.0, 0.0)));
-        float3 B  = cross(N, T);
-        T = cross(B, N); // re-orthogonalize
+        // TBN around the geometric normal (world-space, snow is a top-down layer).
+        float3 T = normalize(cross(float3(0.0, 1.0, 0.0), float3(1.0, 0.0, 0.0)));
+        float3 B = cross(N_geom, T);
+        T = cross(B, N_geom);
 
-        float3 worldNormal = normalize(
-            T * tsNormal.x +
-            B * tsNormal.y +
-            N * tsNormal.z
-        );
-        // Blend: keep some of the geometric wave normal for large-scale shape
-        N = normalize(lerp(N, worldNormal, 0.65));
+        float3 worldNormal = normalize(T * tsNormal.x + B * tsNormal.y + N_geom * tsNormal.z);
+        // Weight faded with distance: the normal map's texel footprint collapses long before its
+        // mip chain can hide it on a near-horizontal surface seen edge-on, and the leftover
+        // per-pixel normal jitter is a specular shimmer generator on far hills.
+        N = normalize(lerp(N_geom, worldNormal, 0.65 * detailFade));
     }
     else
     {
-        // Procedural fallback: fbm-based sparkle normals
-        float2 detailUV  = input.worldPos.xz * 20.0;
-        float  detail    = fbm(detailUV, 4) * 0.5 + 0.5;
-        float  eps       = 0.05;
-        float  detailHx  = fbm(detailUV + float2(eps, 0), 4) * 0.5 + 0.5;
-        float  detailHz  = fbm(detailUV + float2(0, eps), 4) * 0.5 + 0.5;
-
-        float3 detailNormal = normalize(float3(
-            (detail - detailHx) * 5.0,
-            1.0,
-            (detail - detailHz) * 5.0
-        ));
-        N = normalize(lerp(N, detailNormal, 0.7));
+        // Procedural fallback. The FBM is evaluated at 20 world-units per unit UV, i.e. pure
+        // sub-pixel noise at range — gated by detailFade for the same reason as above.
+        [branch]
+        if (detailFade > 0.01)
+        {
+            float2 detailUV = input.worldPos.xz * 20.0;
+            float  d0 = snow_fbm(detailUV, 4);
+            float  dx = snow_fbm(detailUV + float2(0.05, 0), 4);
+            float  dz = snow_fbm(detailUV + float2(0, 0.05), 4);
+            float3 detailNormal = normalize(float3((d0 - dx) * 5.0, 1.0, (d0 - dz) * 5.0));
+            N = normalize(lerp(N_geom, detailNormal, 0.5 * detailFade));
+        }
     }
 
     // ========================================================================
-    // SURFACE MAP — roughness (r), metalness (g), ambient occlusion (b)
+    // SURFACE MAP — R = roughness, G = metalness
     // ========================================================================
 
     float roughness = 0.85;
-    float metalness = 0.0;
+    float metalness = 0.0;   // snow is a dielectric — never taken from the map
     float ao        = 1.0;
 
     [branch]
     if (snow.surfaceMapTextureIndex >= 0)
     {
+        // CHANNEL LAYOUT: the biome surface DDS follows the terrain's VT bake convention,
+        //   R = ambient occlusion, G = roughness, B = metalness
+        // (see terrainCDLOD_PS: `surf.roughness = surfaceSamp.g`, `surf.occlusion = surfaceSamp.r`).
+        // This shader used to read `roughness = .r` and `metalness = .g`, i.e. it fed AO into
+        // roughness and roughness into metalness. Consequences: bright (unoccluded) snow read as
+        // fully ROUGH while creases read as a mirror — exactly backwards — and a ~0.9 "metalness"
+        // killed the specular through the (1 - metalness) factor, so the sun glint was missing
+        // and the baked AO of the material was never applied at all.
         float3 surfSample = bindless_textures[descriptor_index(snow.surfaceMapTextureIndex)]
             .Sample(sampler_linear_wrap, tiledUV).rgb;
-        roughness = surfSample.r;
-        metalness = surfSample.g;
-      //   ao = max(surfSample.b, 0.05);
+        ao        = max(surfSample.r, 0.05);
+        roughness = clamp(surfSample.g, 0.05, 1.0);
     }
 
-    // Screen-space AO — snow reads the same rtAO buffer as terrain/roads (bound on the camera CB
-    // for the whole frame). Snow is drawn after the AO passes and carries no primitiveID, so the
-    // sampled value is the AO of the opaque ground beneath it — a good proxy for snow-on-ground
-    // occlusion. Folded into `ao`, which scales both the diffuse and ambient terms below, at full
-    // strength to match the terrain (no floor). With AO=RTAO the buffer stays 1 here → a no-op.
+    // Screen-space AO. Since the shell now takes part in the Z-prepass, this value is the AO of
+    // the SNOW SURFACE itself, not of the ground metres below it — so a wall meeting a drift gets
+    // a real contact darkening instead of the AO of a buried foundation. Stacked on top of the
+    // material's baked AO (surfSample.r) exactly as the terrain stacks its two occlusion terms.
     [branch]
     if (GetCamera().texture_ao_index >= 0)
     {
         float2 aoUV = input.pos.xy * GetCamera().internal_resolution_rcp;
-        float screenAO = bindless_textures_half4[descriptor_index(GetCamera().texture_ao_index)]
+        ao *= bindless_textures_half4[descriptor_index(GetCamera().texture_ao_index)]
             .SampleLevel(sampler_linear_clamp, aoUV, 0).r;
-        ao *= screenAO;
     }
 
     // ========================================================================
-    // DISPLACEMENT — subtle color darkening in valleys
+    // DISPLACEMENT — subtle darkening in the drift valleys
     // ========================================================================
 
     [branch]
@@ -195,9 +164,30 @@ albedo = pow(max(albedo, 0.001), 2.2);
     {
         float dispValue = bindless_textures[descriptor_index(snow.displacementTextureIndex)]
             .Sample(sampler_linear_wrap, tiledUV).r;
-        // Valleys (low disp) are slightly darker / bluer
         baseColor *= lerp(0.82, 1.0, dispValue);
         baseColor  = lerp(baseColor, baseColor * float3(0.93, 0.95, 1.0), 1.0 - dispValue);
+    }
+
+    // ========================================================================
+    // TEXEL-DENSITY CHECKER (CB checkerTexels, 0 = off)
+    // Replaces the snow albedo with a checker whose cell is a fixed number of TEXELS of the
+    // snow material, so its on-screen size IS the texel density and it can be compared directly
+    // against the terrain (CB terrainCheckerTexels), the roads (ROAD_DEBUG_CHECKER_BASE) and the
+    // meshes (CPU-swapped BASECOLORMAP). The snow has exactly ONE texel grid — the material DDS
+    // sampled at `albedoTexelDim` texels per `textureTiling` metres — so unlike the terrain there
+    // is no near/far crossfade to reproduce here.
+    // Normal and surface are neutralised to the same values the other halves use, so nothing but
+    // the geometry modulates the pattern and all four surfaces shade identically.
+    // ========================================================================
+    [branch]
+    if (snow.checkerTexels > 0.0)
+    {
+        float cellTexels = max(snow.checkerTexels, 1.0);
+        baseColor = CheckerAlbedo(tiledUV * (max(snow.albedoTexelDim, 1.0) / cellTexels));
+        N         = N_geom;   // geometric normal: no normal-map shading over the cells
+        roughness = 0.9;
+        metalness = 0.0;
+        ao        = 1.0;
     }
 
     // ========================================================================
@@ -210,11 +200,8 @@ albedo = pow(max(albedo, 0.001), 2.2);
 
     float NdotL = saturate(dot(N, sunDir));
 
-    // ── Cascade shadow (so buildings/trees cast real shadows onto snow) ──
-    // Snow does its own forward lighting and previously never sampled the shadow map, so it was
-    // ALWAYS fully lit — cast shadows simply did not appear on snow. Sample the directional cascade
-    // manually, exactly like waterSurfacePS. shadowTerm modulates only the SUN (direct) terms;
-    // ambient + fresnel rim stay unshadowed so shadowed snow is skylit, not black.
+    // Directional cascade shadow, sampled manually (this is a forward pass outside the engine's
+    // lighting path). Without it buildings and trees cast no shadow onto the snow at all.
     float snowShadow = 1.0;
     [loop]
     for (uint lightIdx = directional_lights().first_item();
@@ -237,51 +224,41 @@ albedo = pow(max(albedo, 0.001), 2.2);
         break;
     }
 
-    // Diffuse — reduced wrap lighting to avoid self-illumination in shadow
-    // Original (NdotL * 0.7 + 0.3) gave 30% brightness even in full shadow
     float3 diffuse = baseColor * sunColor * (NdotL * 0.35) * ao * snowShadow;
-
-    // Ambient from environment — reduced contribution to match waterSurfacePS approach
-    // GetAmbient() already includes flat ambient (GetAmbientColor), so no extra offset needed
     float3 ambient = baseColor * GetAmbient(N) * ao * 0.4;
 
-    // Specular — Blinn-Phong; rougher surface = softer highlight
+    // Specular and the fresnel sparkle are the two terms that AMPLIFY any leftover normal
+    // jitter, so they follow the same distance leash as the normal detail that feeds them.
+    // Far snow is a diffuse white field — which is also what it looks like in reality.
     float3 H       = normalize(sunDir + V);
     float  NdotH   = saturate(dot(N, H));
     float  specPow = max(2.0, (1.0 - roughness) * snow.specularPower);
-    float3 specular = sunColor * pow(NdotH, specPow) * (1.0 - roughness) * (1.0 - metalness) * 0.15 * snowShadow;
+    float3 specular = sunColor * pow(NdotH, specPow) * (1.0 - roughness) * (1.0 - metalness)
+                    * 0.15 * snowShadow * detailFade;
 
-    // Fresnel rim brightening — reduced to avoid polygon-edge glow / overexposure
-    float fresnel = pow(1.0 - saturate(dot(N, V)), snow.fresnelPower);
-    specular += float3(0.9, 0.95, 1.0) * fresnel * snow.reflectionStrength * 0.04;
+    float fresnel = pow(1.0 - saturate(dot(N, V)), 5.0);
+    specular += float3(0.9, 0.95, 1.0) * fresnel * snow.sparkleStrength * 0.04 * detailFade;
 
     float3 finalColor = diffuse + ambient + specular;
 
-    // ── Brightness clamp ──
-    // Lit snow (white-bleached albedo + sun + ambient + fresnel) easily sums past 1.0 and
-    // blows out to a flat blinding white. Cap the LUMINANCE (hue-preserving: scale the whole
-    // color) so the texture/material detail stays readable instead of washing out.
+    // Luminance clamp (hue-preserving): lit white snow sums past 1.0 very easily and blows out
+    // into a flat glare that hides all material detail.
     float snowLum = dot(finalColor, float3(0.299, 0.587, 0.114));
     float maxLum  = max(snow.maxBrightness, 0.05);
     if (snowLum > maxLum)
         finalColor *= maxLum / max(snowLum, 1e-4);
 
     // ========================================================================
-    // ALPHA — snow is opaque (blend disabled). The smooth edge comes from the per-pixel
-    // discard above, not from alpha, so just emit a fully opaque pixel.
-    // ========================================================================
-
-    float alpha = 1.0;
-
-    // ========================================================================
     // FOG
     // ========================================================================
 
-    float4 result = float4(finalColor, alpha);
-    // Fog blending
-    float3 cameraPos = GetCamera().position;
-    // -V: GetFog takes the RAY direction (camera -> point); V here is point -> camera.
-    half4 fogPart = GetFog(dist, cameraPos, -V);
+    // OPAQUE. Snow hides what is under it, so there is no alpha to emit: coverage is a binary
+    // world-space mask resolved by the discard at the top, and the layer already wrote its depth
+    // in the Z-prepass. (Both a screen-door dither and real alpha blending were tried here; the
+    // dither boiled across the whole screen, and blending made the snow see-through — a building
+    // sunk in a 5 m drift still showed its foundations.)
+    float4 result = float4(finalColor, 1.0);
+    half4 fogPart = GetFog(dist, GetCamera().position, -V);
     result.rgb = lerp(result.rgb, fogPart.rgb, fogPart.a);
 
     return saturateMediump(result);

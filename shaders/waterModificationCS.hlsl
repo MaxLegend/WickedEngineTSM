@@ -56,11 +56,22 @@ void main(uint3 DTid : SV_DispatchThreadID)
         addTotal += m.amount * falloff;
     }
 
-    if (abs(addTotal) < 1e-9)
-        return;   // untouched cell — leave the previous frame's state alone
-
     // --- Single read-modify-write ------------------------------------------
     WaterCell cell = waterBuffer[bufferIndex];
+
+    // --- SNOWMELT: uniform sheet over the whole grid ------------------------
+    // Added here, inside the same read-modify-write, so melt and brush/source contributions
+    // sum exactly like any two discs would. Skipped on ground under the ocean (see
+    // uniformMinTerrainY): meltwater on the sea floor is invisible and would latch the
+    // simulation's "grid has content" flag forever.
+    [branch]
+    if (modParams.uniformAmount != 0.0 && cell.terrainHeight > modParams.uniformMinTerrainY)
+    {
+        addTotal += modParams.uniformAmount;
+    }
+
+    if (abs(addTotal) < 1e-9)
+        return;   // untouched cell — leave the previous frame's state alone
 
     float oldHeight = cell.waterHeight;
 

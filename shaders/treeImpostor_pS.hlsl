@@ -15,6 +15,7 @@
 #include "shadingHF.hlsli"   // TiledLighting, GetFlatTileIndex, ApplyLighting, ApplyFog
 #include "ShaderInterop_TreeImpostor.h"
 #include "socrepWetnessHF.hlsli"
+#include "socrepSnowHF.hlsli"
 
 PUSHCONSTANT(push, TreeImpostorPushConstants);
 
@@ -117,6 +118,20 @@ float4 main(PSInput input) : SV_TARGET
 
 	// Rain darkening, same contract as every other socrep surface.
 	surf.albedo *= (half)lerp(1.0f, GetScene().rain_wetness.darken, GetRainWetness(N));
+
+	// GLOBAL SNOW (socrep): impostors stand in for the SAME trees the near field draws through
+	// objectHF, so they must whiten on the same curve — otherwise winter would show a hard ring
+	// of green crowns at the impostor distance. The billboard normal is already the crown normal,
+	// so there is no separate flat normal to blend toward here.
+	{
+		const float3 snowN = (float3)N;
+		float3 snowAlbedo = (float3)surf.albedo;
+		float snowRough = (float)surf.roughness;
+		float3 outN = snowN;
+		ApplyGlobalSnow(GetGlobalSnow(snowN), snowN, snowAlbedo, snowRough, outN);
+		surf.albedo = (half3)snowAlbedo;
+		surf.roughness = (half)snowRough;
+	}
 
 	surf.update();
 

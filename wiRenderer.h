@@ -241,6 +241,47 @@ namespace wi::renderer
 	void SetRainWetnessParams(const RainWetnessParams& params);
 	const RainWetnessParams& GetRainWetnessParams();
 
+	// GLOBAL SNOW (socrep): uniform "it is winter, everything is white" level, published to
+	// ShaderScene::global_snow and consumed by socrepSnowHF.hlsli from the object shaders
+	// (objectHF / surfaceHF / treeImpostor_pS) — buildings, props and trees. The GROUND is NOT
+	// covered here: it gets a real lifted mesh built from the terrain's own CDLOD patches
+	// (socrep::snow::SnowRenderer), so ground snow has actual thickness.
+	// There is deliberately no per-cell field: `amount` is ONE number for the whole map, which
+	// is the entire point of the simplified model that replaced the old accumulation grid.
+	// amount = 0 (the default) leaves every consumer exactly as it was before.
+	struct GlobalSnowParams
+	{
+		float amount = 0.0f;	// 0..1 coverage
+		float up_bias = 0.80f;	// 0..1: vertical surfaces keep only (1 - up_bias) of the snow
+		float roughness = 0.85f;// roughness forced on fully-snowed surfaces
+		float sparkle = 0.25f;	// 0..1 extra specular glint
+		XMFLOAT3 color = XMFLOAT3(0.86f, 0.89f, 0.95f); // linear albedo of snow on objects
+	};
+	void SetGlobalSnowParams(const GlobalSnowParams& params);
+	const GlobalSnowParams& GetGlobalSnowParams();
+
+	// CELESTIAL BODIES (socrep): the naked-eye planets, painted onto the sky dome by DrawMoon.
+	// Purely COSMETIC — they are not LightComponents, take no part in shading, shadows, AO or the
+	// atmosphere LUTs, and cost one already-existing fullscreen pass. The game computes the
+	// directions from its calendar (socrep::sky::CelestialSystem) and republishes them every frame;
+	// publishing an empty set (or never publishing at all) draws nothing.
+	struct CelestialBody
+	{
+		XMFLOAT3 direction = XMFLOAT3(0, 1, 0);	// unit vector TOWARD the body, world space
+		float brightness = 0.0f;				// linear luminance multiplier; <= 0 = skipped entirely
+		XMFLOAT3 color = XMFLOAT3(1, 1, 1);		// linear colour
+		float angular_radius = 0.001f;			// radians, radius of the solid core disk
+	};
+	// count is clamped to CELESTIAL_MAX_BODIES; passing 0 clears the set.
+	void SetCelestialBodies(const CelestialBody* bodies, uint32_t count);
+	uint32_t GetCelestialBodyCount();
+	// MOON DISK APPEARANCE, separate from the moon LIGHT. WeatherComponent publishes
+	// moonColor = LightComponent::color * intensity, so a physically-dim night light would also
+	// dim the moon itself out of the sky. Publish what the DISK should look like here instead;
+	// a zero/black colour (the default) leaves moonPS on the weather value as before.
+	void SetMoonDiskAppearance(const XMFLOAT3& color);
+	const XMFLOAT3& GetMoonDiskAppearance();
+
 	// RSIV — Relightable Static Irradiance Volume (socrep). Shader-facing parameters for the
 	// game-owned probe volume. Published by the game once its 4 SH-coefficient volume textures
 	// exist (descriptor indices are stable across the frame); copied into ShaderScene::rsiv every
@@ -504,6 +545,8 @@ namespace wi::renderer
 	void DrawSky(const wi::scene::Scene& scene, wi::graphics::CommandList cmd);
 	// Draw shadow maps for each visible light that has associated shadow maps
 	void DrawSun(wi::graphics::CommandList cmd);
+	// Draws the moon disk AND, in the same fullscreen additive pass, every celestial body published
+	// through SetCelestialBodies (see below) — one draw for the whole night sky.
 	void DrawMoon(wi::graphics::CommandList cmd);
 	// Draw shadow maps for each visible light that has associated shadow maps
 	void DrawShadowmaps(
@@ -1437,6 +1480,13 @@ namespace wi::renderer
 	// cascade cameras/matrices in between. See DrawShadowmaps() / UpdatePerFrameData() in wiRenderer.cpp.
 	void SetShadowUpdateInterval(uint32_t frames);
 	uint32_t GetShadowUpdateInterval();
+	// MODIFY (socrep): force the NEXT frame to be a shadow update frame regardless of the interval
+	// above. Needed when the shadow-casting directional light itself changes identity — the game
+	// hands the cascades from the sun to the moon at dusk and back at dawn (GameState::UpdateKeyLight).
+	// The cascade MATRICES follow the new light immediately (GetDirLightShadowCams misses its cache
+	// on the entity change), so without this the atlas would still hold the OLD light's depth for up
+	// to interval-1 frames and every shadow in the world would point the wrong way meanwhile.
+	void RequestShadowUpdate();
 	// MODIFY (socrep): DYNAMIC CASCADE ATLAS. Companion to the throttle above. Objects flagged
 	// ObjectComponent::SetShadowDynamic(true) are removed from the throttled atlas and instead
 	// rasterised EVERY frame into a small second depth atlas covering the same sun cascades with
@@ -1453,6 +1503,32 @@ namespace wi::renderer
 		const Visibility& vis,
 		wi::graphics::CommandList cmd
 	);
+
+	// ── BAKED SHADOW ATLAS (socrep) ─────────────────────────────────────────────────────────────
+	// Third depth atlas, for LOCALLY PLACED point/spot lights (the game's debug LIGHT tool).
+	// A light opts in with LightComponent::SetBakedShadow(true). Its shadow map is rasterized
+	// ONCE — when the light appears, moves, changes range/cone, or when the game reports that the
+	// static scene changed (InvalidateBakedShadows) — and simply sampled every frame after that.
+	// MOVING casters are excluded by construction: anything flagged ObjectComponent::SHADOW_DYNAMIC
+	// (vehicles, citizens) is skipped, which is exactly what makes a one-off bake legitimate.
+	// The atlas is a plain square grid of `tile`-sized slots: a spot takes 1, a point takes 6.
+	// resolution 0 disables the feature (baked lights then render unshadowed).
+	void SetBakedShadowAtlas(uint32_t atlasResolution, uint32_t tileResolution);
+	uint32_t GetBakedShadowAtlasResolution();
+	uint32_t GetBakedShadowTileResolution();
+	// Force the next frame to re-rasterize every baked light. Call when static geometry that can
+	// cast into these lights was added, removed or moved.
+	void InvalidateBakedShadows();
+	// How many tiles the grid holds and how many are currently taken (diagnostics / UI).
+	uint32_t GetBakedShadowTileCapacity();
+	uint32_t GetBakedShadowTilesUsed();
+	// Baked pass. Call right after DrawShadowmapsDynamic, in the same command list. Renders
+	// nothing on frames where no bake is pending.
+	void DrawShadowmapsBaked(
+		const Visibility& vis,
+		wi::graphics::CommandList cmd
+	);
+
 	void SetRaytraceBounceCount(uint32_t bounces);
 	uint32_t GetRaytraceBounceCount();
 	void SetRaytraceDebugBVHVisualizerEnabled(bool value);

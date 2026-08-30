@@ -151,6 +151,26 @@ struct alignas(16) ShaderScene
 	};
 	RainWetness rain_wetness;
 
+	// GLOBAL_SNOW (socrep): UNIFORM snow cover, published every frame by the game
+	// (wi::renderer::SetGlobalSnowParams, fed by socrep::snow::SnowCoverSystem). This is the
+	// object-side half of the simplified snow model: the GROUND is covered by a real mesh (the
+	// terrain's own CDLOD patches lifted by `depth`), while everything standing on it — building
+	// roofs, walls, tree canopies, props — is snowed in the shader, by up-facing mask, through
+	// socrepSnowHF.hlsli. There is NO per-cell accumulation field anywhere: `amount` is one
+	// number for the whole map, so a shader only ever needs the surface normal.
+	// amount <= 0 disables every consumer branch (early-out, zero cost outside winter).
+	struct alignas(16) GlobalSnow
+	{
+		float amount;			// 0..1 coverage (0 = bare); same value the ground layer uses
+		float up_bias;			// 0..1: how much LESS snow a vertical surface takes vs. horizontal
+		float roughness;		// roughness forced on fully-snowed surfaces (fresh snow ~0.85)
+		float _pad0;
+
+		float3 color;			// linear albedo of snow on objects (matches the ground layer)
+		float sparkle;			// 0..1 extra specular glint on snowed surfaces
+	};
+	GlobalSnow global_snow;
+
 	ShaderTerrain terrain;
 
 	ShaderVoxelGrid voxelgrid;
@@ -162,6 +182,17 @@ struct alignas(16) ShaderScene
 // Consumer: building foundations — the part sunk under the CDLOD terrain is discarded per-pixel in
 // every object pass INCLUDING the Z-prepass, which is what keeps it out of contact shadows / AO.
 static const uint MATERIAL_USERDATA_CLIP_BELOW_TERRAIN = 0xC1B7E44;
+
+// MODIFY (socrep): sentinel written into MaterialComponent::userdata.x to opt a material into the
+// "construction cut" branch in objectHF's shared pixel-shader entry: everything ABOVE the world
+// height in asfloat(userdata.y) is discarded, so the material appears to be built BOTTOM-UP as the
+// construction phase progresses (userdata.y is animated per frame by ConstructionSystem).
+// Same slot / same rules as CLIP_BELOW_TERRAIN above (mutually exclusive per material) — the cut
+// runs in every object pass INCLUDING the Z-prepass, so the unbuilt part writes no depth and takes
+// no part in contact shadows / AO. Shadow layouts cannot reconstruct world position, so the cut
+// material is instead marked SetCastShadow(false) on the CPU side while the phase is in progress.
+// Consumer: socrep::construction::ConstructionSystem (per-building material clones).
+static const uint MATERIAL_USERDATA_CONSTRUCTION_CUT = 0xC0457A1;
 
 enum SHADERMATERIAL_OPTIONS
 {
@@ -178,6 +209,11 @@ enum SHADERMATERIAL_OPTIONS
 	SHADERMATERIAL_OPTION_BIT_UNLIT = 1 << 10,
 	SHADERMATERIAL_OPTION_BIT_USE_VERTEXAO = 1 << 11,
 	SHADERMATERIAL_OPTION_BIT_CAPSULE_SHADOW_DISABLED = 1 << 12,
+	// MODIFY (socrep): opt a material OUT of the global snow cover (ShaderScene::global_snow).
+	// Set on anything that must never look snowed in: vehicles (they drive, so a static white
+	// roof reads wrong), and any surface whose own shader already handles snow. Stock materials
+	// keep the bit clear = snow applies.
+	SHADERMATERIAL_OPTION_BIT_NO_SNOW = 1 << 13,
 };
 
 // Same as MaterialComponent::TEXTURESLOT
@@ -609,6 +645,7 @@ struct alignas(16) ShaderMaterial
 	inline bool IsAdditive() { return GetOptions() & SHADERMATERIAL_OPTION_BIT_ADDITIVE; }
 	inline bool IsDoubleSided() { return GetOptions() & SHADERMATERIAL_OPTION_BIT_DOUBLE_SIDED; }
 	inline bool IsCapsuleShadowDisabled() { return GetOptions() & SHADERMATERIAL_OPTION_BIT_CAPSULE_SHADOW_DISABLED; }
+	inline bool IsSnowDisabled() { return GetOptions() & SHADERMATERIAL_OPTION_BIT_NO_SNOW; }
 };
 
 // For binning shading based on shader types:
@@ -949,6 +986,11 @@ enum SHADER_ENTITY_FLAGS
 	ENTITY_FLAG_LIGHT_VOLUMETRICCLOUDS = 1 << 2,
 	ENTITY_FLAG_DECAL_BASECOLOR_ONLY_ALPHA = 1 << 3,
 	ENTITY_FLAG_CAPSULE_SHADOW_COLLIDER = 1 << 4,
+	// MODIFY (socrep): this light's shadow lives in the BAKED atlas, not the per-frame one.
+	// Its shadowAtlasMulAdd addresses shadowMapAtlas_Baked instead of shadowMapAtlas, and the
+	// content is rasterized once (then only when the static scene changes) — see
+	// wi::renderer::DrawShadowmapsBaked. Point/spot only; directional lights never set it.
+	ENTITY_FLAG_LIGHT_BAKED_SHADOW = 1 << 5,
 };
 
 struct alignas(16) ShaderEntity
@@ -1057,6 +1099,11 @@ struct alignas(16) ShaderEntity
 	inline bool IsStaticLight()
 	{
 		return GetFlags() & ENTITY_FLAG_LIGHT_STATIC;
+	}
+	// MODIFY (socrep): shadow comes from the baked atlas (see ENTITY_FLAG_LIGHT_BAKED_SHADOW).
+	inline bool IsBakedShadow()
+	{
+		return GetFlags() & ENTITY_FLAG_LIGHT_BAKED_SHADOW;
 	}
 	inline half GetGravity()
 	{
@@ -1398,6 +1445,18 @@ struct alignas(16) FrameCB
 	int			texture_shadowatlas_dynamic_index;
 	uint		shadow_dynamic_packed;
 
+	// MODIFY (socrep): BAKED SHADOW ATLAS. Third depth atlas, holding the shadow maps of locally
+	// placed point/spot lights (the debug LIGHT tool). Rasterized ONCE when a light is placed and
+	// re-rasterized only when the static scene changes — moving casters (SHADOW_DYNAMIC: vehicles,
+	// citizens) are deliberately excluded, so nothing here has to be refreshed per frame.
+	// Layout: a plain square grid of `shadow_baked_tile` px tiles (spot = 1 tile, point = 6).
+	// A baked light's shadowAtlasMulAdd addresses THIS texture, not shadowMapAtlas.
+	// index < 0 or resolution 0 = feature off; baked lights then simply render unshadowed.
+	int			texture_shadowatlas_baked_index;
+	uint		shadow_baked_resolution;	// atlas side length in px (0 = off)
+	uint		shadow_baked_tile;			// one tile/face side length in px
+	uint		shadow_baked_padding;
+
 	float		blue_noise_phase;
 	int			texture_random64x64_index;
 	int			texture_bluenoise_index;
@@ -1699,6 +1758,31 @@ CBUFFER(VolumeLightCB, CBSLOT_RENDERER_VOLUMELIGHT)
 	float4x4 xLightWorld;
 	float4 xLightColor;
 	float4 xLightEnerdis;
+};
+
+// CELESTIAL BODIES (socrep): purely COSMETIC point-like bodies painted onto the sky dome by the
+// moon pass (moonPS.hlsl) — the naked-eye planets. They are NOT lights: nothing in the lighting
+// pipeline knows about them, they only add luminance to the sky where the view ray points at them.
+// The whole set travels in this one on-demand constant buffer instead of ShaderScene, so adding a
+// body costs nothing to any other shader in the engine.
+// Directions are computed on the CPU (socrep::sky::CelestialSystem) from the calendar date, so the
+// GPU never does any orbital math: it only asks "how far is this pixel from that direction".
+static const uint CELESTIAL_MAX_BODIES = 8;
+// Coarse per-pixel reject before the expensive acos: cos(2.56 deg). A body's core disk plus halo
+// must stay well inside that cone, otherwise its outer glow gets clipped into a hard circle.
+static const float CELESTIAL_CULL_COSINE = 0.999f;
+
+CBUFFER(CelestialBodiesCB, CBSLOT_RENDERER_CELESTIAL)
+{
+	uint4 celestial_count;								// .x = active body count, .y = 1 if celestial_moon is valid
+	// MOON APPEARANCE, deliberately DECOUPLED from the moon LIGHT. weather.moonColor is
+	// LightComponent::color * intensity, and the moon's intensity is a night-lighting value (small,
+	// or the whole world reads like an overcast afternoon) — tying the disk's brightness to it makes
+	// a dim night hide the moon itself. The game publishes what the disk should LOOK like here.
+	// rgb = linear luminance of the disk, a = reserved.
+	float4 celestial_moon;
+	float4 celestial_direction[CELESTIAL_MAX_BODIES];	// xyz = unit vector TOWARD the body, w = brightness
+	float4 celestial_color[CELESTIAL_MAX_BODIES];		// rgb = linear colour, a = core angular radius (radians)
 };
 
 struct LensFlarePush

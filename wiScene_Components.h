@@ -138,6 +138,9 @@ namespace wi::scene
 			DISABLE_TEXTURE_STREAMING = 1 << 15,
 			COPLANAR_BLENDING = 1 << 16, // force transparent material draw in opaque pass (useful for coplanar polygons)
 			DISABLE_CAPSULE_SHADOW = 1 << 17,
+			// MODIFY (socrep): opt this material out of the uniform global snow cover
+			// (ShaderScene::global_snow / socrepSnowHF.hlsli). Used for vehicles.
+			DISABLE_GLOBAL_SNOW = 1 << 18,
 		};
 		uint32_t _flags = CAST_SHADOW;
 
@@ -373,6 +376,10 @@ namespace wi::scene
 
 		constexpr bool IsCapsuleShadowDisabled() const { return _flags & DISABLE_CAPSULE_SHADOW; }
 		constexpr void SetCapsuleShadowDisabled(bool value = true) { if (value) { _flags |= DISABLE_CAPSULE_SHADOW; } else { _flags &= ~DISABLE_CAPSULE_SHADOW; } }
+
+		// MODIFY (socrep): global-snow opt-out (see DISABLE_GLOBAL_SNOW).
+		constexpr bool IsGlobalSnowDisabled() const { return _flags & DISABLE_GLOBAL_SNOW; }
+		constexpr void SetGlobalSnowDisabled(bool value = true) { SetDirty(); if (value) { _flags |= DISABLE_GLOBAL_SNOW; } else { _flags &= ~DISABLE_GLOBAL_SNOW; } }
 
 		constexpr void SetMeshBlend(float value) { mesh_blend = value; SetDirty(); }
 		constexpr float GetMeshBlend() const { return mesh_blend; }
@@ -1170,6 +1177,7 @@ namespace wi::scene
 			DISABLE_FRUSTUM_CULLING = 1 << 11, // MODIFY
 			RAYTRACED_WHEN_HIDDEN = 1 << 12,   // keep in the TLAS (RTAO/RT reflections/RT shadows) even when not raster-renderable
 			SHADOW_DYNAMIC = 1 << 13,          // MODIFY (socrep): cast into the PER-FRAME dynamic cascade atlas
+			NOT_RAYTRACED = 1 << 14,           // MODIFY (socrep): keep OUT of the TLAS while still raster-visible
 		};
 		uint32_t _flags = RENDERABLE | CAST_SHADOW;
 
@@ -1240,6 +1248,12 @@ namespace wi::scene
 		// dedicated dynamic cascade atlas (SetDynamicShadowResolution). Purely a renderer hint:
 		// unset, or with the dynamic atlas disabled, the object behaves exactly as before.
 		constexpr void SetShadowDynamic(bool value) { if (value) { _flags |= SHADOW_DYNAMIC; } else { _flags &= ~SHADOW_DYNAMIC; } }
+		// MODIFY (socrep): the exact opposite of RAYTRACED_WHEN_HIDDEN — the object stays fully
+		// raster-visible but is given instance_mask = 0, so no ray (RTAO, RT reflections, RT
+		// shadows) can ever hit it. For 3D HUD geometry that must not affect the world it is
+		// drawn over: the building placement ghost. Clearing CAST_SHADOW alone is not enough,
+		// since that only clears raytracing_inclusion_mask_shadow while RTAO traces with 0xFF.
+		constexpr void SetNotRaytraced(bool value) { if (value) { _flags |= NOT_RAYTRACED; } else { _flags &= ~NOT_RAYTRACED; } }
 
 		constexpr bool IsRenderable() const { return (_flags & RENDERABLE) && (GetTransparency() < 0.99f); }
 		constexpr bool IsCastingShadow() const { return _flags & CAST_SHADOW; }
@@ -1253,6 +1267,7 @@ namespace wi::scene
 		constexpr bool IsWetmapEnabled() const { return _flags & WETMAP_ENABLED; }
 		constexpr bool IsRaytracedWhenHidden() const { return _flags & RAYTRACED_WHEN_HIDDEN; }
 		constexpr bool IsShadowDynamic() const { return _flags & SHADOW_DYNAMIC; } // MODIFY (socrep)
+		constexpr bool IsNotRaytraced() const { return _flags & NOT_RAYTRACED; }  // MODIFY (socrep)
 
 		// Disable frustum culling for this object - it will ALWAYS be rendered regardless of camera frustum
 		// Useful for skyboxes, global water planes, and other always-visible objects
@@ -1369,7 +1384,11 @@ namespace wi::scene
 			VISUALIZER = 1 << 2,
 			LIGHTMAPONLY_STATIC = 1 << 3,
 			VOLUMETRICCLOUDS = 1 << 4,
-			IS_MOON = 1 << 5
+			IS_MOON = 1 << 5,
+			// MODIFY (socrep): shadow map lives in the BAKED atlas — rasterized once and reused
+			// until something invalidates it, with moving casters excluded. Point/spot only.
+			// See wi::renderer::DrawShadowmapsBaked. Requires CAST_SHADOW to be set as well.
+			BAKED_SHADOW = 1 << 6
 		};
 		uint32_t _flags = EMPTY;
 
@@ -1412,6 +1431,9 @@ namespace wi::scene
 
 		constexpr void SetMoon(bool value) { if (value) { _flags |= IS_MOON; } else { _flags &= ~IS_MOON; } }
 		constexpr bool IsMoon() const { return _flags & IS_MOON; }
+
+		constexpr void SetBakedShadow(bool value) { if (value) { _flags |= BAKED_SHADOW; } else { _flags &= ~BAKED_SHADOW; } }
+		constexpr bool IsBakedShadow() const { return (_flags & BAKED_SHADOW) != 0; }
 
 		constexpr void SetCastShadow(bool value) { if (value) { _flags |= CAST_SHADOW; } else { _flags &= ~CAST_SHADOW; } }
 		constexpr void SetVolumetricsEnabled(bool value) { if (value) { _flags |= VOLUMETRICS; } else { _flags &= ~VOLUMETRICS; } }

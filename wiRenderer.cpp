@@ -3144,6 +3144,13 @@ struct CachedDirLightShadowCams
 };
 static CachedDirLightShadowCams s_cachedDirLightShadowCams;
 
+// MODIFY (socrep): one-shot override of the throttle above — see RequestShadowUpdate in wiRenderer.h.
+// Stored as a frame NUMBER, not a bool, because the request is made from the game's Update() while
+// both consumers (UpdatePerFrameData for the matrices, DrawShadowmaps for the atlas) run later in the
+// same frame: a bool consumed by the first would leave the second on the stale atlas. The +1 slack
+// covers the case where the frame counter ticks between the request and the render.
+static uint64_t s_forcedShadowUpdateFrame = ~0ull;
+
 void SetShadowUpdateInterval(uint32_t frames)
 {
 	s_shadowUpdateInterval = std::max<uint32_t>(1u, frames);
@@ -3151,6 +3158,12 @@ void SetShadowUpdateInterval(uint32_t frames)
 uint32_t GetShadowUpdateInterval()
 {
 	return s_shadowUpdateInterval;
+}
+void RequestShadowUpdate()
+{
+	if (device == nullptr)
+		return; // called before the device exists (nothing is throttled yet either)
+	s_forcedShadowUpdateFrame = device->GetFrameCount();
 }
 
 // MODIFY (socrep): DYNAMIC CASCADE ATLAS — the other half of the throttle above.
@@ -3195,6 +3208,256 @@ uint32_t GetDynamicShadowResolution()
 {
 	return s_dynamicShadowResolution;
 }
+
+// ============================================================================================
+// MODIFY (socrep): BAKED SHADOW ATLAS — locally placed point/spot lights (the debug LIGHT tool).
+// --------------------------------------------------------------------------------------------
+// The main atlas cannot hold a baked shadow: its depth attachment is cleared WHOLESALE on every
+// update frame, so anything not re-rasterized that frame is gone. Hence a third texture, which is
+// only ever written by DrawShadowmapsBaked and only on frames where a bake is actually pending.
+//
+// Layout is a plain square GRID of fixed tiles rather than a rect-packer run: with a fixed tile
+// size a slot index maps to a rectangle with two divisions, which is what lets the slot assignment
+// be STABLE across frames (keyed on the light entity). Stability is the whole ball game here — the
+// shading pass addresses a tile through the light's shadowAtlasMulAdd, and if that moved between
+// the bake and the sampling, every baked light would read a neighbour's depth.
+//
+// A spot light takes 1 tile; a point light takes 6 consecutive tiles (one per cube face), matching
+// the "slices side by side" convention shadowAtlasMulAdd already encodes.
+// ============================================================================================
+static Texture   shadowMapAtlas_Baked;
+static uint32_t  s_bakedShadowAtlasResolution = 0;   // REQUESTED atlas side (0 = feature off)
+static uint32_t  s_bakedShadowTileResolution = 512;  // REQUESTED tile side
+// What the LIVE texture holds; kept apart from the requested values for the same reason the
+// dynamic atlas does it — the setting can change mid-frame while FrameCB must describe the
+// texture that exists right now.
+static uint32_t  s_bakedShadowAtlasResolutionLive = 0;
+static uint32_t  s_bakedShadowTileResolutionLive = 0;
+// Stable slot assignment. Key = light entity, value = FIRST tile index (point lights own 6).
+static wi::unordered_map<Entity, uint32_t> s_bakedShadowSlots;
+static wi::vector<uint8_t> s_bakedShadowTileUsed;    // per-tile occupancy, sized by capacity
+static bool      s_bakedShadowsDirty = true;         // something must be (re)rasterized
+static uint32_t  s_bakedShadowTilesUsed = 0;
+// Per-light fingerprint of what the tile was baked FOR. A light that is dragged, re-ranged or
+// re-coned invalidates only itself; the game's InvalidateBakedShadows() invalidates everything.
+struct BakedShadowKey
+{
+	XMFLOAT3 position = XMFLOAT3(0, 0, 0);
+	XMFLOAT4 rotation = XMFLOAT4(0, 0, 0, 1);
+	float range = 0;
+	float outerConeAngle = 0;
+	bool operator==(const BakedShadowKey& o) const
+	{
+		return position.x == o.position.x && position.y == o.position.y && position.z == o.position.z &&
+			rotation.x == o.rotation.x && rotation.y == o.rotation.y &&
+			rotation.z == o.rotation.z && rotation.w == o.rotation.w &&
+			range == o.range && outerConeAngle == o.outerConeAngle;
+	}
+};
+static wi::unordered_map<Entity, BakedShadowKey> s_bakedShadowKeys;
+
+inline uint32_t BakedShadowTilesPerRow()
+{
+	if (s_bakedShadowAtlasResolutionLive == 0 || s_bakedShadowTileResolutionLive == 0)
+		return 0;
+	return s_bakedShadowAtlasResolutionLive / s_bakedShadowTileResolutionLive;
+}
+inline uint32_t BakedShadowCapacity()
+{
+	const uint32_t perRow = BakedShadowTilesPerRow();
+	return perRow * perRow;
+}
+// Tile index -> pixel rect in the atlas.
+inline void BakedShadowTileRect(uint32_t tile, int& x, int& y)
+{
+	const uint32_t perRow = std::max(1u, BakedShadowTilesPerRow());
+	x = int((tile % perRow) * s_bakedShadowTileResolutionLive);
+	y = int((tile / perRow) * s_bakedShadowTileResolutionLive);
+}
+
+void SetBakedShadowAtlas(uint32_t atlasResolution, uint32_t tileResolution)
+{
+	tileResolution = std::max(64u, tileResolution);
+	if (atlasResolution > 0)
+		atlasResolution = std::max(atlasResolution, tileResolution);
+	if (s_bakedShadowAtlasResolution == atlasResolution && s_bakedShadowTileResolution == tileResolution)
+		return;
+	s_bakedShadowAtlasResolution = atlasResolution;
+	s_bakedShadowTileResolution = tileResolution;
+	s_bakedShadowsDirty = true;
+	wi::backlog::post("[wi::renderer::SetBakedShadowAtlas] Baked local-light shadow atlas " +
+		std::string(atlasResolution == 0
+			? "DISABLED (placed point/spot lights render unshadowed)"
+			: std::to_string(atlasResolution) + "x" + std::to_string(atlasResolution) + " px, tile " +
+			  std::to_string(tileResolution) + " px -> " +
+			  std::to_string((atlasResolution / tileResolution) * (atlasResolution / tileResolution)) +
+			  " tiles (1 per spot, 6 per omni)"),
+		wi::backlog::LogLevel::Success);
+}
+uint32_t GetBakedShadowAtlasResolution() { return s_bakedShadowAtlasResolution; }
+uint32_t GetBakedShadowTileResolution() { return s_bakedShadowTileResolution; }
+uint32_t GetBakedShadowTileCapacity() { return BakedShadowCapacity(); }
+uint32_t GetBakedShadowTilesUsed() { return s_bakedShadowTilesUsed; }
+
+void InvalidateBakedShadows()
+{
+	s_bakedShadowsDirty = true;
+	s_bakedShadowKeys.clear(); // every light re-bakes, not just the ones that moved
+}
+
+// How many tiles a light needs. 0 = not a baked-shadow candidate.
+inline uint32_t BakedShadowTileCount(const LightComponent& light)
+{
+	if (!light.IsBakedShadow() || !light.IsCastingShadow() || light.IsInactive())
+		return 0;
+	switch (light.GetType())
+	{
+	case LightComponent::SPOT:
+		return 1;
+	case LightComponent::POINT:
+		return 6;
+	default:
+		return 0; // directional (cascades) and rectangle lights keep the normal per-frame path
+	}
+}
+
+// Stable slot assignment, run once per frame BEFORE the entity array is packed. A light keeps its
+// tiles for as long as it exists; lights that disappeared release theirs. Any change to the set
+// dirties the bake, because a freed tile's depth is another light's garbage.
+// A point light's 6 faces are addressed as consecutive slices through shadowAtlasMulAdd, so its
+// tiles must be consecutive WITHIN ONE ROW — that is the only constraint on the allocator.
+void UpdateBakedShadowSlots(const Visibility& vis)
+{
+	const uint32_t capacity = BakedShadowCapacity();
+	const uint32_t perRow = BakedShadowTilesPerRow();
+	if (capacity == 0 || vis.scene == nullptr)
+	{
+		if (!s_bakedShadowSlots.empty())
+		{
+			s_bakedShadowSlots.clear();
+			s_bakedShadowKeys.clear();
+			s_bakedShadowTilesUsed = 0;
+			s_bakedShadowsDirty = true;
+		}
+		return;
+	}
+
+	s_bakedShadowTileUsed.assign(capacity, 0);
+
+	// Pass 1: keep the slots of lights that still qualify (and re-mark them occupied).
+	wi::unordered_map<Entity, uint32_t> kept;
+	wi::vector<std::pair<Entity, uint32_t>> pending; // lights that still need a slot
+	for (uint32_t lightIndex : vis.visibleLights)
+	{
+		const LightComponent& light = vis.scene->lights[lightIndex];
+		const uint32_t need = BakedShadowTileCount(light);
+		if (need == 0)
+			continue;
+		if (need > perRow)
+			continue; // cannot fit in a row at this tile size (logged once by the bake pass)
+
+		const Entity entity = vis.scene->lights.GetEntity(lightIndex);
+		auto it = s_bakedShadowSlots.find(entity);
+		if (it != s_bakedShadowSlots.end())
+		{
+			const uint32_t start = it->second;
+			const bool sameRow = (start / perRow) == ((start + need - 1) / perRow);
+			if (start + need <= capacity && sameRow)
+			{
+				for (uint32_t t = 0; t < need; ++t)
+					s_bakedShadowTileUsed[start + t] = 1;
+				kept[entity] = start;
+				continue;
+			}
+		}
+		pending.push_back({ entity, need });
+	}
+
+	// Pass 2: first-fit for the newcomers. Any allocation means new tiles hold nothing yet.
+	for (const auto& req : pending)
+	{
+		uint32_t found = UINT32_MAX;
+		for (uint32_t start = 0; start + req.second <= capacity; ++start)
+		{
+			if ((start / perRow) != ((start + req.second - 1) / perRow))
+				continue; // would straddle a row
+			bool free_run = true;
+			for (uint32_t t = 0; t < req.second && free_run; ++t)
+				free_run = (s_bakedShadowTileUsed[start + t] == 0);
+			if (free_run)
+			{
+				found = start;
+				break;
+			}
+		}
+		if (found == UINT32_MAX)
+		{
+			wi::backlog::post("[wi::renderer::UpdateBakedShadowSlots] Baked shadow atlas FULL (" +
+				std::to_string(capacity) + " tiles) - light " + std::to_string(req.first) +
+				" renders unshadowed. Raise the atlas size or lower the tile size.",
+				wi::backlog::LogLevel::Warning);
+			continue;
+		}
+		for (uint32_t t = 0; t < req.second; ++t)
+			s_bakedShadowTileUsed[found + t] = 1;
+		kept[req.first] = found;
+		s_bakedShadowsDirty = true; // a freshly claimed tile contains nothing
+	}
+
+	if (kept.size() != s_bakedShadowSlots.size())
+		s_bakedShadowsDirty = true; // a light disappeared: its tile is now stale garbage
+
+	s_bakedShadowSlots = std::move(kept);
+	s_bakedShadowTilesUsed = 0;
+	for (uint8_t used : s_bakedShadowTileUsed)
+		s_bakedShadowTilesUsed += used ? 1u : 0u;
+
+	// Per-light invalidation. A baked shadow is only correct for the exact placement it was
+	// rasterized for, so dragging a lamp, changing its range or opening its cone has to re-bake it.
+	// This is the cheap half of the dirty logic; the expensive half (the static scene changed) is
+	// the game's call through InvalidateBakedShadows().
+	for (const auto& slot : s_bakedShadowSlots)
+	{
+		const LightComponent* light = vis.scene->lights.GetComponent(slot.first);
+		if (light == nullptr)
+			continue;
+		BakedShadowKey key;
+		key.position = light->position;
+		key.rotation = light->rotation;
+		key.range = light->GetRange();
+		key.outerConeAngle = light->outerConeAngle;
+
+		auto it = s_bakedShadowKeys.find(slot.first);
+		if (it == s_bakedShadowKeys.end() || !(it->second == key))
+		{
+			s_bakedShadowKeys[slot.first] = key;
+			s_bakedShadowsDirty = true;
+		}
+	}
+}
+
+// Writes a baked light's tile addressing into its shader entity. Returns false when the light has
+// no slot, in which case the caller keeps the normal main-atlas path (which for a baked light means
+// no shadow at all — it was excluded from the main packer).
+inline bool ApplyBakedShadowAtlas(ShaderEntity& shaderentity, Entity entity, const LightComponent& light)
+{
+	if (BakedShadowTileCount(light) == 0 || s_bakedShadowAtlasResolutionLive == 0)
+		return false;
+	auto it = s_bakedShadowSlots.find(entity);
+	if (it == s_bakedShadowSlots.end())
+		return false;
+
+	int px = 0, py = 0;
+	BakedShadowTileRect(it->second, px, py);
+	const float rcp = 1.0f / float(s_bakedShadowAtlasResolutionLive);
+	const float tileN = float(s_bakedShadowTileResolutionLive) * rcp;
+	shaderentity.shadowAtlasMulAdd.x = tileN;
+	shaderentity.shadowAtlasMulAdd.y = tileN;
+	shaderentity.shadowAtlasMulAdd.z = float(px) * rcp;
+	shaderentity.shadowAtlasMulAdd.w = float(py) * rcp;
+	shaderentity.SetFlags(ENTITY_FLAG_LIGHT_BAKED_SHADOW);
+	return true;
+}
 // The split is only worth anything while the main atlas is actually throttled; at interval 1 the
 // static atlas is already frame-exact and a second pass would be pure cost. VSM has its own
 // per-caster invalidation, so it never wants this either.
@@ -3208,7 +3471,10 @@ inline bool IsDynamicShadowAtlasActive()
 // this SAME predicate so the two never drift out of sync with each other.
 inline bool IsShadowUpdateFrame()
 {
-	return (device->GetFrameCount() % s_shadowUpdateInterval) == 0;
+	const uint64_t frame = device->GetFrameCount();
+	if (frame >= s_forcedShadowUpdateFrame && frame <= s_forcedShadowUpdateFrame + 1)
+		return true; // RequestShadowUpdate(): the casting light itself changed, the atlas is invalid
+	return (frame % s_shadowUpdateInterval) == 0;
 }
 // Returns cascade cameras for a directional light, throttled to IsShadowUpdateFrame(). On update
 // frames (or on a cache miss - light/cascade-count changed) this recomputes from the current camera
@@ -4251,6 +4517,11 @@ void UpdateVisibility(Visibility& vis)
 					continue;
 				if (!light.IsCastingShadow() || light.IsStatic())
 					continue;
+				// MODIFY (socrep): baked lights own a tile in their own atlas and must NOT also
+				// reserve space in the per-frame one — that space would be cleared and never
+				// filled, and on a busy map it would push the packer into iterative_scaling.
+				if (BakedShadowTileCount(light) > 0)
+					continue;
 
 				const float dist = wi::math::Distance(vis.camera->Eye, light.position);
 				const float range = light.GetRange();
@@ -4492,9 +4763,12 @@ void UpdateVirtualShadowMaps(const Visibility& vis, FrameCB& frameCB)
 		return;
 	}
 
-	// Single shadow-casting directional light, same filter DrawShadowmaps applies. This project has
-	// one sun; the moon is explicitly non-casting.
+	// Single shadow-casting directional light, same filter DrawShadowmaps applies. The game keeps
+	// exactly ONE directional caster alive at a time — the KEY LIGHT — and hands the CAST_SHADOW flag
+	// from the sun to the moon at dusk and back at dawn (GameState::UpdateKeyLight). So `sun` here is
+	// "whichever body currently owns the shadows", and at night that really is the moon.
 	const LightComponent* sun = nullptr;
+	Entity sunEntity = INVALID_ENTITY;
 	for (uint32_t lightIndex : vis.visibleLights)
 	{
 		const LightComponent& light = vis.scene->lights[lightIndex];
@@ -4503,12 +4777,30 @@ void UpdateVirtualShadowMaps(const Visibility& vis, FrameCB& frameCB)
 		if (!light.IsCastingShadow() || light.IsStatic())
 			continue;
 		sun = &light;
+		sunEntity = vis.scene->lights.GetEntity(lightIndex);
 		break;
 	}
 	if (sun == nullptr)
 	{
 		trace_state(2, "inactive (no shadow-casting directional light in the visible set)");
 		return;
+	}
+
+	// Key-light handover: every cached page holds depth rasterized for the PREVIOUS light's
+	// direction, and the incremental SunDrift test only measures small frame-to-frame rotation — a
+	// sun -> moon swap is a ~180 deg jump it is not built to reason about. Throw the cache away in
+	// one go instead, so the pool refills against the new light under the normal per-frame budget.
+	static Entity s_vsmLightEntity = INVALID_ENTITY;
+	if (s_vsmLightEntity != sunEntity)
+	{
+		if (s_vsmLightEntity != INVALID_ENTITY)
+		{
+			vsmState.InvalidateAll();
+			wi::backlog::post("[VSM] key light changed (entity " + std::to_string(s_vsmLightEntity) +
+				" -> " + std::to_string(sunEntity) + ") - whole page cache invalidated",
+				wi::backlog::LogLevel::Success);
+		}
+		s_vsmLightEntity = sunEntity;
 	}
 
 	EnsureVirtualShadowMapResources();
@@ -5010,6 +5302,21 @@ void UpdatePerFrameData(
 		frameCB.shadow_dynamic_packed = (s_dynamicShadowCascadeCount & 0xFFu) | (s_dynamicShadowAtlasResolution << 8u);
 	}
 
+	// MODIFY (socrep): BAKED local-light atlas. Same rule as above — published from the LIVE
+	// texture values so a resolution change made mid-frame can never make the shading pass address
+	// a texture of a different size than the one that exists.
+	frameCB.texture_shadowatlas_baked_index = -1;
+	frameCB.shadow_baked_resolution = 0;
+	frameCB.shadow_baked_tile = 0;
+	frameCB.shadow_baked_padding = 0;
+	if (IsShadowsEnabled() && shadowMapAtlas_Baked.IsValid() &&
+		s_bakedShadowAtlasResolutionLive > 0 && !s_bakedShadowSlots.empty())
+	{
+		frameCB.texture_shadowatlas_baked_index = device->GetDescriptorIndex(&shadowMapAtlas_Baked, SubresourceType::SRV);
+		frameCB.shadow_baked_resolution = s_bakedShadowAtlasResolutionLive;
+		frameCB.shadow_baked_tile = s_bakedShadowTileResolutionLive;
+	}
+
 	// MODIFY (socrep): VSM. Runs here so the page table and the clipmap constants are decided in the
 	// same CPU pass that fills the rest of FrameCB; DrawVirtualShadowMaps later just consumes the
 	// render list. When VSM is off this only zeroes frameCB.vsm, which keeps every shader on the
@@ -5097,6 +5404,9 @@ void UpdatePerFrameData(
 	uint forcefieldarray_offset = 0;
 	uint forcefieldarray_count = 0;
 	frameCB.entity_culling_count = 0;
+	// MODIFY (socrep): baked local-light tiles are assigned BEFORE the entity array is packed —
+	// the loops below address a tile through shadowAtlasMulAdd and must see a settled assignment.
+	UpdateBakedShadowSlots(vis);
 	{
 		ShaderEntity* entityArray = frameCB.entityArray;
 		float4x4* matrixArray = frameCB.matrixArray;
@@ -5363,7 +5673,13 @@ void UpdatePerFrameData(
 
 			const uint maskTex = light.maskTexDescriptor < 0 ? 0 : light.maskTexDescriptor;
 
-			if (shadowmap)
+			// MODIFY (socrep): a baked spot addresses its own atlas; ApplyBakedShadowAtlas writes
+			// the tile mul-add and the flag, and the main-atlas rect must not overwrite it.
+			// `bakedCandidate && !bakedOk` = the atlas is full or off: the light then has NO
+			// shadow anywhere, and must not advertise one (see the flag block below).
+			const bool bakedCandidate = BakedShadowTileCount(light) > 0;
+			const bool bakedOk = shadowmap && bakedCandidate && ApplyBakedShadowAtlas(shaderentity, entity, light);
+			if (shadowmap && !bakedCandidate)
 			{
 				shaderentity.shadowAtlasMulAdd.x = shadow_rect.w * atlas_dim_rcp.x;
 				shaderentity.shadowAtlasMulAdd.y = shadow_rect.h * atlas_dim_rcp.y;
@@ -5393,7 +5709,10 @@ void UpdatePerFrameData(
 				XMStoreFloat4x4(&matrixArray[matrixCounter++], shcam.view_projection);
 			}
 
-			if (light.IsCastingShadow())
+			// MODIFY (socrep): a baked candidate that got no tile (atlas full, or the feature is
+			// off) has NO shadow map anywhere — its mul-add is all zeros, and advertising a shadow
+			// would make the shader sample the corner of the main atlas for every lit pixel.
+			if (light.IsCastingShadow() && (!bakedCandidate || bakedOk))
 			{
 				shaderentity.SetFlags(ENTITY_FLAG_LIGHT_CASTING_SHADOW);
 			}
@@ -5449,7 +5768,10 @@ void UpdatePerFrameData(
 
 			const uint maskTex = light.maskTexDescriptor < 0 ? 0 : light.maskTexDescriptor;
 
-			if (shadowmap)
+			// MODIFY (socrep): a baked omni addresses six consecutive tiles of its own atlas.
+			const bool bakedCandidate = BakedShadowTileCount(light) > 0;
+			const bool bakedOk = shadowmap && bakedCandidate && ApplyBakedShadowAtlas(shaderentity, entity, light);
+			if (shadowmap && !bakedCandidate)
 			{
 				shaderentity.shadowAtlasMulAdd.x = shadow_rect.w * atlas_dim_rcp.x;
 				shaderentity.shadowAtlasMulAdd.y = shadow_rect.h * atlas_dim_rcp.y;
@@ -5470,7 +5792,9 @@ void UpdatePerFrameData(
 				shaderentity.SetCubeRemapFar(cubemapDepthRemapFar);
 			}
 
-			if (light.IsCastingShadow())
+			// MODIFY (socrep): see the spot-light note — a baked omni with no tile must not
+			// advertise a shadow it does not have.
+			if (light.IsCastingShadow() && (!bakedCandidate || bakedOk))
 			{
 				shaderentity.SetFlags(ENTITY_FLAG_LIGHT_CASTING_SHADOW);
 			}
@@ -6064,6 +6388,52 @@ void UpdateRenderData(
 	const RainWetnessParams& GetRainWetnessParams()
 	{
 		return s_rainWetnessParams;
+	}
+
+	// MODIFY: uniform global snow cover published to every object shader through
+	// ShaderScene::global_snow (socrepSnowHF.hlsli). Ground snow is a separate lifted mesh.
+	static GlobalSnowParams s_globalSnowParams;
+
+	void SetGlobalSnowParams(const GlobalSnowParams& params)
+	{
+		s_globalSnowParams = params;
+	}
+	const GlobalSnowParams& GetGlobalSnowParams()
+	{
+		return s_globalSnowParams;
+	}
+
+	// MODIFY (socrep): cosmetic celestial bodies (planets) painted onto the sky dome by DrawMoon.
+	// Kept in a plain static array rather than in ShaderScene because exactly ONE shader consumes
+	// them — pushing them through the scene constant buffer would make every other shader in the
+	// engine pay for the layout change.
+	static CelestialBody s_celestialBodies[CELESTIAL_MAX_BODIES];
+	static uint32_t s_celestialBodyCount = 0;
+
+	void SetCelestialBodies(const CelestialBody* bodies, uint32_t count)
+	{
+		count = std::min(count, (uint32_t)CELESTIAL_MAX_BODIES);
+		for (uint32_t i = 0; i < count; ++i)
+		{
+			s_celestialBodies[i] = bodies[i];
+		}
+		s_celestialBodyCount = (bodies == nullptr) ? 0 : count;
+	}
+	uint32_t GetCelestialBodyCount()
+	{
+		return s_celestialBodyCount;
+	}
+
+	// Moon DISK colour, published independently of the moon light (see wiRenderer.h).
+	static XMFLOAT3 s_moonDiskAppearance = XMFLOAT3(0, 0, 0); // black = not published, use weather
+
+	void SetMoonDiskAppearance(const XMFLOAT3& color)
+	{
+		s_moonDiskAppearance = color;
+	}
+	const XMFLOAT3& GetMoonDiskAppearance()
+	{
+		return s_moonDiskAppearance;
 	}
 
 	// MODIFY: master switch for terrain shadow casting (Graphics Settings -> "Terrain Shadows").
@@ -6724,23 +7094,23 @@ void OcclusionCulling_Resolve(const Visibility& vis, CommandList cmd)
 	const GPUQueryHeap& queryHeap = vis.scene->queryHeap;
 	uint32_t queryCount = vis.scene->queryAllocator.load();
 
-	// Throttled diagnostic. THE line to read when "Occlusion Culling" climbs the GPU list: every
-	// issued query is a PushConstants + QueryBegin + Draw(14) + QueryEnd pair on the GPU, so the
-	// pass cost is essentially linear in `issued`. Norms: a few hundred issued is healthy; several
-	// thousand means the frustum is full of small objects (a horizon view over a forested map) and
-	// the size gate should be raised. `skippedSmall` is what the gate saved this frame.
-	{
-		static uint32_t s_occLogFrame = 0;
-		if ((++s_occLogFrame % 120) == 0)
-		{
-			wi::backlog::post("[wi::renderer::OcclusionCulling] queries issued=" +
-				std::to_string(occlusionQueriesIssued.load(std::memory_order_relaxed)) +
-				" skippedSmall=" + std::to_string(occlusionQueriesSkippedSmall.load(std::memory_order_relaxed)) +
-				" heapUsed=" + std::to_string(queryCount) + "/" + std::to_string(queryHeap.desc.query_count) +
-				" visibleObjects=" + std::to_string(vis.visibleObjects.size()) +
-				" | minScreenPx=" + std::to_string(occlusionCullingMinScreenPixels));
-		}
-	}
+	// // Throttled diagnostic. THE line to read when "Occlusion Culling" climbs the GPU list: every
+	// // issued query is a PushConstants + QueryBegin + Draw(14) + QueryEnd pair on the GPU, so the
+	// // pass cost is essentially linear in `issued`. Norms: a few hundred issued is healthy; several
+	// // thousand means the frustum is full of small objects (a horizon view over a forested map) and
+	// // the size gate should be raised. `skippedSmall` is what the gate saved this frame.
+	// {
+	// 	static uint32_t s_occLogFrame = 0;
+	// 	if ((++s_occLogFrame % 120) == 0)
+	// 	{
+	// 		wi::backlog::post("[wi::renderer::OcclusionCulling] queries issued=" +
+	// 			std::to_string(occlusionQueriesIssued.load(std::memory_order_relaxed)) +
+	// 			" skippedSmall=" + std::to_string(occlusionQueriesSkippedSmall.load(std::memory_order_relaxed)) +
+	// 			" heapUsed=" + std::to_string(queryCount) + "/" + std::to_string(queryHeap.desc.query_count) +
+	// 			" visibleObjects=" + std::to_string(vis.visibleObjects.size()) +
+	// 			" | minScreenPx=" + std::to_string(occlusionCullingMinScreenPixels));
+	// 	}
+	// }
 
 	// Resolve into readback buffer:
 	device->QueryResolve(
@@ -7731,7 +8101,8 @@ void DrawShadowmaps(
 	// compacted node lists (buffer updates are illegal inside a render pass). Mirrors the
 	// per-object cascade test at shcams[cascade].frustum.CheckBoxFast below — the terrain
 	// gets the same treatment ECS objects already have. First shadow-casting directional
-	// light only (this project has a single sun; the moon never casts).
+	// light only — the game keeps exactly one alive (the KEY LIGHT: sun by day, moon by
+	// night, see GameState::UpdateKeyLight), so "first" is unambiguous.
 	if (s_cdlodTerrainShadowPrepareCallback && s_cdlodTerrainShadowsEnabled)
 	{
 		for (uint32_t lightIndex : vis.visibleLights)
@@ -7766,6 +8137,10 @@ void DrawShadowmaps(
 
 		const bool shadow = light.IsCastingShadow() && !light.IsStatic();
 		if (!shadow)
+			continue;
+		// MODIFY (socrep): baked lights are rasterized by DrawShadowmapsBaked into their own atlas,
+		// once. Re-rendering them here every update frame is exactly what "baked" exists to avoid.
+		if (BakedShadowTileCount(light) > 0)
 			continue;
 		const wi::rectpacker::Rect& shadow_rect = vis.visibleLightShadowRects[lightIndex];
 
@@ -8369,7 +8744,10 @@ void DrawShadowmapsDynamic(
 	// so skipping the pass would leave the LAST rendered vehicle depths frozen in it — a shadow
 	// stuck on the ground after its car despawned. The pass still runs and clears.
 
-	// The sun: same filter DrawShadowmaps applies, and it must be the light the cache belongs to.
+	// The key light (sun by day, moon by night): same filter DrawShadowmaps applies, and it must be
+	// the light the cache belongs to — after a sun/moon handover the cache still names the old one
+	// for a frame, and replaying vehicle depths into cascades built for the other body would smear
+	// their shadows across the map.
 	const LightComponent* sun = nullptr;
 	for (uint32_t lightIndex : vis.visibleLights)
 	{
@@ -8552,6 +8930,216 @@ void DrawShadowmapsDynamic(
 		wi::backlog::post("[wi::renderer::DrawShadowmapsDynamic] casters=" +
 			std::to_string(s_dynamicShadowCasters.size()) + " drawn=" + std::to_string(validCasters) +
 			" cascades=" + std::to_string(cascade_count) + " res=" + std::to_string(s_dynamicShadowResolution));
+	}
+
+	wi::profiler::EndRange(range_gpu);
+	wi::profiler::EndRange(range_cpu);
+	device->EventEnd(cmd);
+}
+
+// ============================================================================================
+// MODIFY (socrep): BAKED SHADOW PASS — locally placed point/spot lights.
+// --------------------------------------------------------------------------------------------
+// Runs ONLY on frames where s_bakedShadowsDirty is set: a light was placed / moved / re-ranged,
+// a slot was (re)allocated, the atlas was resized, or the game reported a static-scene change.
+// On every other frame this function costs one boolean test and the atlas is simply sampled.
+//
+// The caster set is the STATIC scene: SHADOW_DYNAMIC objects (vehicles, citizens) are skipped by
+// construction. That is not an optimisation — it is what makes a one-off bake correct: anything
+// that moves would otherwise leave its shadow frozen on the ground forever.
+// ============================================================================================
+void DrawShadowmapsBaked(
+	const Visibility& vis,
+	CommandList cmd
+)
+{
+	if (IsWireRender() || !IsShadowsEnabled())
+		return;
+	if (vis.scene == nullptr || vis.camera == nullptr)
+		return;
+	// Nothing to hold: either the feature is off, or no light has claimed a tile. The atlas is tens
+	// of megabytes, so it is NOT allocated speculatively — a world where the light tool was never
+	// opened pays nothing at all for it.
+	if (s_bakedShadowAtlasResolution == 0 || s_bakedShadowSlots.empty())
+	{
+		if (shadowMapAtlas_Baked.IsValid())
+		{
+			shadowMapAtlas_Baked = {};
+			s_bakedShadowAtlasResolutionLive = 0;
+			s_bakedShadowTileResolutionLive = 0;
+			s_bakedShadowsDirty = true; // a re-created atlas starts empty
+			wi::backlog::post("[wi::renderer::DrawShadowmapsBaked] Baked atlas released (" +
+				std::string(s_bakedShadowAtlasResolution == 0 ? "feature off" : "no baked lights") + ")",
+				wi::backlog::LogLevel::Success);
+		}
+		return;
+	}
+
+	// (Re)create on a size change. A new texture holds nothing, so it always forces a bake.
+	if (!shadowMapAtlas_Baked.IsValid() ||
+		shadowMapAtlas_Baked.desc.width != s_bakedShadowAtlasResolution ||
+		s_bakedShadowTileResolutionLive != s_bakedShadowTileResolution)
+	{
+		TextureDesc desc;
+		desc.width = s_bakedShadowAtlasResolution;
+		desc.height = s_bakedShadowAtlasResolution;
+		// SAME format as the other two atlases: all three are read with the same comparison
+		// sampler against the same shadow_pos.z, so a different depth encoding would read as a
+		// bias mismatch rather than as an obviously broken image.
+		desc.format = format_depthbuffer_shadowmap;
+		desc.bind_flags = BindFlag::DEPTH_STENCIL | BindFlag::SHADER_RESOURCE;
+		desc.layout = ResourceState::SHADER_RESOURCE;
+		desc.misc_flags = ResourceMiscFlag::TEXTURE_COMPATIBLE_COMPRESSION;
+		device->CreateTexture(&desc, nullptr, &shadowMapAtlas_Baked);
+		device->SetName(&shadowMapAtlas_Baked, "shadowMapAtlas_Baked");
+		s_bakedShadowAtlasResolutionLive = s_bakedShadowAtlasResolution;
+		s_bakedShadowTileResolutionLive = s_bakedShadowTileResolution;
+		s_bakedShadowsDirty = true;
+		wi::backlog::post("[wi::renderer::DrawShadowmapsBaked] Baked atlas created " +
+			std::to_string(desc.width) + "x" + std::to_string(desc.height) + " tile " +
+			std::to_string(s_bakedShadowTileResolutionLive) + "px (" +
+			std::to_string(BakedShadowCapacity()) + " tiles, " +
+			std::to_string((uint64_t(desc.width) * desc.height * 2ull) / (1024ull * 1024ull)) + " MB)",
+			wi::backlog::LogLevel::Success);
+	}
+
+	if (!s_bakedShadowsDirty)
+		return; // the whole point: nothing to do on an ordinary frame
+	s_bakedShadowsDirty = false;
+
+	device->EventBegin("DrawShadowmapsBaked", cmd);
+	auto range_cpu = wi::profiler::BeginRangeCPU("Shadowmap Baked");
+	auto range_gpu = wi::profiler::BeginRangeGPU("Shadowmap Baked", cmd);
+
+	BindCommonResources(cmd);
+
+	// Full clear: a bake always re-rasterizes EVERY baked light, so there is no content worth
+	// preserving and a wholesale clear is both cheapest and the only way to erase a freed tile.
+	const RenderPassImage rp[] = {
+		RenderPassImage::DepthStencil(
+			&shadowMapAtlas_Baked,
+			RenderPassImage::LoadOp::CLEAR,
+			RenderPassImage::StoreOp::STORE,
+			ResourceState::SHADER_RESOURCE,
+			ResourceState::DEPTHSTENCIL,
+			ResourceState::SHADER_RESOURCE
+		),
+	};
+	device->RenderPassBegin(rp, arraysize(rp), cmd);
+
+	CameraCB cb;
+	cb.init();
+
+	uint32_t bakedLights = 0;
+	uint32_t bakedCasters = 0;
+
+	for (uint32_t lightIndex : vis.visibleLights)
+	{
+		const LightComponent& light = vis.scene->lights[lightIndex];
+		const uint32_t tileCount = BakedShadowTileCount(light);
+		if (tileCount == 0)
+			continue;
+		const Entity entity = vis.scene->lights.GetEntity(lightIndex);
+		auto slotIt = s_bakedShadowSlots.find(entity);
+		if (slotIt == s_bakedShadowSlots.end())
+			continue;
+
+		int tileX = 0, tileY = 0;
+		BakedShadowTileRect(slotIt->second, tileX, tileY);
+		const int tilePx = int(s_bakedShadowTileResolutionLive);
+
+		// One shadow camera per tile: a spot has 1, an omni has 6 cube faces.
+		SHCAM shcams[6];
+		uint32_t shcamCount = 0;
+		if (light.GetType() == LightComponent::SPOT)
+		{
+			CreateSpotLightShadowCam(light, shcams[0]);
+			shcamCount = 1;
+		}
+		else
+		{
+			// Same near/far convention as the per-frame point-light path, or the depth written
+			// here would not match the cubemap remap the shader reconstructs from GetRange().
+			CreateCubemapCameras(light.position, 0.1f, std::max(1.0f, light.GetRange()), shcams, 6);
+			shcamCount = 6;
+		}
+
+		const Sphere boundingsphere(light.position, light.GetRange());
+
+		for (uint32_t face = 0; face < shcamCount; ++face)
+		{
+			renderQueue.init();
+			for (size_t i = 0; i < vis.scene->aabb_objects.size(); ++i)
+			{
+				const AABB& aabb = vis.scene->aabb_objects[i];
+				if ((aabb.layerMask & vis.layerMask) == 0)
+					continue;
+				if (!boundingsphere.intersects(aabb))
+					continue;
+				if (i >= vis.scene->objects.GetCount())
+					continue;
+				const ObjectComponent& object = vis.scene->objects[i];
+				if (!object.IsRenderable() || !object.IsCastingShadow())
+					continue;
+				// THE defining rule of the bake: moving casters are not in it.
+				if (object.IsShadowDynamic())
+					continue;
+				if (object.mesh_index >= vis.scene->meshes.GetCount())
+					continue;
+				if ((object.GetFilterMask() & FILTER_OPAQUE) == 0)
+					continue; // transparent shadows would need the colour atlas, which has none here
+				if (!shcams[face].frustum.CheckBoxFast(aabb))
+					continue;
+
+				RenderBatch batch;
+				batch.Create(object.mesh_index, uint32_t(i), 0, object.sort_bits, 0xFF, 0xFF);
+				renderQueue.add(batch);
+			}
+			if (renderQueue.empty())
+				continue;
+
+			XMStoreFloat4x4(&cb.cameras[0].view_projection, shcams[face].view_projection);
+			cb.cameras[0].position = vis.camera->Eye;
+			cb.cameras[0].output_index = 0;
+			cb.cameras[0].options = SHADERCAMERA_OPTION_NONE;
+			for (int p = 0; p < arraysize(cb.cameras[0].frustum.planes); ++p)
+				cb.cameras[0].frustum.planes[p] = shcams[face].frustum.planes[p];
+			device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
+
+			Viewport vp;
+			vp.top_left_x = float(tileX + int(face) * tilePx);
+			vp.top_left_y = float(tileY);
+			vp.width = float(tilePx);
+			vp.height = float(tilePx);
+			device->BindViewports(1, &vp, cmd);
+			Rect scissor;
+			scissor.from_viewport(vp);
+			device->BindScissorRects(1, &scissor, cmd);
+
+			renderQueue.sort_opaque();
+			RenderMeshes(vis, renderQueue, RENDERPASS_SHADOW, FILTER_OPAQUE, cmd);
+			bakedCasters += (uint32_t)renderQueue.size();
+		}
+		bakedLights++;
+	}
+
+	device->RenderPassEnd(cmd);
+
+	// UNCONDITIONAL: one line per BAKE, not per frame — and a bake is a rare event by design, so
+	// this is exactly the "it happened, here is what it did" record. Throttled after the first ten
+	// only so that a pathological case (something invalidating the atlas continuously — most
+	// likely a light whose transform is rewritten every frame, see the key check in
+	// UpdateBakedShadowSlots) cannot drown the log; a repeating count IS the symptom to look for.
+	static uint32_t s_bakeCounter = 0;
+	++s_bakeCounter;
+	if (s_bakeCounter <= 10 || (s_bakeCounter % 120) == 0)
+	{
+		wi::backlog::post("[wi::renderer::DrawShadowmapsBaked] BAKE #" + std::to_string(s_bakeCounter) +
+			": " + std::to_string(bakedLights) + " light(s), " + std::to_string(bakedCasters) +
+			" caster draws, tiles " + std::to_string(s_bakedShadowTilesUsed) + "/" +
+			std::to_string(BakedShadowCapacity()) + " @" +
+			std::to_string(s_bakedShadowTileResolutionLive) + "px (moving casters excluded)",
+			wi::backlog::LogLevel::Success);
 	}
 
 	wi::profiler::EndRange(range_gpu);
@@ -10390,6 +10978,26 @@ void DrawSun(CommandList cmd)
 		device->EventBegin("DrawMoon", cmd);
 		device->BindPipelineState(&PSO_sky[SKYRENDERING_MOON], cmd);
 		BindCommonResources(cmd);
+
+		// MODIFY (socrep): the planets ride along in this same fullscreen additive pass. The buffer is
+		// bound UNCONDITIONALLY (count = 0 when the game publishes nothing) — an on-demand CB slot
+		// keeps whatever was last written to it, so skipping the bind would let another pass' data be
+		// read as celestial bodies and paint garbage over the sky.
+		{
+			CelestialBodiesCB cb = {};
+			cb.celestial_count.x = s_celestialBodyCount;
+			const float moonDiskSum = s_moonDiskAppearance.x + s_moonDiskAppearance.y + s_moonDiskAppearance.z;
+			cb.celestial_count.y = (moonDiskSum > 0.0f) ? 1u : 0u;
+			cb.celestial_moon = float4(s_moonDiskAppearance.x, s_moonDiskAppearance.y, s_moonDiskAppearance.z, 0.0f);
+			for (uint32_t i = 0; i < s_celestialBodyCount; ++i)
+			{
+				const CelestialBody& body = s_celestialBodies[i];
+				cb.celestial_direction[i] = float4(body.direction.x, body.direction.y, body.direction.z, body.brightness);
+				cb.celestial_color[i] = float4(body.color.x, body.color.y, body.color.z, body.angular_radius);
+			}
+			device->BindDynamicConstantBuffer(cb, CB_GETBINDSLOT(CelestialBodiesCB), cmd);
+		}
+
 		device->Draw(3, 0, cmd);
 	//	wi::backlog::post("[wiRenderer::DrawMoon] Draw called");
 		device->EventEnd(cmd);

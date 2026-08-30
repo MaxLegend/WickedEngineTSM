@@ -66,6 +66,44 @@ inline bool dynamic_shadow_applies(in ShaderEntity light)
 		light.GetType() == ENTITY_TYPE_DIRECTIONALLIGHT;
 }
 
+// ============================================================================================
+// MODIFY (socrep): BAKED SHADOW ATLAS sampler — locally placed point/spot lights (debug LIGHT tool).
+// Deliberately a SEPARATE, simple function rather than a parameter threaded through
+// sample_shadow(): that one is the hottest path in the engine and carries PCSS, transparent
+// shadows and dithering, none of which a baked static shadow needs. Fixed 3x3 PCF, one texture.
+// uv is already in BAKED-atlas space (a baked light's shadowAtlasMulAdd addresses this texture).
+// ============================================================================================
+inline bool baked_shadow_applies(in ShaderEntity light)
+{
+	return GetFrame().texture_shadowatlas_baked_index >= 0 &&
+		GetFrame().shadow_baked_resolution > 0 &&
+		light.IsBakedShadow();
+}
+inline half3 sample_shadow_baked(float2 uv, float cmp, in ShaderEntity light, float slice)
+{
+	Texture2D<half4> texture_shadowatlas_baked = bindless_textures_half4[descriptor_index(GetFrame().texture_shadowatlas_baked_index)];
+	const float texel = 1.0 / (float)GetFrame().shadow_baked_resolution;
+
+	// Clamp inside this light's own tile (or, for a point light, this cube FACE's tile). Without
+	// it the 3x3 kernel bleeds across the grid and a wall lit by one lamp darkens a completely
+	// unrelated surface lit by its neighbour in the atlas.
+	const float2 lo = mad(float2(slice, 0), light.shadowAtlasMulAdd.xy, light.shadowAtlasMulAdd.zw) + texel;
+	const float2 hi = mad(float2(slice + 1, 1), light.shadowAtlasMulAdd.xy, light.shadowAtlasMulAdd.zw) - texel;
+
+	half sum = 0;
+	[unroll]
+	for (int y = -1; y <= 1; ++y)
+	{
+		[unroll]
+		for (int x = -1; x <= 1; ++x)
+		{
+			const float2 sample_uv = clamp(mad(float2(x, y), texel, uv), lo, hi);
+			sum += texture_shadowatlas_baked.SampleCmpLevelZero(sampler_cmp_depth, sample_uv, cmp).r;
+		}
+	}
+	return (half3)((sum / 9.0).xxx);
+}
+
 #ifdef SHADOW_SAMPLING_DISK
 
 // "Vogel disk" sampling pattern based on: https://github.com/corporateshark/poisson-disk-generator/blob/master/PoissonGenerator.h
@@ -298,6 +336,17 @@ inline float4 shadow_border_clamp(in ShaderEntity light, in float slice)
 
 inline half3 shadow_2D(in ShaderEntity light, in float z, in float2 shadow_uv, in uint cascade, min16uint2 pixel = 0)
 {
+	// MODIFY (socrep): baked local lights address a DIFFERENT texture — take the whole branch
+	// before any of the main atlas' border/resolution math, which does not apply to them.
+	[branch]
+	if (baked_shadow_applies(light))
+	{
+		float2 baked_uv = shadow_uv;
+		baked_uv.x += cascade;
+		baked_uv = mad(baked_uv, light.shadowAtlasMulAdd.xy, light.shadowAtlasMulAdd.zw);
+		return sample_shadow_baked(baked_uv, z, light, (float)cascade);
+	}
+
 	const float2 uv01 = shadow_uv; // cascade-local uv, kept for the dynamic atlas (socrep)
 	shadow_uv.x += cascade;
 	shadow_uv = mad(shadow_uv, light.shadowAtlasMulAdd.xy, light.shadowAtlasMulAdd.zw);
@@ -318,6 +367,9 @@ inline half3 shadow_cube(in ShaderEntity light, in float3 Lunnormalized, min16ui
 	float2 shadow_uv = uv_slice.xy;
 	shadow_uv.x += uv_slice.z;
 	shadow_uv = mad(shadow_uv, light.shadowAtlasMulAdd.xy, light.shadowAtlasMulAdd.zw);
+	[branch]
+	if (baked_shadow_applies(light))
+		return sample_shadow_baked(shadow_uv, remapped_distance, light, uv_slice.z);
 	return sample_shadow(shadow_uv, remapped_distance, shadow_border_clamp(light, uv_slice.z), light.GetRadius(), pixel);
 }
 
@@ -369,6 +421,17 @@ inline void shadow_border_shrink(in ShaderEntity light, inout float2 shadow_uv)
 
 inline half3 shadow_2D(in ShaderEntity light, in float z, in float2 shadow_uv, in uint cascade, in min16uint2 pixel = 0)
 {
+	// MODIFY (socrep): baked local lights address a DIFFERENT texture — take the whole branch
+	// before shadow_border_shrink, whose inset is computed from the MAIN atlas resolution.
+	[branch]
+	if (baked_shadow_applies(light))
+	{
+		float2 baked_uv = shadow_uv;
+		baked_uv.x += cascade;
+		baked_uv = mad(baked_uv, light.shadowAtlasMulAdd.xy, light.shadowAtlasMulAdd.zw);
+		return sample_shadow_baked(baked_uv, z, light, (float)cascade);
+	}
+
 	shadow_border_shrink(light, shadow_uv);
 	const float2 uv01 = shadow_uv; // cascade-local uv, kept for the dynamic atlas (socrep)
 	shadow_uv.x += cascade;
@@ -388,6 +451,14 @@ inline half3 shadow_cube(in ShaderEntity light, in float3 Lunnormalized, in min1
 	const float remapped_distance = light.GetCubemapDepthRemapNear() + light.GetCubemapDepthRemapFar() / (max(max(abs(Lunnormalized.x), abs(Lunnormalized.y)), abs(Lunnormalized.z)) * 0.989); // little bias to avoid artifact
 	const float3 uv_slice = cubemap_to_uv(-Lunnormalized);
 	float2 shadow_uv = uv_slice.xy;
+	[branch]
+	if (baked_shadow_applies(light))
+	{
+		float2 baked_uv = shadow_uv;
+		baked_uv.x += uv_slice.z;
+		baked_uv = mad(baked_uv, light.shadowAtlasMulAdd.xy, light.shadowAtlasMulAdd.zw);
+		return sample_shadow_baked(baked_uv, remapped_distance, light, uv_slice.z);
+	}
 	shadow_border_shrink(light, shadow_uv);
 	shadow_uv.x += uv_slice.z;
 	shadow_uv = mad(shadow_uv, light.shadowAtlasMulAdd.xy, light.shadowAtlasMulAdd.zw);

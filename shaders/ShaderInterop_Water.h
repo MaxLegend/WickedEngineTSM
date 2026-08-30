@@ -84,7 +84,7 @@ struct WaterModificationEntry
     float3 padding;
 };
 
-// Push constants for water modification compute shader
+// Push constants for water modification compute shader (48 bytes — the hard cap)
 struct WaterModificationPushConstants
 {
     uint gridWidth;
@@ -93,7 +93,22 @@ struct WaterModificationPushConstants
     uint modCount;             // entries to read from the batch buffer
 
     float3 gridOrigin;         // Grid origin in world space
-    float padding0;
+    // SNOWMELT INFLOW (socrep). Metres of water column added to EVERY cell of the grid, on top
+    // of the disc-shaped entries above. This is the uniform-model replacement for the old
+    // snowMeltToWaterCS: melt used to be a per-cell transfer from a per-cell snow field, and
+    // with one global coverage value the honest equivalent is a sheet of meltwater over the
+    // whole map, which the simulation then gathers downhill into the basins. Rides in the
+    // modification dispatch rather than a pass of its own because that dispatch already owns
+    // the "accumulate into the Previous buffer, once, before the sim reads it" slot.
+    // 0 = nothing to add (the normal case outside a thaw).
+    float uniformAmount;
+
+    // Cells whose GROUND is at or below this world Y are skipped by uniformAmount — they are
+    // under the ocean, and a sheet of dynamic water on the sea floor is both invisible and a
+    // permanent "the grid has content" latch that would never let the simulation park again.
+    // (The archived snowMeltToWaterCS had the same gate hardcoded as `terrainHeight <= 0`.)
+    float uniformMinTerrainY;
+    float3 padding1;
 };
 // Constant buffer for water rendering parameters
 CBUFFER(WaterRenderParams, CBSLOT_RENDERER_WATER)
