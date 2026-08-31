@@ -580,6 +580,14 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 			if (input.GetPos3D().y < ground_height - allowance)
 				discard;
 		}
+
+		// MODIFY (socrep): the plinth is POURED over time, not stamped in whole. userdata.z is
+		// the world height the pour has reached; everything above it does not exist yet.
+		// EXACTLY 0 means "not growing / finished" — a legacy foundation (and every restored
+		// one) leaves the slot zeroed, and a real cut plane at world y == 0 does not occur.
+		const float pour_height = asfloat(material.userdata.z);
+		if (pour_height != 0.0f && input.GetPos3D().y > pour_height)
+			discard;
 	}
 
 	// MODIFY (socrep): CONSTRUCTION CUT — the building is going up, so this material only exists
@@ -1180,9 +1188,17 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 	// GUARD: `is_frontface` is a parameter of the NON-prepass entry point only (see the
 	// `#ifdef PREPASS` split at the top of this file) — the prepass variants take no
 	// SV_IsFrontFace, and they shade nothing anyway, so there is nothing to dim there.
+	// MODIFY (socrep): same treatment for MATERIAL_USERDATA_CLIP_BELOW_TERRAIN — a building
+	// foundation poured bottom-up (BuildingEditor::BeginGroundworkJob) is cut by the SAME kind of
+	// moving horizontal plane (userdata.z, see the CLIP_BELOW_TERRAIN branch above), and while it
+	// is still pouring the open top exposes the inside of its single-skinned side walls exactly
+	// like an in-progress building does. The CPU only flips the mesh double-sided for the duration
+	// of the pour (SetFoundationDoubleSided) and back off once finished, so a completed plinth
+	// never rasterizes a back face here regardless of this branch.
 #ifndef PREPASS
 	[branch]
-	if (material.userdata.x == MATERIAL_USERDATA_CONSTRUCTION_CUT && !is_frontface)
+	if ((material.userdata.x == MATERIAL_USERDATA_CONSTRUCTION_CUT ||
+	     material.userdata.x == MATERIAL_USERDATA_CLIP_BELOW_TERRAIN) && !is_frontface)
 	{
 		color.rgb *= (half)0.35;   // interior dim factor
 	}

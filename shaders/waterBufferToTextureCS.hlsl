@@ -84,6 +84,34 @@ void main(uint3 DTid : SV_DispatchThreadID)
     // CONTRACT: the 4-neighbourhood used here must match the dilation in waterSurfaceVS
     // (`neighborDepthMax`), otherwise a vertex would carry an extrapolated level while
     // its triangle is culled (or the reverse).
+    //
+    // ---------------------------------------------------------------------------------
+    // CLAMPED to the donor's own DEPTH (the "terraces on a slope" fix)
+    // ---------------------------------------------------------------------------------
+    // A purely horizontal continuation is right for a LAKE (a level water table meeting a
+    // bank) and badly wrong for a THIN FILM RUNNING DOWN A SLOPE, which is what a river or
+    // a spreading flood actually is. A film cell holds ~centimetres: its level is basically
+    // its own ground. The dry cell below it on the slope used to inherit that level
+    // unchanged, so with 4 m cells and a 8 m drop the quad between them was a HORIZONTAL
+    // shelf hanging metres above the ground. Consequences, all visible at once:
+    //   * the outer (downhill) corner reads as DEEP water — dark, opaque, "deep colour
+    //     sticking out" — because ppDepth there is the whole terrain drop;
+    //   * the foam band, which keys on shallow ppDepth, ends up INSIDE the patch instead of
+    //     along its edge;
+    //   * the surface becomes a staircase of horizontal shelves — "the water flows in steps".
+    //
+    // The fix is one min(): continue the neighbour's surface, but never let the extrapolated
+    // column be deeper than the DONOR's column. Equivalently, sit the donor's depth on
+    // whichever of the two grounds is LOWER:
+    //     level = min(terrain_neighbour, terrain_me) - OFFSET + depth_neighbour
+    //   - dry cell UPHILL of a lake: my ground is higher  -> min() picks the donor's ground
+    //     -> the level continues HORIZONTALLY, exactly as before, and the per-pixel shoreline
+    //        still cuts it where it meets the bank (the old ramp artifact stays fixed);
+    //   - dry cell DOWNHILL of a film: my ground is lower -> the surface FOLLOWS the ground
+    //     one cell further at the film's own depth: no shelf, no fake deep corner, foam back
+    //     on the outside;
+    //   - lake spilling over a cliff lip: instead of a block as deep as the cliff is tall,
+    //     one cell of skirt as deep as the lake edge — which is what a lip looks like.
     [branch]
     if (waterDepth <= 0.0)
     {
@@ -93,26 +121,30 @@ void main(uint3 DTid : SV_DispatchThreadID)
         if (DTid.x + 1 < params.gridWidth)
         {
             uint n = bufferIndex + 1;
-            if (waterBuffer[n].waterHeight > 0.0)
-                extrapolated = max(extrapolated, terrainHeights[n] - VISUAL_TERRAIN_OFFSET + waterBuffer[n].waterHeight);
+            float dn = waterBuffer[n].waterHeight;
+            if (dn > 0.0)
+                extrapolated = max(extrapolated, min(terrainHeights[n], terrainHeight) - VISUAL_TERRAIN_OFFSET + dn);
         }
         if (DTid.x > 0)
         {
             uint n = bufferIndex - 1;
-            if (waterBuffer[n].waterHeight > 0.0)
-                extrapolated = max(extrapolated, terrainHeights[n] - VISUAL_TERRAIN_OFFSET + waterBuffer[n].waterHeight);
+            float dn = waterBuffer[n].waterHeight;
+            if (dn > 0.0)
+                extrapolated = max(extrapolated, min(terrainHeights[n], terrainHeight) - VISUAL_TERRAIN_OFFSET + dn);
         }
         if (DTid.y + 1 < params.gridHeight)
         {
             uint n = bufferIndex + params.gridWidth;
-            if (waterBuffer[n].waterHeight > 0.0)
-                extrapolated = max(extrapolated, terrainHeights[n] - VISUAL_TERRAIN_OFFSET + waterBuffer[n].waterHeight);
+            float dn = waterBuffer[n].waterHeight;
+            if (dn > 0.0)
+                extrapolated = max(extrapolated, min(terrainHeights[n], terrainHeight) - VISUAL_TERRAIN_OFFSET + dn);
         }
         if (DTid.y > 0)
         {
             uint n = bufferIndex - params.gridWidth;
-            if (waterBuffer[n].waterHeight > 0.0)
-                extrapolated = max(extrapolated, terrainHeights[n] - VISUAL_TERRAIN_OFFSET + waterBuffer[n].waterHeight);
+            float dn = waterBuffer[n].waterHeight;
+            if (dn > 0.0)
+                extrapolated = max(extrapolated, min(terrainHeights[n], terrainHeight) - VISUAL_TERRAIN_OFFSET + dn);
         }
 
         // No wet neighbour → nothing is drawn here anyway (the VS culls the vertex to the

@@ -26,6 +26,85 @@
 #define WATER_RENDER_TILE_CELLS 64
 #endif
 
+// ---------------------------------------------------------------------------------------
+// STATUS BUFFER LAYOUT (the raw UAV bound as u1 of waterSimulationCS)
+// ---------------------------------------------------------------------------------------
+// One buffer carries everything the CPU needs to know about a frame of simulation, and it
+// travels back through ONE readback ring (kStatusRing deep) so nothing ever stalls:
+//
+//   dword 0                       any-water flag (bit0) — the dry-out detector
+//   dword 1 .. (1+maskDwords-1)   render-tile occupancy bitmask (one bit per tile)
+//   after the mask                LIVE SIMULATION COUNTERS (the water profiler panel)
+//
+// The counters were APPENDED AFTER the mask rather than inserted before it on purpose: the
+// mask keeps the dword it always had, so a stale waterSimulationCS.cso (engine shaders not
+// recompiled yet) still writes occupancy where the CPU reads it. The failure mode is then
+// "the profiler shows zeros", not "the tile cull reads the wrong bits and the water becomes
+// invisible". The counter base depends on the grid size, so BOTH sides compute it with
+// WATER_STATUS_COUNTER_BASE — never with a literal.
+//
+// The counters are wave-reduced in the sim CS (one atomic per wave, not per cell), so they
+// cost a handful of lane ops next to the ~70 structured-buffer loads a wet cell already
+// pays for its two 8-neighbour loops. That is why they are ALWAYS on: gating them would
+// need a push-constant bit the 48-byte budget of WaterSimulationPushConstants has no room
+// for, and would buy nothing measurable.
+// ---------------------------------------------------------------------------------------
+#define WATER_STATUS_ANYWATER      0   // bit0: at least one cell above WATER_WET_EPSILON
+#define WATER_STATUS_TILEMASK      1   // first dword of the render-tile occupancy bitmask
+
+// Tiles per axis and the dword count of the bitmask, from the grid dimensions.
+#define WATER_STATUS_TILES_X(gw)      (((gw) + WATER_RENDER_TILE_CELLS - 1u) / WATER_RENDER_TILE_CELLS)
+#define WATER_STATUS_TILES_Z(gh)      (((gh) + WATER_RENDER_TILE_CELLS - 1u) / WATER_RENDER_TILE_CELLS)
+#define WATER_STATUS_MASK_DWORDS(gw, gh) \
+    ((WATER_STATUS_TILES_X(gw) * WATER_STATUS_TILES_Z(gh) + 31u) / 32u)
+// First dword of the counter block for a grid of (gw x gh) cells.
+#define WATER_STATUS_COUNTER_BASE(gw, gh) \
+    (WATER_STATUS_TILEMASK + WATER_STATUS_MASK_DWORDS(gw, gh))
+
+// Counter slots, RELATIVE to a bank (see below).
+#define WATER_CNT_WET_CELLS      0   // cells holding water at all (> WATER_WET_EPSILON)
+#define WATER_CNT_FLOW_CELLS     1   // cells above minWaterDepth = cells that RUN the solver
+#define WATER_CNT_MOVING_CELLS   2   // wet cells with |velocity| above WATER_MOVING_EPSILON
+#define WATER_CNT_FROZEN_CELLS   3   // wet cells with freeze > 0.5 (locked ice)
+#define WATER_CNT_DEPTH_CM_SUM   4   // sum of the water column over wet cells, in CENTIMETRES
+#define WATER_CNT_MAX_DEPTH_MM   5   // deepest cell, in MILLIMETRES (InterlockedMax)
+// Fastest cell of the frame, as |velocity| * 1000 (InterlockedMax). Added because the RENDER
+// side now keys the flow ripples on this very quantity (waterFlowStillSpeed/FullSpeed in
+// ShaderInterop_WaterRendering.h) and there was no way to see it: the velocity written by
+// waterSimulationCS STEP 5 is "net outflow of one step, x10", not metres per second, so its
+// useful range depends on dt, the time scale and the terrain slope and cannot be guessed.
+// This is the number to read off the SIM PROFILER and set those two thresholds from.
+#define WATER_CNT_MAX_VEL_MILLI  6
+// Sum of |velocity| x1000 over WET cells, so the CPU can report a MEAN alongside the maximum.
+// The max alone turned out to be a poor tuning reference: it is owned by the handful of cells
+// directly under a strong source, where the solver's 0.125*depth outflow clamp puts the
+// velocity two orders of magnitude above anything the rest of the body sees. The ripple
+// thresholds have to be set against what the BULK of the water is doing, i.e. the mean.
+#define WATER_CNT_VEL_SUM_MILLI  7
+#define WATER_CNT_SLOTS          8
+
+// BANKING. Even wave-reduced, a flooded 1024^2 grid still issues one atomic per wave per
+// counter — ~32k waves x 6 counters, ALL of them hitting the same six dwords, i.e. the same
+// cache line, i.e. fully serialised in the L2. That is hundreds of microseconds of pure
+// diagnostics. Each group therefore picks one of WATER_STATUS_COUNTER_BANKS replicas by its
+// group id and the CPU sums (or maxes) the banks after the readback: same numbers, ~16x less
+// same-address contention, 16 x 6 x 4 = 384 B of buffer. Bank-major layout:
+//     counterBase + bank * WATER_CNT_SLOTS + slot
+#define WATER_STATUS_COUNTER_BANKS  16
+#define WATER_STATUS_COUNTER_DWORDS (WATER_STATUS_COUNTER_BANKS * WATER_CNT_SLOTS)
+
+// Threshold a cell must exceed to be counted "wet" by the detector/counters/tile mask.
+// Deliberately BELOW the render PS's dry-cell discard, so a cell counted wet here is at
+// worst invisible — the flag can never read 0 while water is still on screen.
+#define WATER_WET_EPSILON     0.0005f
+// |velocity| (the true magnitude, not |vx|+|vz|) above which a wet cell counts as "moving"
+// (profiler only). Lowered 0.01 -> 0.001 and moved onto length() when the RENDERER started
+// keying its flow ripples on the same quantity: velocity here is the net outflow of ONE step
+// times 10, so a gentle river only reaches a few thousandths and the old threshold reported
+// "moving 0" for water that was visibly running. It now means roughly "cells that get flow
+// ripples at the shipped waterFlowStillSpeed", which is what makes the counter worth reading.
+#define WATER_MOVING_EPSILON  0.001f
+
 // Water cell data structure (GPU buffer)
 struct WaterCell
 {
@@ -50,7 +129,23 @@ struct WaterSimulationPushConstants
     float gravity;         // Gravity constant (9.81)
     float damping;         // Flow damping factor (0-1)
     float minWaterDepth;   // Minimum depth to simulate
-    uint frameCount;       // Frame counter for time-based effects
+    // COHESION HEAD, metres. Took over the slot of `frameCount`, which no shader had ever read
+    // (the 48-byte push-constant budget is full — 12 slots, all of them now live).
+    //
+    // A penalty added to the surface level of a DRY neighbour when the solver CHOOSES where to
+    // send water. It does not enter the flow equation at all, only the steepest-descent
+    // selection, so it can never invent pressure or break mass conservation.
+    //
+    // Why it exists: at these cell sizes (16 m on a 1024 grid over a 4 km map) plain steepest
+    // descent prefers flat DRY ground over a neighbouring channel, because a dry cell's surface
+    // IS its terrain while a wet one's is terrain + depth. Real water does the opposite — it
+    // follows the wet path — so a river spread into a field of unconnected puddles instead of
+    // cutting one bed. With the penalty a dry cell only wins if it is lower than the wet
+    // candidate by MORE than this head, which reads exactly as a bank height: an existing
+    // channel keeps the flow until it is `cohesionHead` deep and then spills, while a genuine
+    // drop (a cliff, a gully) still takes the water at once.
+    // 0 = the old behaviour (dry and wet neighbours compete on raw level).
+    float cohesionHead;
 
     float flowSpeed;       // Flow speed multiplier
     float evaporationRate; // Water evaporation per second

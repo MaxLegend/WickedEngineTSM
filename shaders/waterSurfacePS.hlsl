@@ -3,6 +3,7 @@
 #include "globals.hlsli"
 #include "waterSurfaceHF.hlsli"
 #include "waterWavesHF.hlsli"
+#include "waterFlowWavesHF.hlsli"
 #include "waterReflectionHF.hlsli"
 #include "lightingHF.hlsli"
 #include "iceSurfaceHF.hlsli"
@@ -24,6 +25,16 @@ static const float    WTR_SPEED  = 0.7;
 static const float    WTR_FREQ   = 0.35;
 static const float    WTR_PI     = 3.141592653;
 
+// Base ripple amplitude the CB's waterFlowWaveStrength multiplies, in metres of wave height.
+// Kept as a constant rather than exposed directly so the slider reads as a 0..2 "intensity"
+// instead of a metre value whose useful range nobody can guess. Only the finite-difference
+// NORMAL is built from it — the surface geometry is the simulation's, never displaced.
+static const float    WTR_FLOW_BASE_AMPLITUDE = 0.45;
+// How much of the grid normal the wave normal is allowed to replace. The legacy chain used
+// 0.5; the flow field already scales its own amplitude by how much the water is moving, so it
+// can be blended harder without turning a still lake into chop.
+static const float    WTR_FLOW_NORMAL_BLEND   = 0.60;
+
 WaterWaveParams FreshWaveParams(float pixelWorld, float2 warpOffset)
 {
     WaterWaveParams p;
@@ -43,7 +54,7 @@ WaterWaveParams FreshWaveParams(float pixelWorld, float2 warpOffset)
 // =============================================================================
 // LIQUID WATER SHADING — returns pre-fog (rgb, alpha). Caller applies fog once.
 // =============================================================================
-float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
+float4 ComputeWaterSurface(WaterPSInput input, float ppDepth, float2 flowVel)
 {
     float2 pixelUV = input.uv;
     float  edgeBlend = smoothstep(0.0, 1.0, saturate(ppDepth / 0.2));
@@ -71,31 +82,85 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
     float3 moonDir   = (float3)GetMoonDirection();
     float3 moonColor = (float3)GetMoonColor();
 
-    // ── Seascape normal with distance LOD ────────────────────────────────────
-    // Per-octave LOD replaces the old whole-normal distance fade — see the long note in
-    // oceanCDLOD_PS. pixelWorld and the warp offset are per-pixel and taken in uniform flow.
+    // ── Surface normal ───────────────────────────────────────────────────────
+    // Two mutually exclusive wave systems, picked by waterFlowWaveMode (a CB value, so the
+    // branch is uniform across the draw and only one path is ever executed):
+    //   1 = FLOW-DRIVEN ripples built from the simulation's own per-cell velocity. This is
+    //       the default and the reason this block was rewritten — see waterFlowWavesHF.hlsli.
+    //   0 = the legacy Seascape octave chain shared with the ocean, kept only so the two can
+    //       be compared side by side from the WATER panel.
+    // pixelWorld and the warp offset are per-pixel and must be taken in UNIFORM flow.
     const float  pixelWorld = WaterWavePixelFootprint(input.worldPos);
     const float  waveTime   = 1.0 + time * WTR_SPEED;
-
-    // Whole-chain wave LOD, same rule as the ocean (see the long note in oceanCDLOD_PS): past
-    // waterWaveFadeFootprint metres per pixel no octave of the chain is representable, so the
-    // surface falls back to the interpolated grid normal and the three WaterWaveHeight
-    // evaluations are skipped outright. Lakes are usually near, so this normally stays at 1 —
-    // it is the flooded-valley / long-river case that used to pay for invisible detail.
-    const float  waveDetail = WaterWaveDetailLOD(pixelWorld, waterWaveFadeFootprint);
     const float3 gridN      = normalize(input.normal);
-    float  waveH0 = 0.0; // centre wave height, reused by the foam block (see WaterWaveNormal)
-    float3 N      = gridN;
+
+    float  waveH0     = 0.0; // centre wave height, reused by the foam crest pulse below
+    float  waveCrestH = max(WTR_HEIGHT * 0.6, 0.01); // height at which the crest pulse saturates
+    float3 N          = gridN;
+
     [branch]
-    if (waveDetail > 0.001)
+    if (waterFlowWaveMode != 0)
     {
-        const float2 waveWarp = WaterWaveWarp(input.worldPos.xz, waterWaveWarpAmount,
-                                              waterWaveWarpFrequency, pixelWorld);
-        const WaterWaveParams waveParams = FreshWaveParams(pixelWorld, waveWarp);
-        const float  seaEps = max(0.05, pixelWorld * 1.5);
-        const float3 waveN  = WaterWaveNormal(input.worldPos.xz, waveTime, seaEps, waveParams, waveH0);
-        N       = normalize(lerp(gridN, waveN, 0.5 * edgeBlend * waveDetail));
-        waveH0 *= waveDetail; // foam crest pulse must fade with the waves that drive it
+        // ── FLOW-DRIVEN ──────────────────────────────────────────────────────
+        // The still/moving split. `flowVel` is the bilinearly interpolated per-cell velocity
+        // of the shallow-water solver; a cell whose 8 neighbours sit at the same water level
+        // produces no net outflow, so its velocity decays toward zero and this lands on 0 —
+        // which is exactly the "lake ⇒ level mirror" case. The ramp is a smoothstep, not a
+        // test, so a settling pond calms down over a second instead of snapping flat.
+        const float  flowSpeed  = length(flowVel);
+        const float  fullSpeed  = max(waterFlowFullSpeed, waterFlowStillSpeed + 1e-4);
+        const float  flowAmount = smoothstep(waterFlowStillSpeed, fullSpeed, flowSpeed);
+        const float2 flowDir    = (flowSpeed > 1e-6) ? (flowVel / flowSpeed) : float2(0.0, 1.0);
+
+        // LOD from the RIPPLE's own feature size, not the ocean's swell footprint — the
+        // ripples are the only readable evidence that the water is moving.
+        const float flowLod = WaterFlowWaveDetailLOD(pixelWorld, waterFlowWaveScale);
+
+        const float amp = WTR_FLOW_BASE_AMPLITUDE * max(waterFlowWaveStrength, 0.0);
+        waveCrestH = max(amp * 0.6, 0.01);
+
+        [branch]
+        if (flowLod > 0.001 && amp > 1e-5)
+        {
+            WaterFlowWaveParams fp;
+            fp.dir            = flowDir;
+            fp.amount         = flowAmount;
+            fp.scale          = max(waterFlowWaveScale, 0.01);
+            fp.amplitude      = amp;
+            fp.stillAmp       = amp * saturate(waterFlowStillAmount);
+            // Ripple FEATURES travelled per cycle, uniform for the whole draw. Deliberately not
+            // a function of flowSpeed — see note 3 in waterFlowWavesHF.hlsli for the fold that
+            // caused ("ripples build up distortion, then snap back").
+            fp.travelFeatures = waterFlowTravel;
+            fp.time           = time;
+
+            const float  flowEps = max(0.05, pixelWorld * 1.5);
+            const float3 flowN   = WaterFlowWaveNormal(input.worldPos.xz, flowEps, fp, waveH0);
+            N       = normalize(lerp(gridN, flowN, WTR_FLOW_NORMAL_BLEND * edgeBlend * flowLod));
+            // Crest foam must fade with the waves that drive it AND must not appear on still
+            // water at all — waveH0 already carries flowAmount through fp.amplitude.
+            waveH0 *= flowLod;
+        }
+    }
+    else
+    {
+        // ── LEGACY SEASCAPE (A/B only) ───────────────────────────────────────
+        // Per-octave LOD replaces the old whole-normal distance fade — see the long note in
+        // oceanCDLOD_PS. Past waterWaveFadeFootprint metres per pixel no octave of the chain
+        // is representable, so the surface falls back to the interpolated grid normal and the
+        // three WaterWaveHeight evaluations are skipped outright.
+        const float waveDetail = WaterWaveDetailLOD(pixelWorld, waterWaveFadeFootprint);
+        [branch]
+        if (waveDetail > 0.001)
+        {
+            const float2 waveWarp = WaterWaveWarp(input.worldPos.xz, waterWaveWarpAmount,
+                                                  waterWaveWarpFrequency, pixelWorld);
+            const WaterWaveParams waveParams = FreshWaveParams(pixelWorld, waveWarp);
+            const float  seaEps = max(0.05, pixelWorld * 1.5);
+            const float3 waveN  = WaterWaveNormal(input.worldPos.xz, waveTime, seaEps, waveParams, waveH0);
+            N       = normalize(lerp(gridN, waveN, 0.5 * edgeBlend * waveDetail));
+            waveH0 *= waveDetail; // foam crest pulse must fade with the waves that drive it
+        }
     }
 
     // ── Ambient ───────────────────────────────────────────────────────────────
@@ -278,7 +343,9 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
 
     // ── Shore foam — осветляет мелководные края ──────────────────────────────
     // PERF: two FBM evaluations (5 gradient-noise taps, each 4 sin-hashes) for a detail that is
-    // sub-pixel past a couple of hundred metres — gated on view distance the same way SSR is.
+    // sub-pixel past a couple of hundred metres — gated by BOTH a view-distance cost gate and a
+    // screen-footprint correctness gate (see foamNoiseLod below; the footprint one is what
+    // removes the crawling speckle on distant shallow water).
     // The crest pulse now reuses waveH0 from WaterWaveNormal instead of running a FOURTH octave
     // chain for the same value.
     static const float SHORE_FADE_WIDTH = 0.5; // м — плавный вход у берега
@@ -297,18 +364,33 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
     const float foamThr        = clamp(depthPerPixel * kFoamMinPixels,
                                        foamThreshold, foamThreshold * 6.0);
     float foamDepthFade = saturate(1.0 - ppDepth / max(foamThr, 0.001));
-    // The distance gate now only drops the two FBM evaluations (a sub-pixel detail), NOT the
-    // foam itself: past it the band becomes a clean, even rim instead of vanishing.
+    // The distance gate only drops the two FBM evaluations (a sub-pixel detail), NOT the foam
+    // itself: past it the band becomes a clean, even rim instead of vanishing. It is a COST
+    // gate — the correctness gate is the footprint one below.
     const float foamDistFade = (waterFoamFadeDistance > 0.0)
         ? 1.0 - smoothstep(waterFoamFadeDistance * 0.75, waterFoamFadeDistance, dist)
         : 1.0;
+    // ── FOAM NOISE LOD — the honest Nyquist gate, by SCREEN FOOTPRINT ────────────────────
+    // The two FBM chains bottom out at ~1.1 m features (0.45 /m base, 2 octaves) and they
+    // SCROLL, so once a feature is finer than a couple of pixels the result is not "fine foam",
+    // it is crawling speckle — which is exactly what distant shallow water was showing. View
+    // distance cannot express that limit: at a city-builder camera the surface is seen at a
+    // grazing angle, and one pixel covers a metre of water long before the 300 m distance gate
+    // fires (the same reason the wave chain is footprint-gated and not distance-gated).
+    // pixelWorld is the real per-pixel world extent, taken in uniform flow at the top of this
+    // function. Fades into the SAME flat rim the far field already used, so the shoreline
+    // outline is unchanged — only the sub-pixel detail on top of it goes away.
+    const float kFoamFinestFeature = 1.1;   // metres, finest octave of the chains below
+    const float foamNoiseLod = 1.0 - smoothstep(kFoamFinestFeature * 0.30,
+                                                kFoamFinestFeature * 0.75, pixelWorld);
+    const float foamDetail = min(foamDistFade, foamNoiseLod);
     float foamAmt = 0.0;
     [branch]
     if (foamDepthFade > 0.001 && foamIntensity > 0.001)
     {
         float foamNoise = 0.80;   // flat rim — what the far field uses
         [branch]
-        if (foamDistFade > 0.001)
+        if (foamDetail > 0.001)
         {
             float2 worldXZ = input.worldPos.xz;
             float  ft      = time * 0.35;
@@ -316,9 +398,15 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth)
             float  noiseB  = fbm(worldXZ * 0.45 + float2(-ft * 0.70, ft * 0.30), 2);
             // Lerp toward the flat rim as the noise goes sub-pixel, so the transition into the
             // far-field look is a fade of DETAIL, not a fade of the foam.
-            foamNoise = lerp(0.80, saturate(noiseA * 0.55 + noiseB * 0.45 + 0.25), foamDistFade);
+            foamNoise = lerp(0.80, saturate(noiseA * 0.55 + noiseB * 0.45 + 0.25), foamDetail);
         }
-        float  wavePulse = smoothstep(0.0, WTR_HEIGHT * 0.6, waveH0) * foamDistFade;
+        // Crest pulse reference follows whichever wave system produced waveH0 (waveCrestH is
+        // set by the normal block above): the flow ripples have their own amplitude, and
+        // keying the pulse to the Seascape's WTR_HEIGHT would make foam appear or vanish
+        // purely because the wave mode changed.
+        // The crest pulse is a per-pixel wave height, so it aliases on the same terms as the
+        // noise — it rides foamDetail, not the distance gate alone.
+        float  wavePulse = smoothstep(0.0, waveCrestH, waveH0) * foamDetail;
         float  edgeSharp = smoothstep(0.0, 0.7, foamDepthFade)
                          * (1.0 + input.depthGradient * 2.0);
         foamAmt = saturate((foamNoise * 0.65 + wavePulse * 0.35) * edgeSharp) * foamIntensity;
@@ -479,6 +567,26 @@ float4 main(WaterPSInput input) : SV_TARGET
     // it for its crack LOD, and derivatives inside a divergent branch are undefined.
     const float icePixelWorld = WaterWavePixelFootprint(input.worldPos);
 
+    // Per-cell FLOW VELOCITY (world XZ) — written by waterBufferToTextureCS from
+    // WaterCell::velocityX/Z. This is what drives the ripples: the surface only waves where
+    // the simulation is actually moving water from one cell to the next.
+    const float2 flowVel = float2((float)flow.z, (float)flow.w);
+
+    // ── DEBUG OVERLAY (waterFlowWaveMode == 2) ───────────────────────────────
+    // R = flow activity after the still/moving ramp, G/B = the flow direction. A still lake
+    // reads as flat teal (R=0), a river as a red-shifted field whose G/B tint rotates with
+    // the current. This is the direct way to check the "8 level neighbours ⇒ static" rule
+    // without reading the log: colour the surface by the very value that gates the ripples.
+    [branch]
+    if (waterFlowWaveMode == 2)
+    {
+        const float  dbgSpeed = length(flowVel);
+        const float  dbgFull  = max(waterFlowFullSpeed, waterFlowStillSpeed + 1e-4);
+        const float  dbgAmt   = smoothstep(waterFlowStillSpeed, dbgFull, dbgSpeed);
+        const float2 dbgDir   = (dbgSpeed > 1e-6) ? (flowVel / dbgSpeed) : float2(0.0, 0.0);
+        return float4(dbgAmt, dbgDir.x * 0.5 + 0.5, dbgDir.y * 0.5 + 0.5, 1.0);
+    }
+
     [branch]
     if (freeze >= 0.999)
     {
@@ -488,7 +596,7 @@ float4 main(WaterPSInput input) : SV_TARGET
     }
     else
     {
-        surf = ComputeWaterSurface(input, ppDepth);             // liquid
+        surf = ComputeWaterSurface(input, ppDepth, flowVel);    // liquid
         [branch]
         if (freeze > 0.001)
         {

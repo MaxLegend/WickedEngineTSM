@@ -136,8 +136,43 @@ CBUFFER(WaterSurfaceParams, CBSLOT_RENDERER_WATER_SURFACE)
     // is a shoreline, not a hard cut.
     float waterMinDrawDepth;        // metres; 0 = draw everything (old behaviour)
     float waterDrawFadeBand;        // metres above the threshold that alpha ramps over
-    float waterSurfacePad3;
+
+    // --- FLOW-DRIVEN RIPPLES (waterFlowWavesHF.hlsli) --------------------------------------
+    // The dynamic water used to be shaded with the ocean's Seascape octave chain, a field of
+    // world position and time that knows nothing about the simulation: a lake and a river got
+    // the same open-sea chop and the direction the water actually runs was invisible. These
+    // drive a wave field built from the SIMULATION's per-cell velocity (flow texture .zw), so
+    // ripples only exist where water is moving from one cell to the next, and they travel
+    // along that movement. A cell in equilibrium (level neighbours ⇒ no net outflow ⇒ velocity
+    // decays to ~0) keeps only the still swell, i.e. a level mirror.
+    //
+    // mode: 0 = LEGACY Seascape chain (the ocean look, kept for A/B), 1 = flow-driven,
+    //       2 = DEBUG overlay (R = flow activity, GB = flow direction).
+    int   waterFlowWaveMode;
+    float waterFlowWaveStrength;    // ripple intensity multiplier; 0 = no ripples at all
+    float waterFlowWaveScale;       // ripple features per metre (0.35 ≈ 3 m features)
+    // Downstream travel per ping-pong cycle, in RIPPLE FEATURES (dimensionless, hard-capped at
+    // 1.5 in the shader). It is NOT a speed and must NOT be made per-pixel: a travel derived
+    // from the simulation velocity folds the sampling map, which showed up as ripples building
+    // up more and more distortion and then snapping back to flat noise every cycle. Apparent
+    // crawl = travelFeatures / rippleScale / WATER_FLOW_CYCLE_SECONDS metres per second.
+    float waterFlowTravel;
+
+    // The still/moving split, in SIMULATION velocity units (WaterCell::velocityX/Z, i.e. the
+    // net outflow of one step scaled by 10 — see waterSimulationCS STEP 5, not m/s). At or
+    // below stillSpeed the surface is fully still; at fullSpeed the ripples are at full
+    // strength; in between it is a smoothstep, so a settling pond calms down instead of
+    // snapping flat. The SIM PROFILER's "max vel" readout is the number to set these from.
+    float waterFlowStillSpeed;
+    float waterFlowFullSpeed;
+    // Amplitude of the calm large-scale swell that EVERY pixel gets, moving or not, as a
+    // fraction of the ripple amplitude. This is what a lake looks like: 0 = a perfect mirror.
+    float waterFlowStillAmount;
+    // Keep the struct a whole number of 16-byte rows — the CB is created with
+    // sizeof(WaterSurfaceParams) and a partial trailing row is a portability trap.
     float waterSurfacePad4;
+    float waterSurfacePad5;
+    float waterSurfacePad6;
 };
 // Push constants for water surface rendering
 // struct WaterSurfacePushConstants

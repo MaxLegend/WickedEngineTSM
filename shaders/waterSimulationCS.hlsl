@@ -91,6 +91,40 @@ float GetTerrainHeightAt(int x, int z)
     return terrainHeights[idx];
 }
 
+// =============================================================================
+// COHESION — "water follows water" (see push.cohesionHead in ShaderInterop_Water.h)
+// -----------------------------------------------------------------------------
+// The level a cell is judged by when the solver CHOOSES where water goes. It is the real
+// surface level plus a penalty for being DRY, and it is used ONLY for selection — every flow
+// magnitude below is still computed from the true levels, so nothing is added to or removed
+// from the water column by this.
+//
+// Without it, steepest descent compares a dry cell's TERRAIN against a wet cell's
+// TERRAIN + DEPTH, so on flat ground the dry cell always wins and a stream spreads sideways
+// into disconnected puddles instead of deepening the channel it already has. With it, a dry
+// cell must be lower than the best wet candidate by more than cohesionHead to take the water:
+// the flow stays in the wet path until that path is cohesionHead deep (then it spills, exactly
+// as a channel overtops its bank), while a real drop still wins immediately.
+//
+// CONTRACT: this function must be used at EVERY selection site — the outflow search in STEP 1
+// and BOTH re-derivations of a neighbour's decision in STEP 2. The inflow pass reconstructs
+// what its neighbour decided; if the two disagree about which cells are eligible, water is
+// created or destroyed.
+// -----------------------------------------------------------------------------
+// A cell holding less than this is "dry" for cohesion purposes. Matched to WATER_WET_EPSILON
+// (0.5 mm) so a cell the occupancy mask already counts as wet counts as wet here too.
+static const float COHESION_WET_EPSILON = WATER_WET_EPSILON;
+
+float SelectionLevel(float terrainH, float waterH)
+{
+    return terrainH + waterH + ((waterH > COHESION_WET_EPSILON) ? 0.0f : push.cohesionHead);
+}
+
+float SelectionLevelAt(int idx, float waterH)
+{
+    return SelectionLevel(terrainHeights[idx], waterH);
+}
+
 // Calculate how much water flows from source cell to a neighbor at given offset
 // Returns positive value = water flows OUT from source
 // MODIFIED: Now uses terrain height from separate buffer
@@ -142,8 +176,9 @@ float CalculateFlowToNeighbor(
 }
 
 // Main compute shader entry point
+// Gid is used only by the live counter block at the very bottom (bank selection).
 [numthreads(8, 8, 1)]
-void main(uint3 DTid : SV_DispatchThreadID)
+void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID)
 {
     const int x = (int)DTid.x;
     const int z = (int)DTid.y;
@@ -174,7 +209,9 @@ void main(uint3 DTid : SV_DispatchThreadID)
 
     if (myCell.waterHeight > push.minWaterDepth)
     {
-        // Find lowest neighbor (Steepest Descent Logic)
+        // Find lowest neighbor (Steepest Descent Logic) — on SELECTION levels, so a dry
+        // neighbour has to beat the wet ones by push.cohesionHead to be picked. The source cell
+        // is wet by the guard above, so its own selection level is just myLevel.
         float minNeighborLevel = myLevel;
         [unroll]
         for (int dir = 0; dir < 8; ++dir)
@@ -184,9 +221,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
             if (neighborIdx >= 0)
             {
                 WaterCell n = waterPrevious[neighborIdx];
-                float nTerrain = GetTerrainHeight(neighborIdx);  // FIXED
-                float nLevel = nTerrain + n.waterHeight;
-                if (nLevel < minNeighborLevel) minNeighborLevel = nLevel;
+                float nSel = SelectionLevelAt(neighborIdx, n.waterHeight);
+                if (nSel < minNeighborLevel) minNeighborLevel = nSel;
             }
         }
 
@@ -200,7 +236,9 @@ void main(uint3 DTid : SV_DispatchThreadID)
             {
                 WaterCell neighbor = waterPrevious[neighborIdx];
                 float neighborTerrain = GetTerrainHeight(neighborIdx);  // FIXED
-                float neighborLevel = neighborTerrain + neighbor.waterHeight;
+                // SELECTION level for the eligibility test; the flow magnitude below still uses
+                // the TRUE levels inside CalculateFlowToNeighbor.
+                float neighborLevel = SelectionLevel(neighborTerrain, neighbor.waterHeight);
 
                 // Flow condition: Must be lowest neighbor OR have strong inertia pushing it there.
                 if (neighborLevel <= minNeighborLevel + 0.0001f)
@@ -254,7 +292,9 @@ void main(uint3 DTid : SV_DispatchThreadID)
 
             if (neighbor.waterHeight > push.minWaterDepth)
             {
-                // Neighbor Steepest Descent Check
+                // Neighbor Steepest Descent Check — must mirror STEP 1 EXACTLY, cohesion
+                // included: this pass re-derives the decision the neighbour made about me, and
+                // if the two passes disagree on eligibility water is created or lost.
                 float neighborMinLevel = neighborTerrain + neighbor.waterHeight;
                 [unroll]
                 for (int checkDir = 0; checkDir < 8; ++checkDir)
@@ -264,13 +304,16 @@ void main(uint3 DTid : SV_DispatchThreadID)
                     if (nnIdx >= 0)
                     {
                         WaterCell nn = waterPrevious[nnIdx];
-                        float nnTerrain = GetTerrainHeight(nnIdx);  // FIXED
-                        float nnLevel = nnTerrain + nn.waterHeight;
-                        if (nnLevel < neighborMinLevel) neighborMinLevel = nnLevel;
+                        float nnSel = SelectionLevelAt(nnIdx, nn.waterHeight);
+                        if (nnSel < neighborMinLevel) neighborMinLevel = nnSel;
                     }
                 }
 
-                if (myLevel > neighborMinLevel + 0.0001f) continue;
+                // MY selection level, not my raw one: while I am still dry I carry the same
+                // cohesion penalty every other candidate carries, which is precisely what makes
+                // the neighbour keep its water in the wet channel instead of handing it to me.
+                const float mySelLevel = SelectionLevel(myTerrain, myCell.waterHeight);
+                if (mySelLevel > neighborMinLevel + 0.0001f) continue;
 
                 // Pass REVERSE direction (neighbor to me) for inertia calculation
                 // FIXED: Pass terrain heights as separate parameters
@@ -289,8 +332,12 @@ void main(uint3 DTid : SV_DispatchThreadID)
                     {
                         WaterCell nn = waterPrevious[nnIdx];
                         float nnTerrain = GetTerrainHeight(nnIdx);  // FIXED
-                        float nnLevel = nnTerrain + nn.waterHeight;
-                        if (nnLevel <= neighborMinLevel + 0.0001f)
+                        // Same selection rule again (third and last site) — the neighbour's
+                        // total outflow must be summed over exactly the cells STEP 1 would have
+                        // sent water to, or the fair-share scaling below is computed against the
+                        // wrong denominator.
+                        float nnSel = SelectionLevel(nnTerrain, nn.waterHeight);
+                        if (nnSel <= neighborMinLevel + 0.0001f)
                         {
                             neighborTotalOutflow += CalculateFlowToNeighbor(
                                 neighbor, neighborTerrain,
@@ -395,6 +442,11 @@ void main(uint3 DTid : SV_DispatchThreadID)
 
     waterCurrent[idx] = outputCell;
 
+    // ========================================================================
+    // STEP 8: STATUS — dry-out flag, render-tile occupancy, live counters
+    // ========================================================================
+    const bool wet = outputCell.waterHeight > WATER_WET_EPSILON;
+
     // Dry-out detector + render-tile occupancy. The 0.5mm floor sits BELOW the render PS's
     // 1mm dry-cell discard, so a cell counted wet here is at most invisible — neither the
     // flag nor a tile bit can read 0 while water is still on screen.
@@ -403,19 +455,81 @@ void main(uint3 DTid : SV_DispatchThreadID)
     // later cell of the same tile reads it already set and skips the atomic. Without this a
     // flooded grid issued one atomic per wet cell (up to a million per frame) against the
     // same handful of dwords — the whole point of the bitmask is to be nearly free.
-    if (outputCell.waterHeight > 0.0005f)
+    if (wet)
     {
-        if ((waterStatus.Load(0) & 1u) == 0u)
-            waterStatus.InterlockedOr(0, 1u);
+        if ((waterStatus.Load(WATER_STATUS_ANYWATER * 4u) & 1u) == 0u)
+            waterStatus.InterlockedOr(WATER_STATUS_ANYWATER * 4u, 1u);
 
-        // dword 0 = any-water flag, dwords 1.. = the tile occupancy bitmask (row-major,
-        // tilesX derived from the grid width exactly as WaterSystemGPU does on the CPU).
-        const uint tilesX  = (push.gridWidth + WATER_RENDER_TILE_CELLS - 1u) / WATER_RENDER_TILE_CELLS;
+        // The tile occupancy bitmask (row-major, tilesX derived from the grid width exactly
+        // as WaterSystemGPU does on the CPU).
+        const uint tilesX  = WATER_STATUS_TILES_X(push.gridWidth);
         const uint tileIdx = ((uint)z / WATER_RENDER_TILE_CELLS) * tilesX
                            + ((uint)x / WATER_RENDER_TILE_CELLS);
-        const uint byteOff = 4u + (tileIdx >> 5u) * 4u;
+        const uint byteOff = (WATER_STATUS_TILEMASK + (tileIdx >> 5u)) * 4u;
         const uint tileBit = 1u << (tileIdx & 31u);
         if ((waterStatus.Load(byteOff) & tileBit) == 0u)
             waterStatus.InterlockedOr(byteOff, tileBit);
+    }
+
+    // ---- LIVE SIMULATION COUNTERS (WATER debug panel → SIM PROFILER) --------------------
+    // WAVE-REDUCED, not per cell: each lane contributes to a wave-wide sum/count and only
+    // the first lane of the wave issues the atomic. On a 1024^2 grid that is one atomic per
+    // wave (~32k at wave32) instead of up to a million per counter — and those are then
+    // spread over WATER_STATUS_COUNTER_BANKS replicas so they do not all serialise on one
+    // cache line. Next to the ~70 structured-buffer loads a wet cell already pays for its
+    // two 8-neighbour loops, this is noise; that is why it is always on and never gated.
+    //
+    // Wave intrinsics operate on the ACTIVE lanes only, which is exactly what is wanted
+    // here: the out-of-bounds threads returned at the top of main() and must not be counted.
+    // (A groupshared reduction could not be used for the same reason — the early return
+    // would leave those lanes out of GroupMemoryBarrierWithGroupSync.)
+    // Velocity MAGNITUDE, computed once: it drives both the "moving" classification and the
+    // max-velocity readout below, and the render side gates its flow ripples on this same
+    // quantity — the three used to disagree (the count was on |vx|+|vz|, up to 1.41x larger).
+    const float velMag = length(float2(outputCell.velocityX, outputCell.velocityZ));
+
+    const bool flowing = outputCell.waterHeight > push.minWaterDepth;
+    const bool moving  = wet && velMag > WATER_MOVING_EPSILON;
+    const bool frozen  = wet && (outputCell.freeze > 0.5f);
+
+    const uint  nWet    = WaveActiveCountBits(wet);
+    const uint  nFlow   = WaveActiveCountBits(flowing);
+    const uint  nMoving = WaveActiveCountBits(moving);
+    const uint  nFrozen = WaveActiveCountBits(frozen);
+    // Depth is summed in CENTIMETRES so a uint accumulator survives a fully flooded grid:
+    // 1M cells would need a MEAN depth above ~42 m to wrap, which the sim never reaches
+    // (and a wrap would only misreport the volume readout, never the simulation).
+    const uint  sumCm   = (uint)WaveActiveSum(wet ? (outputCell.waterHeight * 100.0f) : 0.0f);
+    const uint  maxMm   = WaveActiveMax(wet ? (uint)(outputCell.waterHeight * 1000.0f) : 0u);
+    // Fastest cell of the wave, |velocity| x1000. The render side gates its flow ripples on
+    // this same magnitude, and its scale is not guessable from first principles (it is the
+    // net outflow of ONE step times 10 — so it moves with dt, the calendar time scale and the
+    // slope). Reported so the two ripple thresholds can be set from an observed number
+    // instead of by trial and error. x1000 keeps useful resolution: a gentle river runs a few
+    // thousandths of a unit, i.e. single-digit counts here.
+    const uint  maxVel  = WaveActiveMax(wet ? (uint)(velMag * 1000.0f) : 0u);
+    // Sum over wet cells → the CPU divides by wetCells for a MEAN. Needed because the maximum
+    // is owned by the few cells under a source (the 0.125*depth outflow clamp puts them two
+    // orders of magnitude above the body of the water), and the ripple thresholds have to be
+    // set against what most of the surface is doing. Milli-units in a uint: a fully flooded
+    // 1M-cell grid would need a mean above ~4200 to wrap, which the solver cannot reach.
+    const uint  sumVel  = (uint)WaveActiveSum(wet ? (velMag * 1000.0f) : 0.0f);
+
+    if (WaveIsFirstLane())
+    {
+        // Counters live AFTER the tile bitmask, whose size follows the grid — see the layout
+        // block in ShaderInterop_Water.h for why they were appended instead of prepended, and
+        // why each group writes into one of WATER_STATUS_COUNTER_BANKS replicas (contention).
+        const uint bank  = (Gid.x + Gid.y) & (WATER_STATUS_COUNTER_BANKS - 1u);
+        const uint cbase = (WATER_STATUS_COUNTER_BASE(push.gridWidth, push.gridHeight)
+                            + bank * WATER_CNT_SLOTS) * 4u;
+        if (nWet    > 0u) waterStatus.InterlockedAdd(cbase + WATER_CNT_WET_CELLS    * 4u, nWet);
+        if (nFlow   > 0u) waterStatus.InterlockedAdd(cbase + WATER_CNT_FLOW_CELLS   * 4u, nFlow);
+        if (nMoving > 0u) waterStatus.InterlockedAdd(cbase + WATER_CNT_MOVING_CELLS * 4u, nMoving);
+        if (nFrozen > 0u) waterStatus.InterlockedAdd(cbase + WATER_CNT_FROZEN_CELLS * 4u, nFrozen);
+        if (sumCm   > 0u) waterStatus.InterlockedAdd(cbase + WATER_CNT_DEPTH_CM_SUM * 4u, sumCm);
+        if (maxMm   > 0u) waterStatus.InterlockedMax(cbase + WATER_CNT_MAX_DEPTH_MM * 4u, maxMm);
+        if (maxVel  > 0u) waterStatus.InterlockedMax(cbase + WATER_CNT_MAX_VEL_MILLI * 4u, maxVel);
+        if (sumVel  > 0u) waterStatus.InterlockedAdd(cbase + WATER_CNT_VEL_SUM_MILLI * 4u, sumVel);
     }
 }
