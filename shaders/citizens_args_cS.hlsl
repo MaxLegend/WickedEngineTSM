@@ -20,16 +20,19 @@ static const uint DRAW_ARGS_STRIDE = 16u;
 [numthreads(1, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
+    // One bucket per (LOD level, visual type) — g_modelVertexCount[] carries the vertex
+    // count of THAT bucket's geometry (LOD0 mesh, LOD1 decimated mesh, or 6 for the
+    // billboard quad), so this pass stays agnostic of what a bucket actually draws.
     uint base = 0u;
-    for (uint t = 0u; t < CITIZEN_VISUAL_TYPE_COUNT; ++t)
+    for (uint b = 0u; b < CITIZEN_BUCKET_COUNT; ++b)
     {
-        uint c = g_typeCount[t];
-        g_typeBase[t]   = base;
-        g_typeCursor[t] = 0u;
+        uint c = g_typeCount[b];
+        g_typeBase[b]   = base;
+        g_typeCursor[b] = 0u;
 
         // {VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation}.
-        // StartInstanceLocation=0: the VS adds g_typeBase[type] (SV_InstanceID is 0-based per draw).
-        g_drawArgs.Store4(t * DRAW_ARGS_STRIDE, uint4(g_modelVertexCount[t], c, 0u, 0u));
+        // StartInstanceLocation=0: the VS adds g_typeBase[bucket] (SV_InstanceID is 0-based per draw).
+        g_drawArgs.Store4(b * DRAW_ARGS_STRIDE, uint4(g_modelVertexCount[b], c, 0u, 0u));
 
         base += c;
     }

@@ -16,8 +16,9 @@ RWStructuredBuffer<uint>      g_typeCount        : register(u1);
 RWStructuredBuffer<uint>      g_workplacePresent : register(u2);
 StructuredBuffer<PathNodeGPU> g_pathNodes        : register(t0);
 
-// Visible flag lives in a high bit of AgentGPU.flags (set here, read by the scatter pass).
-static const uint AGENT_VISIBLE_BIT = 0x10000000u;
+// Visible flag + selected LOD level live in high bits of AgentGPU.flags (written here,
+// read by the scatter pass) — see CITIZEN_AGENT_VISIBLE / CITIZEN_AGENT_LOD_* in the interop.
+static const uint AGENT_VISIBLE_BIT = CITIZEN_AGENT_VISIBLE;
 
 [numthreads(256, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
@@ -98,22 +99,38 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     // --- Visibility: cyclic agents always; commuters until they arrive; then LOD distance ---
     bool visible = cyclic || (a.progress < 0.999f);
-    if (visible && push.lodFarDist > 0.0f)
-    {
-        float dx = pos.x - push.camX;
-        float dz = pos.z - push.camZ;
-        if ((dx * dx + dz * dz) > (push.lodFarDist * push.lodFarDist))
-            visible = false; // far → not drawn (sim still ran, so staffing stays exact)
-    }
 
+    // --- LOD selection by FULL 3D distance to the camera eye. XZ-only would keep every
+    //     pedestrian at LOD0 when a top-down camera zooms out (height grows, ground
+    //     distance does not), which is exactly the case this system exists to cheapen. ---
+    uint lod = CITIZEN_LOD_MESH0;
     if (visible)
     {
-        a.flags |= AGENT_VISIBLE_BIT;
-        InterlockedAdd(g_typeCount[a.visualType % CITIZEN_VISUAL_TYPE_COUNT], 1u);
+        float3 d3 = pos - float3(push.camX, push.camY, push.camZ);
+        float  d2 = dot(d3, d3);
+
+        if (push.lodFarDist > 0.0f && d2 >= push.lodFarDist * push.lodFarDist)
+        {
+            visible = false; // beyond the last band → not drawn at all (sim still ran,
+                             // so staffing/arrival counters stay exact)
+        }
+        else if (push.lodBillboardDist > 0.0f && d2 >= push.lodBillboardDist * push.lodBillboardDist)
+        {
+            lod = CITIZEN_LOD_BILLBOARD;
+        }
+        else if (push.lodMeshDist > 0.0f && d2 >= push.lodMeshDist * push.lodMeshDist)
+        {
+            lod = CITIZEN_LOD_MESH1;
+        }
     }
-    else
+
+    a.flags &= ~(AGENT_VISIBLE_BIT | CITIZEN_AGENT_LOD_MASK);
+    if (visible)
     {
-        a.flags &= ~AGENT_VISIBLE_BIT;
+        a.flags |= AGENT_VISIBLE_BIT | (lod << CITIZEN_AGENT_LOD_SHIFT);
+        // Per-(lod,type) bucket counter — becomes the indirect instance count for that draw.
+        uint bucket = CITIZEN_BUCKET_INDEX(lod, a.visualType % CITIZEN_VISUAL_TYPE_COUNT);
+        InterlockedAdd(g_typeCount[bucket], 1u);
     }
 
     g_agents[id] = a;

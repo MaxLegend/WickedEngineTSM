@@ -1,7 +1,7 @@
 // =============================================================================
 // citizens_gpu_vS.hlsl - Vertex shader for the GPU-sim individual backend.
 // Same as citizens_vS, but the per-type instance base is GPU-computed (from the
-// compaction args pass) and read from g_typeBase[push.visualType] instead of a
+// compaction args pass) and read from g_typeBase[push.bucketIndex] instead of a
 // CPU push constant. Used with DrawInstancedIndirect, one draw per visual type.
 // Pairs with citizens_pS (which reads albedoTextureIndex at push offset 0).
 // =============================================================================
@@ -27,8 +27,10 @@ VSOutput main(uint vid : SV_VertexID, uint iid : SV_InstanceID)
 {
     VSOutput o;
 
-    // SV_InstanceID is 0-based per draw; add the GPU-computed per-type base offset.
-    uint instIdx = g_typeBase[push.visualType] + iid;
+    // SV_InstanceID is 0-based per draw; add the GPU-computed per-BUCKET base offset
+    // (bucket = LOD level × visual type — see ShaderInterop_Citizens.h). The bound
+    // g_vertices is that bucket's geometry: the full mesh for LOD0, the decimated one for LOD1.
+    uint instIdx = g_typeBase[push.bucketIndex] + iid;
     CitizenInstanceGPU inst = g_instances[instIdx];
     CitizenVertex      v    = g_vertices[vid];
 

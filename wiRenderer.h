@@ -281,6 +281,14 @@ namespace wi::renderer
 	// a zero/black colour (the default) leaves moonPS on the weather value as before.
 	void SetMoonDiskAppearance(const XMFLOAT3& color);
 	const XMFLOAT3& GetMoonDiskAppearance();
+	// MOON SURFACE TEXTURE, blended INTO the physically-shaded disc above (not a replacement for
+	// it) by moonPS.hlsl — see the comment there for the UV mapping and blend. Pass a bindless SRV
+	// descriptor index for the loaded texture; 0 is the engine-wide "no texture" convention
+	// (index 0 is always the pre-initialized null descriptor — see descriptor_index() in
+	// globals.hlsli), so passing 0 (the default) leaves the disc exactly as it was: the plain
+	// physically-shaded circle from GetMoonLuminance, no texture sampled at all.
+	void SetMoonAlbedoTexture(uint32_t bindlessDescriptorIndex);
+	uint32_t GetMoonAlbedoTexture();
 
 	// RSIV — Relightable Static Irradiance Volume (socrep). Shader-facing parameters for the
 	// game-owned probe volume. Published by the game once its 4 SH-coefficient volume textures

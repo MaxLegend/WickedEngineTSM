@@ -43,6 +43,61 @@ float4 main(float4 pos : SV_POSITION, float2 clipspace : TEXCOORD) : SV_TARGET
     moonColor *= dayFade;
 
     // ============================================================================================
+    // MODIFY (socrep): MOON SURFACE TEXTURE, blended INTO the disc above — not a replacement for
+    // it. GetMoonLuminance already drew a correctly lit/faded circle (hard limb, corona, atmosphere
+    // transmittance, day fade); this only multiplies the game's moon.png surface detail IN on top,
+    // so the disc reads as an actual moon rather than a flat lit sphere, without duplicating any of
+    // that shading logic here. celestial_count.z is a bindless SRV index (0 = no texture published
+    // — see wi::renderer::SetMoonAlbedoTexture — in which case this whole block is skipped and the
+    // disc stays exactly the plain physically-shaded circle it always was).
+    //
+    // UV mapping: a basis on the tangent plane at moonDir, fixed by WORLD UP rather than by the
+    // view direction, so the texture holds still as the camera orbits — only the astronomy
+    // (moonDir itself, i.e. time of day) ever moves it. At this angular scale (a couple of
+    // degrees) |perp| = sin(angle) = angle to within a fraction of a percent, so dividing by the
+    // disc's own angular radius maps the visible disc onto a unit circle — exactly what moon.png
+    // is: a circular disc centred in a square texture with a transparent (alpha=0) border.
+    // ============================================================================================
+    [branch]
+    if (celestial_count.z > 0)
+    {
+        // Same horizon-elevation radius GetMoonLuminance computed above. Duplicated as two lines
+        // of trig rather than threaded out of that function as another parameter: it is astronomy
+        // shared with the physically-shaded disc, this block is a game-art embellishment on top,
+        // and the two are kept in different files on purpose (skyAtmosphere.hlsli vs. this file).
+        const float moonElevation = moonDir.y;
+        const float horizonBlend = 1.0 - saturate(moonElevation * 3.0 + 0.3);
+        const float moonRadiusRad = radians(lerp(1.5f, 2.5f, horizonBlend));
+
+        const float VdotAxis = dot(V, moonDir);
+        const float angleFromMoon = acos(saturate(VdotAxis));
+        // Same hard-limb mask the disc itself uses, so the texture never extends past it.
+        const float edge = max(pixelAngle, moonRadiusRad * 0.02);
+        const float diskMask = 1.0 - smoothstep(moonRadiusRad - edge, moonRadiusRad + edge, angleFromMoon);
+
+        [branch]
+        if (diskMask > 0.001)
+        {
+            const float3 refUp = (abs(moonDir.y) > 0.999) ? float3(0, 0, 1) : float3(0, 1, 0);
+            const float3 right = normalize(cross(refUp, moonDir));
+            const float3 up2   = cross(moonDir, right);
+            const float3 perp  = V - moonDir * VdotAxis;
+            const float2 diskUV = float2(dot(perp, right), dot(perp, up2)) / moonRadiusRad * 0.5 + 0.5;
+
+            const float4 albedo = bindless_textures[descriptor_index((int)celestial_count.z)]
+                .SampleLevel(sampler_linear_clamp, diskUV, 0);
+
+            // Blend, don't replace: re-centre on the texture's own mid-grey (~0.5 — moon.png
+            // already bakes in real limb darkening) so it TINTS the existing lit circle instead of
+            // just uniformly halving its brightness, then cross-fade by the texture's own alpha
+            // AND diskMask, so any UV/edge mismatch fades to the plain lit circle rather than
+            // cutting a hard seam into it.
+            half3 albedoTint = (half3)(albedo.rgb * 2.0);
+            moonColor = lerp(moonColor, moonColor * albedoTint, (half)(diskMask * albedo.a));
+        }
+    }
+
+    // ============================================================================================
     // MODIFY (socrep): CELESTIAL BODIES — the naked-eye planets (Venus / Mars / Jupiter / ...).
     // PIXEL SHADER stage, riding on the moon's existing fullscreen additive pass.
     //

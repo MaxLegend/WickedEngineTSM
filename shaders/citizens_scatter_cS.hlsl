@@ -15,7 +15,7 @@ StructuredBuffer<uint>                 g_typeBase        : register(t1);
 RWStructuredBuffer<uint>               g_typeCursor      : register(u0);
 RWStructuredBuffer<CitizenInstanceGPU> g_renderInstances : register(u1);
 
-static const uint AGENT_VISIBLE_BIT = 0x10000000u;
+static const uint AGENT_VISIBLE_BIT = CITIZEN_AGENT_VISIBLE;
 
 [numthreads(256, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
@@ -28,10 +28,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
     if ((a.flags & AGENT_VISIBLE_BIT) == 0u)
         return;
 
-    uint t = a.visualType % CITIZEN_VISUAL_TYPE_COUNT;
+    // Compact into the (lod, visualType) bucket the sim pass picked for this agent.
+    uint t      = a.visualType % CITIZEN_VISUAL_TYPE_COUNT;
+    uint lod    = (a.flags & CITIZEN_AGENT_LOD_MASK) >> CITIZEN_AGENT_LOD_SHIFT;
+    uint bucket = CITIZEN_BUCKET_INDEX(min(lod, (uint)CITIZEN_LOD_COUNT - 1u), t);
     uint local;
-    InterlockedAdd(g_typeCursor[t], 1u, local);
-    uint slot = g_typeBase[t] + local;
+    InterlockedAdd(g_typeCursor[bucket], 1u, local);
+    uint slot = g_typeBase[bucket] + local;
 
     CitizenInstanceGPU inst = (CitizenInstanceGPU)0;
     inst.posX = a.posX; inst.posY = a.posY; inst.posZ = a.posZ;

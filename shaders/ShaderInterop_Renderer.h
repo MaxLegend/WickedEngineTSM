@@ -1774,7 +1774,12 @@ static const float CELESTIAL_CULL_COSINE = 0.999f;
 
 CBUFFER(CelestialBodiesCB, CBSLOT_RENDERER_CELESTIAL)
 {
-	uint4 celestial_count;								// .x = active body count, .y = 1 if celestial_moon is valid
+	// .x = active body count, .y = 1 if celestial_moon is valid, .z = moon SURFACE texture —
+	// bindless SRV descriptor index, sampled by moonPS.hlsl and blended into the shaded disc.
+	// 0 = none (the engine-wide null-descriptor convention: index 0 is always the pre-initialized
+	// safety descriptor — see descriptor_index() in globals.hlsli — so a real texture never lands
+	// on 0 and no separate "is it valid" bit is needed here, unlike celestial_moon's .y above).
+	uint4 celestial_count;
 	// MOON APPEARANCE, deliberately DECOUPLED from the moon LIGHT. weather.moonColor is
 	// LightComponent::color * intensity, and the moon's intensity is a night-lighting value (small,
 	// or the whole world reads like an overcast afternoon) — tying the disk's brightness to it makes

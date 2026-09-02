@@ -6436,6 +6436,19 @@ void UpdateRenderData(
 		return s_moonDiskAppearance;
 	}
 
+	// Moon SURFACE texture (bindless SRV index), blended into the disc by moonPS.hlsl.
+	// 0 = none — the engine's own null-descriptor convention (see wiRenderer.h).
+	static uint32_t s_moonAlbedoDescriptorIndex = 0;
+
+	void SetMoonAlbedoTexture(uint32_t bindlessDescriptorIndex)
+	{
+		s_moonAlbedoDescriptorIndex = bindlessDescriptorIndex;
+	}
+	uint32_t GetMoonAlbedoTexture()
+	{
+		return s_moonAlbedoDescriptorIndex;
+	}
+
 	// MODIFY: master switch for terrain shadow casting (Graphics Settings -> "Terrain Shadows").
 	static bool s_cdlodTerrainShadowsEnabled = true;
 
@@ -8924,8 +8937,9 @@ void DrawShadowmapsDynamic(
 	}
 	// Throttled counter (~10 s). `casters` is what the static pass handed over, `drawn` is how many
 	// survived this frame's per-cascade cull. drawn=0 with casters>0 for a long stretch means the
-	// vehicles are outside every cascade (too far), not that the pass is broken.
-	if ((device->GetFrameCount() % 600) == 0)
+	// vehicles are outside every cascade (too far), not that the pass is broken. Periodic
+	// per-operation diagnostic (SocRep Level 2), gated so a normal run stays quiet.
+	if (wi::dbg::logging && (device->GetFrameCount() % 600) == 0)
 	{
 		wi::backlog::post("[wi::renderer::DrawShadowmapsDynamic] casters=" +
 			std::to_string(s_dynamicShadowCasters.size()) + " drawn=" + std::to_string(validCasters) +
@@ -10988,6 +11002,7 @@ void DrawSun(CommandList cmd)
 			cb.celestial_count.x = s_celestialBodyCount;
 			const float moonDiskSum = s_moonDiskAppearance.x + s_moonDiskAppearance.y + s_moonDiskAppearance.z;
 			cb.celestial_count.y = (moonDiskSum > 0.0f) ? 1u : 0u;
+			cb.celestial_count.z = s_moonAlbedoDescriptorIndex; // 0 = none (null-descriptor convention)
 			cb.celestial_moon = float4(s_moonDiskAppearance.x, s_moonDiskAppearance.y, s_moonDiskAppearance.z, 0.0f);
 			for (uint32_t i = 0; i < s_celestialBodyCount; ++i)
 			{
@@ -17994,8 +18009,9 @@ void Postprocess_ScreenSpaceShadow(
 		}
 		// Repeat every ~600 frames as well as on change: a one-shot line prints during scene load and
 		// is long gone from the backlog's rolling tail by the time anyone looks at an artifact, which
-		// twice led to "the pass is not even running" being read out of its absence.
-		if (changed || (device->GetFrameCount() % 600) == 0)
+		// twice led to "the pass is not even running" being read out of its absence. Periodic
+		// per-operation diagnostic (SocRep Level 2), gated so a normal run stays quiet.
+		if (wi::dbg::logging && (changed || (device->GetFrameCount() % 600) == 0))
 		{
 			auto f3 = [](float v) {
 				std::string s = std::to_string(v);

@@ -29,17 +29,27 @@
 
 namespace wi::dbg
 {
-	// Informational logging. Engine convention (mirrored from the game's): wrap
-	// per-frame / per-operation info in this; warnings, errors and successes stay
-	// unconditional.
-	inline bool logging = true;
+	// Informational logging (SocRep "Level 2 / Extended"). Wrap one-shot / per-operation
+	// diagnostic detail in this (resource loading breakdowns, one-time init dumps, terrain
+	// edit statistics). Per-frame / per-drag-sample spam does NOT belong here — see
+	// logging_extended and session_logging below. Warnings, errors and successes stay
+	// unconditional regardless of this flag (SocRep "Level 1 / Basic").
+	// Default OFF: a normal run must show only Level 1 (start/ready/error/warning +
+	// missing-resource) lines. Flip on ("Debug Logging" toggle) for Level 2.
+	inline bool logging = false;
 
-	// Verbose logging: per-frame counters, per-node dumps, diagnostics that would
-	// drown the backlog if they were always on.
+	// Verbose per-FRAME logging (SocRep "Level 3 / Frame Trace", passive half). Simulation
+	// and render-loop diagnostics that fire every tick/frame on their own (water sim STATS,
+	// shadow/AO parameter dumps, CDLOD node selection, construction-site heartbeat) — nothing
+	// the player is actively dragging a tool to produce. Would drown the backlog if always on.
 	inline bool logging_extended = false;
 
-	// Per-frame logging inside long-lived interactive "sessions" (terrain editor
-	// strokes, tool drags) that would otherwise spam once per frame while held.
+	// Verbose per-FRAME logging (SocRep "Level 3 / Frame Trace", interactive half). Logging
+	// tied to a long-lived interactive "session" the PLAYER is holding — terrain/quarry sculpt
+	// strokes, road/pipe drawing, dragging a building ghost — that would otherwise spam once
+	// per frame/mouse-sample while held. Kept a separate flag from logging_extended because a
+	// tool-drag session and a passive per-frame render diagnostic are unrelated causes; muting
+	// one should not silence the other.
 	inline bool session_logging = false;
 
 	// GPU/CPU profiling ranges.
