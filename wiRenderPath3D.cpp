@@ -1939,14 +1939,24 @@ namespace wi
 			// the roads are moved later instead: same RENDERPASS_MAIN, same opaque front-to-back
 			// sorting, just issued here. Depth from the object prepass is already in place, so cars,
 			// buildings and pedestrians standing on the road still occlude it correctly.
-			wi::renderer::DrawScene(
-				visibility_main,
-				RENDERPASS_MAIN,
-				cmd,
-				wi::renderer::DRAWSCENE_ROADS |
-				wi::renderer::DRAWSCENE_OCCLUSIONCULLING | // parity with drawscene_flags above
-				wi::renderer::DRAWSCENE_MAINCAMERA
-			);
+			// MODIFY (profiling): the road pass is issued AFTER "Opaque Scene" has already ended
+			// (see EndRange above) and before the citizens callback, so no profiler range wrapped
+			// it — the whole road deck (a full SDF evaluation for every covered pixel) surfaced in
+			// the game's profiler overlay as "[untracked] barriers/bubbles/uncovered" rather than
+			// as a pass with a name. Flat sibling range: it nests nothing, so the overlay's
+			// per-frame GPU accounting (GameUI::GpuRangeAccum) can still subtract it cleanly.
+			{
+				auto range_roads = wi::profiler::BeginRangeGPU("Road Decks", cmd);
+				wi::renderer::DrawScene(
+					visibility_main,
+					RENDERPASS_MAIN,
+					cmd,
+					wi::renderer::DRAWSCENE_ROADS |
+					wi::renderer::DRAWSCENE_OCCLUSIONCULLING | // parity with drawscene_flags above
+					wi::renderer::DRAWSCENE_MAINCAMERA
+				);
+				wi::profiler::EndRange(range_roads);
+			}
 
 			if (citizensRenderCallback)
 			{
