@@ -193,6 +193,13 @@ CBUFFER(CDLODTerrainCB, CBSLOT_CDLOD_TERRAIN)
     // near slopes, a more visible material repeat up close, and no sub-material normal relief.
     // 0 = full quality path (legacy). PS-side, live — no VT re-bake.
     int    vtDetailCheap;
+
+    // Nominal terrain material DDS side, in texels. Was a hard-coded kDetailTexDim = 512 in
+    // terrainCDLOD_PS.hlsl; it is now published because the terrain has its own texture-quality
+    // folder ("Maximum" loads 1024 — see terrainResString / TerrainMaterialTexDim in debug.h).
+    // It sets the SHAPE of the detail fade (detailLod is measured in material-DDS mips), so a
+    // stale 512 here would put the crossfade one whole mip off on a 1024 pack.
+    float  vtDetailTexDim;
 };
 
 #endif // WI_SHADERINTEROP_CDLOD_TERRAIN_H

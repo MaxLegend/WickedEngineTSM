@@ -439,10 +439,12 @@ float4 main(PixelInput input) : SV_TARGET
     float2 matFadeDx = ddx_coarse(matUVFade);
     float2 matFadeDy = ddy_coarse(matUVFade);
     // Nominal material DDS resolution. Drives the detail fade SHAPE, and the near half of the
-    // texel-density checker below. Nominal on purpose: at texture_quality 256/128 the real DDS is
-    // smaller, so the checker reads slightly optimistic there while the numeric report (which uses
-    // the actual quality folder) does not.
-    const float kDetailTexDim = 512.0f;
+    // texel-density checker below. Now published by the CPU (CB vtDetailTexDim) instead of being
+    // hard-coded at 512: the terrain has its OWN texture-quality folder, and "Maximum" loads a
+    // 1024 set — a stale 512 here would put the detail crossfade a whole material mip off and
+    // make the checker read half the real density. Guarded so a zero-filled CB (an older save of
+    // the constant buffer, a debug path that never fills it) still behaves like the old code.
+    const float kDetailTexDim = (vtDetailTexDim > 1.0f) ? vtDetailTexDim : 512.0f;
     float matFadeD  = max(dot(matFadeDx, matFadeDx), dot(matFadeDy, matFadeDy));
     float detailLod = 0.5f * log2(max(matFadeD * (kDetailTexDim * kDetailTexDim), 1e-8f));
     // Material cells (one texture repeat) covered by this pixel — drives the stochastic-VT gate.

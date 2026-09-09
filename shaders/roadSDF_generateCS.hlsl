@@ -7,11 +7,20 @@
 //                     Slice 0 = ground; >0 = elevated bands. R=d1, G=packedHeightType1, B=U1, A=V1.
 //                     A thread (texel, slice) only accumulates master segments whose band == slice,
 //                     so a bridge over a ground road lands in a different slice → no merge.
-//                     R = d2: SDF of the nearest road with a DIFFERENT roadID (ROAD_JUNCTION_FAR
-//                         = none). The PS derives the repair ribbon (|d1-d2| small), the crossing
-//                         area (d2 < 0) and the coverage crossfade from it.
+//                     R = UNSIGNED gap to the second nearest ROAD (ROAD_JUNCTION_FAR = none).
+//                         The PS reconstructs d2 = d1 + R for the repair ribbon and the crossing
+//                         area. Junction GEOMETRY only.
 //                     G/B = an AFFINE road-aligned coordinate in ROAD TILE units (U, V).
-//                     A = jt1 + jt2*8, the nearest and crossing road types (POINT-sampled).
+//                     A = 1024 + (tLo + tHi*8) + gateQ*64, the SORTED pair of the two nearest
+//                         coverage TYPES + the clustered-junction gate (POINT-sampled).
+//   u2 (outputJoint) — RGBA16F. R = the SIGNED gap between the two nearest coverage TYPES, in the
+//                     same canonical order as A's pair. MATERIAL joint only. Separate from u1.R
+//                     because the nearest other ROAD and the nearest other SURFACE are different
+//                     places (two asphalt streets crossing have no second surface at all).
+//                     GB/A = the runner-up TYPE's OWN road frame: (cos,sin) of its wrapped arc
+//                     length scaled by its carriageway width, and the lateral distance from its
+//                     LEFT edge in metres. Lets the PS sample the crossing surface in the frame
+//                     of the road it actually belongs to. Layout: ShaderInterop_RoadSDF.h.
 //
 // UV coordinate convention (square tiling, no stretching):
 //   V = signedLateral / roadWidth + 0.5  →  [0..1] across road
@@ -32,6 +41,22 @@ PUSHCONSTANT(push, RoadSDFPushConstants);
 ByteAddressBuffer        segmentBuffer : register(t0);
 RWTexture2DArray<float4> outputSDF     : register(u0);  // primary road, one slice per height band
 RWTexture2D<float4>      outputSDF2    : register(u1);  // junction blend field (slice-0 thread only)
+// COVERAGE JOINT field (socrep 2026-09-07). One scalar: the SIGNED gap between the two nearest
+// coverage TYPES, in canonical (sorted-by-type) order — > 0 means the LOWER type is nearer.
+//
+// It is a separate resource because it answers a different question than outputSDF2.R does.
+// outputSDF2.R is the gap to the second nearest ROAD: that is what shapes the junction (kerbs
+// suppressed inside the crossing, UV-repair ribbon on the medial line), and at a crossroads of
+// two ASPHALT streets it is zero — correctly. The MATERIAL boundary, though, lives where two
+// different SURFACES meet, which at that same texel may be metres away at the pavement. Deriving
+// one from the other is what produced the dithered joint: the "type of the second road" is chosen
+// by an argmin over roads and hops between neighbouring texels, taking the published sign with
+// it, so a bilinear filter turned each hop into a one-texel ramp = a blocky staircase.
+//
+// (socrep 2026-09-08) It now carries THREE more channels: the runner-up type's OWN road frame
+// (GB = (cos,sin) of the wrapped arc length, scaled by that road's width; A = metres from its
+// LEFT edge). Full rationale for the encoding is in ShaderInterop_RoadSDF.h.
+RWTexture2D<float4>      outputJoint   : register(u2);  // coverage joint: gap + runner-up frame
 
 // Clustered intersections for the junction patch. Matches RoadNodeGPU (32 bytes):
 //   positionAndType: xyz = junction CENTRE (world), w = node type (unused here)
@@ -236,7 +261,12 @@ void main(uint3 DTid : SV_DispatchThreadID)
     {
         outputSDF[uint3(texelId, slice)] = float4(1000.0f, 0.0f, 0.0f, 10.5f);
         if (slice == 0u)
+        {
             outputSDF2[texelId] = float4(ROAD_JUNCTION_FAR, 0.0f, 0.0f, 0.0f); // no crossing road
+            // No second coverage: a huge gap, and a DEGENERATE frame (zero radius). The PS reads
+            // the radius as roadWidth2 and clamps it, so a zero here can never scale a texture.
+            outputJoint[texelId] = float4(ROAD_JUNCTION_FAR, 0.0f, 0.0f, 0.0f);
+        }
         return;
     }
 
@@ -261,14 +291,62 @@ void main(uint3 DTid : SV_DispatchThreadID)
     float bestLaneWidth = 3.0f;   // total road width for best master segment
     float bestType      = 0.0f;
 
-    // Junction-shape analysis (slice-0 patch): the RAW nearest master distance and the nearest
-    // one belonging to a DIFFERENT road. UV ownership in this shader is decided by comparing
-    // segDist, so |jd1 - jd2| == 0 is EXACTLY the surface where the UV frame flips (the SDF
-    // medial axis), and jd2 < 0 means "this texel is inside a second road too" = the real
-    // intersection area. Both are used instead of a radius to shape the patch.
+    // Junction-shape analysis (slice-0 patch): the nearest distance PER COVERAGE TYPE.
+    //
+    // WHY THE COVERAGE JOINT IS MEASURED PER TYPE AND NOT BETWEEN "the two nearest ROADS"
+    // (socrep 2026-09-07, third pass at the dithered material joint).
+    //
+    // The magnitude jd2 - jd1 is fine: an order statistic of continuous functions is continuous,
+    // so it does not jump when "which road is second" changes. What jumps is the SIGN. The sign
+    // is the canonical order of the two TYPES involved, and those types come from whichever two
+    // roads happen to be nearest — an argmin that alternates from texel to texel beside a
+    // junction. Concretely, next to a crossroads with pavements: one texel's runner-up is the
+    // other asphalt street, so the pair is (asphalt, asphalt), the types are equal and NOTHING
+    // is blended; its neighbour's runner-up is the pavement 1 m further out, so the pair becomes
+    // (asphalt, concrete) at a gap of ~1 m and it blends in ~38% pavement. Neighbouring texels
+    // alternate between 0% and 38% of a light material on dark asphalt — the speckle of chips
+    // scattered around every crossing, and the staircase along every joint. No encoding fix
+    // downstream can repair that, because the QUANTITY being encoded depends on an argmin.
+    //
+    // A minimum over a FIXED set is continuous, so dType[t] = "distance to the nearest road of
+    // type t" is a continuous field per type — it does not care WHICH road of that type is the
+    // nearest one, so nothing alternates. The two smallest of those, their difference and its
+    // sign are then continuous too, and the sign flips exactly where they are equal (gap == 0).
+    // The joint is smooth by construction, everywhere, including where three or more arms meet.
+    //
+    // This table feeds the COVERAGE JOINT only (outputJoint / u2). Junction GEOMETRY keeps the
+    // road-based pair below — see the jd1/jd2 note.
+    //
+    // Slot 7 = building apron (its type rides +8, see below): keeping it in the table means an
+    // apron still WINS the nearest-type contest where it should, and the resulting pair encodes
+    // to typePack > 54, which the PS already reads as "no junction data".
+    float dType[8];
+    // (socrep 2026-09-08) …and the FRAME of that same nearest road, so the PS can sample the
+    // crossing surface in ITS OWN coordinates instead of re-tiling the own road's UV. Tracked
+    // alongside the distance because "the runner-up type" is only known after the loop, and
+    // re-running the segment loop for it would double the cost of the whole bake (the bezier
+    // arc-length integration below is its most expensive part). 3 extra registers per slot.
+    float uType[8];    // arc length along that road (m)
+    float latType[8];  // metres from that road's LEFT edge
+    float wType[8];    // that road's full carriageway width (m)
+    [unroll] for (uint ti = 0u; ti < 8u; ++ti)
+    {
+        dType[ti]   = 10000.0f;
+        uType[ti]   = 0.0f;
+        latType[ti] = 0.0f;
+        wType[ti]   = 3.0f;
+    }
+
+    // The two nearest ROADS (by roadID, not by segment — consecutive segments of one road meet at
+    // shared nodes and would otherwise register as a false "second road"). This pair still drives
+    // the JUNCTION GEOMETRY, and only that: |jd2 - jd1| = 0 is the SDF medial axis where the UV
+    // frame flips (the repair ribbon), and jd2 < 0 means the texel is inside a second road too
+    // (the crossing area, which suppresses kerb/pavement/markings). Both are about roads meeting,
+    // regardless of what they are surfaced with, so they must NOT be derived from dType[]: at a
+    // crossroads of two asphalt streets there is no second TYPE at all, and every such junction
+    // would lose its kerb suppression and grow a kerb straight across the carriageway.
     float jd1 = 10000.0f, jd2 = 10000.0f;
     uint  jr1 = 0xFFFFFFFFu;              // roadID of the nearest (the only one compared against)
-    float jt1 = 0.0f, jt2 = 0.0f;         // their road TYPES (jt2 = the crossing coverage)
 
     for (uint i = 0; i < push.segmentCount; ++i)
     {
@@ -331,6 +409,17 @@ void main(uint3 DTid : SV_DispatchThreadID)
             float segY      = result.z;
             float signedLat = result.w;
 
+            // (socrep) ROAD CONSTRUCTION — NO geometric cut here, by design.
+            // There used to be a "paving front" (data5.y) that made a segment stop contributing
+            // past a fraction of its length, so a road under construction physically grew out of
+            // the ground. It was removed: everything downstream of this loop is decided by
+            // "which segment is nearest" — the surface UV frame, the junction field written to
+            // outputSDF2, the road-vs-road blend — so a road that is only PARTLY rasterised is a
+            // different road to all of them. Texture continuity and crossings visibly broke while
+            // the front moved. A road is now always rasterised WHOLE from the moment it is drawn
+            // and construction shows only in the SURFACE (data2.z, roadType above: dirt -> gravel
+            // -> the type the player ordered). data5.y is reserved and always 0.
+
             float arcLen = 0.0f;
             if (curveStrength >= 0.01f)
             {
@@ -359,17 +448,40 @@ void main(uint3 DTid : SV_DispatchThreadID)
             // gnawing the road edge. Always keeping the real minimum here removes that.
             bestMinDist = min(bestMinDist, segDist);
 
-            // Two-nearest tracking by ROAD (not by segment: consecutive segments of one road
-            // meet at shared nodes and would otherwise register as a false "second road").
+            // Nearest-distance-per-TYPE accumulation (replaces the old two-nearest-by-roadID
+            // tracking — see the dType[] note above for why an argmin over roads made the
+            // published field discontinuous). No roadID test is needed any more: consecutive
+            // segments of one road can no longer masquerade as "a second road", because two
+            // segments of the same type simply both feed the same slot's min().
+            // An apron carries roadType + 8 (see the ROAD_FLAG_IS_APRON block above), so the
+            // clamp parks every apron in slot 7 without a separate branch.
+            uint segTypeSlot = min((uint)(roadType + 0.5f), 7u);
+            // Lateral measured from the LEFT edge, in metres — the same quantity the PS gets as
+            // V1 * roadWidth for the own surface (V1 = -signedLat / width + 0.5), so the own and
+            // crossing frames are literally the same expression and the role swap at wHi = 0.5
+            // evaluates identically on both sides.
+            float segLatEdge = laneWidth * 0.5f - signedLat;
+            [unroll] for (uint ts = 0u; ts < 8u; ++ts)
+            {
+                bool hit    = (ts == segTypeSlot) && (segDist < dType[ts]);
+                dType[ts]   = hit ? segDist      : dType[ts];
+                uType[ts]   = hit ? rawArcLength : uType[ts];
+                latType[ts] = hit ? segLatEdge   : latType[ts];
+                wType[ts]   = hit ? laneWidth    : wType[ts];
+            }
+
+            // Two-nearest tracking by ROAD — junction geometry only (see the jd1/jd2 note above).
+            // Its TYPES are deliberately not recorded any more: the coverage pair now comes from
+            // dType[], which cannot flip between texels the way "the second road" does.
             uint segRoadID = (uint)(data4.x + 0.5f);
             if (segDist < jd1)
             {
-                if (segRoadID != jr1) { jd2 = jd1; jt2 = jt1; }
-                jd1 = segDist; jr1 = segRoadID; jt1 = roadType;
+                if (segRoadID != jr1) { jd2 = jd1; }
+                jd1 = segDist; jr1 = segRoadID;
             }
             else if (segRoadID != jr1 && segDist < jd2)
             {
-                jd2 = segDist; jt2 = roadType;
+                jd2 = segDist;
             }
 
             // Prefer the LOWER road on a near-tie. Where a bridge passes directly over a
@@ -426,21 +538,22 @@ void main(uint3 DTid : SV_DispatchThreadID)
     // over-approximation of "UV is bad around here": it also covers plenty of perfectly clean
     // road, which reads as a big stamp over the crossing. Two exact scalars replace it:
     //
-    //   |d1 - d2| ~ 0  → the SDF MEDIAL AXIS between two roads. Ownership is decided by comparing
-    //                    those very distances, so this IS the discontinuity surface — a thin
-    //                    organic ribbon that follows wherever the two distance functions meet.
+    //   |gap| ~ 0      → the SDF MEDIAL AXIS between the two nearest coverage types. Ownership is
+    //                    decided by comparing those very distances, so this IS the discontinuity
+    //                    surface — a thin organic ribbon following wherever the two fields meet.
     //   d2 < 0         → the texel is inside a SECOND road as well = the true intersection area
     //                    (an exact "blob" of the crossing outline, whatever the road widths).
     //
-    // Rather than baking the two masks here, the RAW d2 is stored: the PS already has d1
-    // (sdfSample.r), so it derives both masks itself — which frees a channel for the crossing
-    // road's TYPE and, more importantly, makes the coverage boundary a smooth interpolated
-    // isoline (d1 == d2) instead of a point-sampled texel staircase.
+    // Rather than baking the two masks here, the raw gap is stored: the PS already has d1
+    // (sdfSample.r), so it derives both masks itself — which frees a channel for the type pair
+    // and, more importantly, makes the coverage boundary a smooth interpolated isoline
+    // (gap == 0) instead of a point-sampled texel staircase.
     //
     // Channels:
-    //   R = d2, the crossing road's SDF in metres (ROAD_JUNCTION_FAR = none)  [linear]
+    //   R = UNSIGNED gap to the second nearest ROAD (junction geometry)        [linear]
     //   G/B = affine road-aligned coordinate in ROAD TILE units (never swirls) [linear]
-    //   A = jt1 + jt2*8: types of the nearest and of the crossing road         [POINT sample only]
+    //   A = 1024 + (tLo + tHi*8) + gateQ*64: the SORTED type pair + gate       [POINT sample only]
+    //   u2 = SIGNED gap between the two nearest coverage TYPES (material joint) [linear]
     //
     // The clustered junction circle from the CPU survives only as an outer GATE (so two roads
     // merely running side by side don't grow a ribbon along their whole length), never as shape;
@@ -482,11 +595,94 @@ void main(uint3 DTid : SV_DispatchThreadID)
             }
         }
 
-        // Fold the gate into the distance itself: outside the junction circles d2 is BIASED away,
-        // so every mask the PS derives from it fades out with no extra channel. Additive (not a
-        // lerp to FAR) so the fade is gradual instead of collapsing the moment the gate dips.
-        const float kGateBias = 30.0f; // m of extra distance at gate = 0
-        float d2Out = clamp(jd2 + (1.0f - gate) * kGateBias, -100.0f, ROAD_JUNCTION_FAR);
+        // =====================================================================
+        // CANONICAL PAIR + SIGNED GAP (socrep 2026-09-07) — the fix for the DITHERED material
+        // joint where two road types meet (asphalt against concrete).
+        //
+        // THE BUG. R used to be d2 (the crossing road's distance) and A used to be
+        // jt1 + jt2*8 with jt1 = "the NEARER road's type". The PS then blended
+        //     lerp(own(jt1), cross(jt2), w),  w = f(d2 - d1)
+        // where the IDENTITY (jt1/jt2) is a POINT sample of this texel and the WEIGHT comes from
+        // BILINEARLY filtered distances. Those two disagree about where the boundary is: the
+        // identity flips at a texel-centre boundary, the w = 0.5 isoline sits wherever the
+        // interpolated fields actually cross — up to half a texel (~0.5 m) apart. The gap changes
+        // by ~2 m per metre of ground, so half a texel off the medial line the weight is already
+        // ~0.13 instead of 0.5 — with the identity swapped, that texel shows 87% of the WRONG
+        // material. Neighbouring texels swap back. That is the checkerboard, and it is loudest
+        // between the two most different colours (dark asphalt vs light concrete).
+        //
+        // THE FIX. Publish something the PS can blend from a SINGLE smooth quantity:
+        //   * the type pair is stored SORTED (tLo, tHi), so it is the SAME value on both sides of
+        //     the medial line — nothing left to flip per texel;
+        //   * R carries the SIGNED gap in that canonical order (> 0 = the low-type road is
+        //     nearer), so the PS derives both the identity and the weight from one bilinear
+        //     value and the two can no longer disagree.
+        // The old d2 is not lost: |gap| = d2 - d1, so the PS reconstructs d2 = d1 + |R|.
+        //
+        // THE GATE DOES NOT TOUCH R ANY MORE. It used to be folded into the distance additively,
+        // which was safe while R was unsigned. With a SIGNED R the same bias has to follow
+        // sign(R) — and that puts a ±kGateBias JUMP across the zero crossing, which the bilinear
+        // filter then spreads over ONE texel. The coverage boundary snapped to texel edges: a
+        // blocky staircase along every material joint, and it showed up even between two PARALLEL
+        // roads, where the gate is 0 along their whole length. R is therefore published UNGATED
+        // (perfectly smooth through zero) and the gate rides in A, quantised — only the UV-repair
+        // ribbon reads it, and there a point-sampled gate is harmless.
+        //
+        // THE JOINT MOVED TO ITS OWN FIELD, MEASURED BETWEEN TYPES (third pass, same day). The
+        // two fixes above made the ENCODING consistent, but the quantity being encoded still
+        // came from "the two nearest roads": its magnitude was fine (an order statistic is
+        // continuous) while its SIGN — the canonical order of those two roads' types — flipped
+        // wherever the runner-up road changed, which beside a junction is every other texel.
+        // See the dType[] comment for the worked example. The material joint therefore now reads
+        // a separate per-TYPE field (outputJoint), and R goes back to being the plain road gap
+        // the junction geometry has always needed. Trying to serve both from one channel is what
+        // made every previous attempt trade one artifact for another.
+        // =====================================================================
+        // The two nearest COVERAGE TYPES (not roads — see the dType[] note in the main loop).
+        // Both dA and dB are minima over fixed sets, so both are continuous in world space, and
+        // so is their difference; the identity swap lands exactly on dA == dB, where the gap is
+        // zero. Nothing here can step between texels.
+        uint  tA = 0u; float dA = 10000.0f;
+        [unroll] for (uint ta = 0u; ta < 8u; ++ta)
+            if (dType[ta] < dA) { dA = dType[ta]; tA = ta; }
+        // Second nearest type. If there is only one type anywhere near, tB stays == tA: the pair
+        // degenerates to (t, t), the PS sees jTypeLo == jTypeHi and does no blending at all.
+        // (The old code left the missing partner at type 0 = DIRT, which falsely advertised a
+        // dirt road next to every isolated asphalt one.)
+        uint  tB = tA; float dB = 10000.0f;
+        [unroll] for (uint tb = 0u; tb < 8u; ++tb)
+            if (tb != tA && dType[tb] < dB) { dB = dType[tb]; tB = tb; }
+
+        // (socrep 2026-09-08) THE RUNNER-UP TYPE'S OWN FRAME — pulled out with an unrolled select
+        // so nothing indexes a register array dynamically (that would spill the whole table to
+        // scratch memory). When tB == tA (only one surface anywhere near) this resolves to the own
+        // road's own frame, which is harmless: jTypeLo == jTypeHi there and the PS blends nothing.
+        float u2raw = 0.0f, lat2raw = 0.0f, w2raw = 3.0f;
+        [unroll] for (uint tk = 0u; tk < 8u; ++tk)
+        {
+            bool sel = (tk == tB);
+            u2raw    = sel ? uType[tk]   : u2raw;
+            lat2raw  = sel ? latType[tk] : lat2raw;
+            w2raw    = sel ? wType[tk]   : w2raw;
+        }
+        const float w2   = max(w2raw, 0.001f);
+        const float lat2 = clamp(lat2raw, 0.0f, w2);
+        // Longitudinal position as a point on a circle of radius w2 — see ShaderInterop_RoadSDF.h
+        // for why an angle and not a length, and why the radius carries the width.
+        const float phi2 = u2raw * (6.283185307f / ROAD_JOINT_U_WRAP);
+        const float2 dir2 = float2(cos(phi2), sin(phi2)) * w2;
+
+        float tLoOut = (float)min(tA, tB);
+        float tHiOut = (float)max(tA, tB);
+        // COVERAGE JOINT (u2): signed gap between the two nearest TYPES, canonical order.
+        // Ties (tA == tB) take the first branch: the pair is one type, so the sign is unused and
+        // the huge positive gap simply reads as "no second coverage anywhere near".
+        float typeGap    = (tA <= tB) ? (dB - dA) : (dA - dB);
+        float typeGapOut = clamp(typeGap, -ROAD_JUNCTION_FAR, ROAD_JUNCTION_FAR);
+
+        // JUNCTION GEOMETRY (u1.R): unsigned gap to the second nearest ROAD, exactly as before the
+        // coverage work started. The PS reconstructs the crossing road's SDF as d2 = d1 + R.
+        float gapOut = clamp(jd2 - jd1, 0.0f, ROAD_JUNCTION_FAR);
 
         // Affine road-aligned frame of the owning junction, in TILE units (1 tile = one lane
         // width of the dominant road = exactly one texture repeat at texScale 1, matching the
@@ -499,12 +695,20 @@ void main(uint3 DTid : SV_DispatchThreadID)
         // Negated to match the road's V convention (V = -signedLateral / width + 0.5).
         float  vTiles  = -dot(rel, perp) * invTile;
 
-        // Both coverage types packed as jt1 + jt2*8 (each 0..6 → exact in fp16 up to 2048).
-        // BOTH must come from this RAW two-nearest tracking, not from bestType: bestType goes
-        // through the bridge tie-break (kTieEps + "prefer lower"), so within ~0.5 m of the medial
-        // line it flips per texel while the blend weight (derived from d1/d2) does not. That
-        // mismatch cancelled the blend in scattered texels = the mosaic at coverage changes.
-        float typePack = jt1 + jt2 * 8.0f;
-        outputSDF2[texelId] = float4(d2Out, uTiles, vTiles, typePack);
+        // A = 1024 + typePack + gateQ*64.
+        //   typePack = tLo + tHi*8, CANONICAL (sorted) order — see the note above. Both types come
+        //     from the per-type distance table, not from bestType: bestType goes through the
+        //     bridge tie-break (kTieEps + "prefer lower"), so within ~0.5 m of the medial line it
+        //     flips per texel while the blend weight does not. An APRON lands in dType slot 7,
+        //     which pushes typePack past 54 and the PS reads that as "no junction data".
+        //   gateQ = the clustered-junction gate in 16 steps (ribbon only).
+        //   +1024 is a VALIDITY WINDOW: everything the CS writes lands in [1024, 2048), where
+        //     every integer is still exact in fp16 (the significand is 11 bits). The ClearUAV
+        //     fill (ROAD_JUNCTION_FAR = 500) and the "no segments" write (0) fall outside it, so
+        //     an untouched texel can never be mistaken for a type pair.
+        float gateQ    = floor(saturate(gate) * 15.0f + 0.5f);
+        float typePack = tLoOut + tHiOut * 8.0f;
+        outputSDF2[texelId]  = float4(gapOut, uTiles, vTiles, 1024.0f + typePack + gateQ * 64.0f);
+        outputJoint[texelId] = float4(typeGapOut, dir2.x, dir2.y, lat2);
     }
 }
