@@ -200,6 +200,17 @@ CBUFFER(CDLODTerrainCB, CBSLOT_CDLOD_TERRAIN)
     // It sets the SHAPE of the detail fade (detailLod is measured in material-DDS mips), so a
     // stale 512 here would put the crossfade one whole mip off on a 1024 pack.
     float  vtDetailTexDim;
+
+    // --- OCEAN OCCLUSION (baked, rides in the G channel of the sky-occlusion map) --------------
+    // The sea floor is under water FOREVER (the ocean level never moves), so the shading it
+    // deserves — darker with depth, the way a shelf reads through clear water — is a static
+    // function of the heightfield exactly like the sky occlusion, and it is baked next to it:
+    // terrainSkyOccIndex now points at an R8G8 map, R = sky visibility (unchanged), G = ocean
+    // attenuation (1 on dry land, falling toward OceanOcclusionParams::floor with depth below
+    // the ocean level). This weight multiplies the whole lit colour (ambient AND direct: the
+    // water column attenuates sunlight too), so 0 = off, 1 = the baked attenuation in full.
+    // Not applied to the DYNAMIC water's beds (rivers/lakes move and shrink).
+    float  terrainOceanOccStrength;
 };
 
 #endif // WI_SHADERINTEROP_CDLOD_TERRAIN_H

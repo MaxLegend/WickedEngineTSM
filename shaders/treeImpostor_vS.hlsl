@@ -133,6 +133,14 @@ VSOutput main(uint vid : SV_VertexID, uint iid : SV_InstanceID)
 	const float3 warmCool = lerp(float3(1.08f, 1.00f, 0.86f), float3(0.90f, 0.99f, 1.06f), rHue);
 	o.tint = (1.0f - push.variation * rBright) *
 	         lerp(float3(1, 1, 1), warmCool, saturate(push.variation * 3.0f));
+	// BIOME TINT — the per-plant multiplier the mesh tree wears in ObjectComponent::color,
+	// carried over so the far forest keeps the biome's colour instead of snapping back to
+	// the untinted atlas at the impostor switch. Packed RGBA8, byte range 0..2 (see interop).
+	const float3 biomeTint = float3(
+		(float)((inst.tint >>  0) & 0xFFu),
+		(float)((inst.tint >>  8) & 0xFFu),
+		(float)((inst.tint >> 16) & 0xFFu)) * (TREE_IMPOSTOR_TINT_SCALE / 255.0f);
+	o.tint *= biomeTint;
 
 	// --- billboard basis == capture basis at the CLAMPED elevation ----------
 	const float eClamped = clamp(elev, push.elevMinRad, push.elevMaxRad);

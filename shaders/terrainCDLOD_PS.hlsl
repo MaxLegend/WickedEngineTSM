@@ -1372,13 +1372,17 @@ float4 main(PixelInput input) : SV_TARGET
     // distance and needs no marching here. Sampled before the diagnostic block so DIAG 21
     // can return it raw; applied further down in two places with independent weights.
     // =========================================================================
-    float skyOcc = 1.0f;
+    float skyOcc   = 1.0f;
+    // OCEAN OCCLUSION rides in the G channel of the same map (see the CB comment): 1 on dry
+    // land, darker with depth under the ocean level. Same single tap — no extra cost.
+    float oceanOcc = 1.0f;
     [branch]
     if (terrainSkyOccIndex >= 0)
     {
-        const float rawSkyOcc = bindless_textures[descriptor_index(terrainSkyOccIndex)]
-            .SampleLevel(sampler_linear_clamp, uv, 0).r;
-        skyOcc = pow(saturate(rawSkyOcc), max(terrainSkyOccPower, 0.01f));
+        const float2 rawOcc = bindless_textures[descriptor_index(terrainSkyOccIndex)]
+            .SampleLevel(sampler_linear_clamp, uv, 0).rg;
+        skyOcc   = pow(saturate(rawOcc.r), max(terrainSkyOccPower, 0.01f));
+        oceanOcc = lerp(1.0f, saturate(rawOcc.g), saturate(terrainOceanOccStrength));
     }
 
     // =========================================================================
@@ -1522,6 +1526,13 @@ float4 main(PixelInput input) : SV_TARGET
     // BEFORE either weight — i.e. exactly what the bake produced. Magenta = nothing bound.
     [branch] if (terrainDiagMode == 21)
         return (terrainSkyOccIndex >= 0) ? float4((float3)skyOcc, 1.0) : float4(1, 0, 1, 1);
+
+    // [DIAG 22 = OCEAN_OCC] The baked ocean attenuation (G channel of the same map) AFTER the
+    // strength weight — white = dry land / strength 0, darker = deeper sea floor. Magenta =
+    // nothing bound. Uniform white on a map WITH an ocean means the bake found no ocean
+    // (IsOceanCDLODReady false at bake time) or the strength slider sits at 0.
+    [branch] if (terrainDiagMode == 22)
+        return (terrainSkyOccIndex >= 0) ? float4((float3)oceanOcc, 1.0) : float4(1, 0, 1, 1);
 
     // Pre-lighting overrides for lighting diagnostic modes (8-14)
     [branch] if (terrainDiagMode == 8 || terrainDiagMode == 9 || terrainDiagMode == 10)
@@ -1871,6 +1882,12 @@ float4 main(PixelInput input) : SV_TARGET
 
     half4 color = half4(surf.albedo, 1.0h);
     ApplyLighting(surf, lighting, color);
+
+    // OCEAN OCCLUSION — on the WHOLE lit result, not just ambient: the water column above the
+    // sea floor attenuates the sun as much as the sky, and this is the term that keeps a shelf
+    // seen through the water from being as bright as the beach beside it. Baked, so it costs
+    // nothing here beyond the multiply (the tap was shared with the sky occlusion above).
+    color.rgb *= (half)oceanOcc;
 
     // Water layer: fake reflection + Fresnel gloss on top of lit surface.
     // Gated by wetSpec (not wetness) so a submerged seabed contributes no sky/sun

@@ -89,10 +89,11 @@ CBUFFER(CDLODOceanCB, CBSLOT_RENDERER_OCEAN_SURFACE)
     // The planar mirror has a fixed screen resolution, so its detail per water pixel COLLAPSES
     // with distance: far water reads a reflection it cannot resolve (shimmer that crawls with the
     // camera) while still paying for the sample. These two ramp the mip level up with view
-    // distance and then drop the sample entirely — the probe/sky fallback below it is already
-    // distance-blurred, so the hand-off is invisible.
-    float  oceanPlanarFadeDistance; // metres; planar sample fades out over the last 25 % (0 = no gate)
-    float  oceanPlanarMaxLod;       // mip level reached at fadeDistance
+    // distance. FAR CASCADE ALWAYS ON (socrep 2026-09-12): the sample is no longer dropped past
+    // the fade distance — the top mip is kept at full weight to the horizon, so this is a BLUR
+    // distance, not a fade.
+    float  oceanPlanarFadeDistance; // metres at which the mip read reaches oceanPlanarMaxLod (0 = always mip 0)
+    float  oceanPlanarMaxLod;       // mip level reached at fadeDistance and held beyond it
     // --- Wave detail LOD (see WaterWaveDetailLOD in waterWavesHF.hlsli) ---
     float  oceanWaveFadeFootprint;  // world m/px at which the whole wave chain is skipped (0 = off)
 
@@ -101,9 +102,28 @@ CBUFFER(CDLODOceanCB, CBSLOT_RENDERER_OCEAN_SURFACE)
     // chain THREE times, so one octave is 6 noise+pow evaluations per pixel. Was a static const in
     // the shader; live now so the debug panel can trade wave detail for frame time.
     int    oceanWaveIterations;
-    float  _oceanPad3;
-    float  _oceanPad4;
-    float  _oceanPad5;
+    // --- BIOME TINT (socrepBiomeTintHF.hlsli) — same model as WaterSurfaceParams ------------
+    // Bindless SRV of SurfaceTerrain's RGBA8 biome-weight map (terrain uv, i.e. the same
+    // terrainOriginX/Z + terrainInvSizeX/Z mapping the shore depth already uses). -1 = off.
+    int    oceanBiomeMapIndex;
+    float  oceanBiomeTintStrength;  // 0 = palette ignored, 1 = full palette
+    // --- SHORE ALPHA FADE: final alpha ramp width as a multiple of the per-pixel foam band,
+    // applied AFTER the foam alpha floor (which used to re-open the waterline to opaque).
+    // <= 0 = legacy fixed SHORE_FADE_WIDTH ramp only.
+    float  oceanShoreFadeScale;
+
+    // Per-biome colour multipliers (rgb), desert variants resolved on the CPU.
+    // Order == BIOME_TYPE: 0 equatorial, 1 tropical, 2 temperate, 3 polar.
+    float4 oceanBiomeTint0;
+    float4 oceanBiomeTint1;
+    float4 oceanBiomeTint2;
+    float4 oceanBiomeTint3;
+
+    // --- PLANNING SKETCH — same contract as WaterSurfaceParams::waterSketch* ---------------
+    int    oceanSketchMode;
+    float  oceanSketchExposure;
+    uint   oceanSketchTonemap;
+    float  oceanSketchPad;
 };
 
 #ifdef __cplusplus
@@ -183,11 +203,21 @@ struct CDLODOceanCB_Data
     float     oceanWaveFadeFootprint;
 
     int32_t   oceanWaveIterations;
-    float     _oceanPad3;
-    float     _oceanPad4;
-    float     _oceanPad5;
+    int32_t   oceanBiomeMapIndex;
+    float     oceanBiomeTintStrength;
+    float     oceanShoreFadeScale;
+
+    XMFLOAT4  oceanBiomeTint0;
+    XMFLOAT4  oceanBiomeTint1;
+    XMFLOAT4  oceanBiomeTint2;
+    XMFLOAT4  oceanBiomeTint3;
+
+    int32_t   oceanSketchMode;
+    float     oceanSketchExposure;
+    uint32_t  oceanSketchTonemap;
+    float     oceanSketchPad;
 };
-static_assert(sizeof(CDLODOceanCB_Data) == 320, "CDLODOceanCB_Data size mismatch with HLSL");
+static_assert(sizeof(CDLODOceanCB_Data) == 400, "CDLODOceanCB_Data size mismatch with HLSL");
 #endif
 
 #endif // WI_SHADERINTEROP_CDLOD_OCEAN_H

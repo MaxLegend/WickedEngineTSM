@@ -34,7 +34,7 @@ struct TreeImpostorSpeciesGPU
 	uint  pad1;
 };
 
-// Per placed plant (24 bytes). One of these per tree in the world, so it stays lean.
+// Per placed plant (28 bytes). One of these per tree in the world, so it stays lean.
 struct TreeImpostorInstanceGPU
 {
 	float posX;         // trunk base, world space
@@ -43,7 +43,15 @@ struct TreeImpostorInstanceGPU
 	float scale;
 	float yaw;          // radians, around +Y
 	uint  species;      // index into the species buffer
+	// BIOME TINT (socrep): the same per-plant albedo multiplier the mesh tree carries in its
+	// ObjectComponent::color, so a stand keeps its colour when it switches to billboards.
+	// Packed RGBA8 with rgb = tint * 0.5 (a multiplier may exceed 1, so the byte range is
+	// 0..2 — see TREE_IMPOSTOR_TINT_SCALE), a unused. 0xFFFFFFFF would mean tint 2; the CPU
+	// writes 0x80 per channel (= 1.0) for "no tint".
+	uint  tint;
 };
+// Byte-range scale of TreeImpostorInstanceGPU::tint: byte / 255 * TREE_IMPOSTOR_TINT_SCALE.
+#define TREE_IMPOSTOR_TINT_SCALE 2.0f
 
 // Push constants for the billboard draw (48 byte budget — this is 40).
 struct TreeImpostorPushConstants

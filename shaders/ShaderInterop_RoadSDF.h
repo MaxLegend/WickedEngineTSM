@@ -107,6 +107,19 @@ static const float ROAD_TYPE_JOINT_HALF = 0.7f;
 // 1.5 m reads as a proper junction apron on a 6 m carriageway. HARD CONSTRAINT: a ribbon can only
 // paint inside its own triangles, so this must stay <= ROAD_RIBBON_MARGIN_M or the fade is cut off
 // mid-ramp at the edge of the mesh. The two move together; the BuildRibbonMeshes log prints both.
+//
+// THIS IS THE ARTISTIC WIDTH ONLY, NOT THE RUNTIME ONE (socrep 2026-09-10). The PS widens the far
+// edge of the apron ramp to at least one pixel's worth of fwidth(dCov) — the same AA-floor pattern
+// aOwn already used (ownAA/fadeEnd) — because a fixed 1.5 m ramp goes sub-pixel once the camera is
+// far enough that one screen pixel covers more than 1.5 m of ground, and a sub-pixel smoothstep is
+// a threshold, not a ramp: neighbouring pixels' independently-interpolated dCov land on opposite
+// sides of it, which is a dither. That is what "the fix from 2026-09-09 came back, fainter, only
+// at distance" turned out to be — the SAME class of bug (a fixed-metre transition read by pixels
+// wider than the transition), just on the one ramp in this file that was never guarded by fwidth.
+// So the EFFECTIVE apron can grow up to 2.0 m at grazing/far pixels (clamp mirrors ownAA's), which
+// can exceed the ROAD_RIBBON_MARGIN_M budget below in the same rare extreme as ownAA already can —
+// accepted for the same reason: at that point the ribbon is a few screen pixels wide and a mid-ramp
+// truncation there is no longer visible as a hard line.
 static const float ROAD_SENIOR_BLEED_M = 1.5f;
 
 // =============================================================================
@@ -152,6 +165,18 @@ static const float ROAD_SENIOR_BLEED_M = 1.5f;
 // RAISED 2.0 -> 3.0 m on 2026-09-09 (third pass) because THREE things now have to fit inside it,
 // not two: the corner fillet (opaque, 1.5), the senior apron (fading, 1.5) and the new terrain
 // edge fade (fading, 1.2). The binding inequality is written out at ROAD_EDGE_FADE_M.
+//
+// RAISED 3.0 -> 3.5 m on 2026-09-10 for the GRAVEL PAD, which is the widest thing in the overhang
+// now: 1.5 m of opaque gravel plus the 1.2 m terrain fade behind it = 2.7, on top of the corner
+// fillet. The fillet paid for most of it by shrinking 1.5 -> 0.8 in the same pass, so the net cost
+// is half a metre of raster per side on a surface that is alpha-gated anyway.
+// RAISED AGAIN 3.5 -> 4.0 m the same day for the EDGE BREAK-UP: the noise can push the boundary out
+// by its full amplitude (0.3 m), and an overhang that stops short of that would clip the wobble
+// against a dead-straight mesh edge — the machined line the break-up exists to destroy, back again
+// and now in a place nothing else explains.
+// BACK DOWN 4.0 -> 3.0 m when the gravel pad was narrowed 1.5 -> 0.5: the binding term is now
+// max(apron 1.5, pad 0.5 + fade 1.2 + noise 0.3 = 2.0) = 2.0 on top of the 0.8 fillet = 2.8, so the
+// extra raster the wide pad needed is given back rather than left standing.
 static const float ROAD_RIBBON_MARGIN_M = 3.0f;
 
 // =============================================================================
@@ -174,13 +199,152 @@ static const float ROAD_RIBBON_MARGIN_M = 3.0f;
 // coverage ramps over the same ground composite as 1-(1-a)^2 and leave a bright terrain hairline
 // along every road once the edge goes sub-pixel. One ramp cannot do that, at any distance.
 //
-// THE BUDGET (a ribbon can only paint inside its own triangles):
-//     ROAD_CORNER_FILLET_M + max(ROAD_SENIOR_BLEED_M, ROAD_EDGE_FADE_M) <= ROAD_RIBBON_MARGIN_M
-//     1.5                  + max(1.5,                 1.2)              == 3.0   (exactly)
+// THE BUDGET (a ribbon can only paint inside its own triangles). Two things compete for the
+// overhang and they are mutually exclusive on the ground — the apron only exists where another
+// road's body lies under us, the gravel pad only where none does — so the budget takes the LARGER
+// of the two, not their sum:
+//     ROAD_CORNER_FILLET_M + max(ROAD_SENIOR_BLEED_M,
+//                                ROAD_GRAVEL_PAD_M + ROAD_EDGE_FADE_M + ROAD_EDGE_NOISE_M)
+//         <= ROAD_RIBBON_MARGIN_M
+//     0.8                  + max(1.5, 0.5 + 1.2 + 0.3)                              = 2.8
+// The noise term is there because the break-up can push the boundary OUTWARDS by its full
+// amplitude: coverage ends where dCov + n = fadeEnd, so with n = -amplitude the covered ground
+// reaches amplitude metres further than the analytic edge.
 // Exceed it and the fade is truncated at the edge of the mesh, which is a hard line again — the
-// precise defect this constant exists to remove. BuildRibbonMeshes prints all four numbers and the
+// precise defect this constant exists to remove. BuildRibbonMeshes prints all the numbers and the
 // verdict; the line to watch is "EDGE FADE: ... -> FITS".
 static const float ROAD_EDGE_FADE_M = 1.2f;
+
+// =============================================================================
+// GRAVEL BASE PAD — the unpaved shoulder a hard-surfaced road is laid on, in METRES OF GROUND
+// measured outwards from the kerb (socrep 2026-09-10; restored from the 2026-09-07 archive at
+// SocialistRepublic/acrhive/road_gravel_pad_2026-09-07/, rebuilt for the ribbon architecture).
+//
+// WHAT IT IS. A band of gravel around the carriageway of the HARD surfaces — asphalt, cobblestone
+// and concrete — so a paved road sits in a bed instead of being a coloured sticker on the grass.
+// The unpaved types (dirt, gravel, crushed) get none: they already ARE that material, and a pad
+// around them would just be a second, slightly different gravel.
+//
+// THE ONE INVARIANT THAT MUST SURVIVE — and it is what the original pad existed to protect. Before
+// the pad, the shoulder was shaded by a SEPARATE early-return path, so a road was two surfaces with
+// two independent coverage ramps; at distance the shared edge went sub-pixel, neither side covered
+// the pixel, and the terrain leaked through as a bright hairline along every road. So the pad is
+// NOT a second surface and NOT a second alpha: it widens the ONE existing coverage ramp (aOwn) and
+// changes only WHICH MATERIAL the covered fragment shows. There is still exactly one smoothstep
+// writing alpha in this shader. Never add a second one.
+//
+// WHERE IT IS SUPPRESSED, and why each case is load-bearing:
+//   * over ANOTHER ROAD's body (the aUnion gate) — that ground belongs to the junction, and the
+//     apron paints the road's own PAVED material there; gravel in a crossing would read as a hole;
+//   * on a pedestrian pavement — a footway has a kerb, not a shoulder (ROAD_RIBBON_CODE_PED);
+//   * on a building apron — it is cosmetic yard surfacing with no roadside at all.
+//
+// TILING is WORLD-PLANAR, not the road frame: gravel has no direction to align to, and the world
+// plane is continuous across a junction where the road frame hands over. 32 m matches the paved
+// deck and the terrain VT (~32 texels/m at "Maximum" with 1024 art), which is the whole reason the
+// archived version's 6.67 m tiling was fixed before it was cut. Mirrored on the CPU as
+// socrep::roads::kRoadGravelPadTileMeters, which is where the density check gets logged.
+// NARROWED 1.5 -> 0.5 m on 2026-09-10, on sight: at 1.5 the bed read as a gravel ROAD running
+// alongside the asphalt one rather than as its shoulder — it was as wide as a footway. A shoulder
+// is a hand's breadth of ballast that the paving stops short of, so it should only just show past
+// the kerb; the grounding work is done by the terrain fade and the contact band behind it, not by
+// the width of the gravel.
+static const float ROAD_GRAVEL_PAD_M      = 0.5f;
+static const float ROAD_GRAVEL_PAD_TILE_M = 32.0f;
+
+// =============================================================================
+// EDGE BREAK-UP — how far the coverage boundary is allowed to wander, in METRES OF GROUND, and the
+// size of the features it wanders with (socrep 2026-09-10).
+//
+// THE PROBLEM. Every ramp in this shader is a function of a DISTANCE FIELD, and a distance field's
+// iso-lines are geometrically exact: the outer edge of a road is a perfect offset curve of its
+// centreline. That is precisely what makes a road read as a sticker laid on the ground — nothing in
+// nature ends on a machined line. The fix is not a texture: it is to wobble the FIELD itself, so
+// every consumer of it (the coverage ramp, the kerb material handover, the contact band below)
+// inherits the same irregular boundary and they cannot disagree about where the edge is.
+//
+// WHY IT IS SAFE AGAINST THE ONE INVARIANT. Perturbing dCov does not add a ramp — there is still
+// exactly one smoothstep writing alpha, it just measures a slightly noisier distance. And because
+// ownAA is `fwidth(dCov)` taken AFTER the perturbation, the anti-aliasing floor automatically
+// accounts for the noise's own slope (amplitude/scale ~ 0.09 per metre against the field's own 1.0,
+// so it barely moves).
+//
+// IT FADES OUT WITH DISTANCE. Features 3.5 m across go sub-pixel eventually, and a sub-pixel noise
+// is just shimmer; the PS ramps the amplitude to zero as the world footprint of one pixel
+// approaches half the feature size. A road far away therefore ends on the clean analytic edge,
+// which is what you want there anyway.
+static const float ROAD_EDGE_NOISE_M       = 0.30f;
+static const float ROAD_EDGE_NOISE_SCALE_M = 3.5f;
+
+// =============================================================================
+// CONTACT OCCLUSION AT THE ROAD EDGE — the "the road is bedded in the ground, not glued on top of
+// it" cue, as a multiplier on the AO channel and a width in METRES OF GROUND (socrep 2026-09-10).
+//
+// WHY NOT A REAL CONTACT SHADOW. Screen-space contact shadows ray-march the depth buffer, and the
+// road deck is COPLANAR with the terrain it lies on — there is no height difference to march
+// against, so the technique returns nothing however it is tuned. What actually sells the contact is
+// ambient occlusion: the dirt in the angle between two surfaces is darker because less sky reaches
+// it. That is a material property, and this shader can simply write it.
+//
+// AND IT LANDS ON THE TERRAIN, NOT ONLY ON THE ROAD. Road ribbons are drawn AFTER the terrain, with
+// a real destination-read alpha blend, and their geometry overhangs the carriageway by
+// ROAD_RIBBON_MARGIN_M. So the fragments in that overhang are painting over already-shaded ground:
+// darkening them darkens the GROUND beside the road, which is exactly where a contact shadow
+// belongs. No second pass, no extra geometry, no depth trickery.
+//
+// The band is anchored to the OUTER end of the coverage (fadeEnd), not to the kerb: the boundary
+// the eye reads as "where the road stops" is where road-stuff meets terrain, which after the gravel
+// pad went in is the outside of the pad. Widened to the pixel footprint at distance so it cannot
+// alias into a dotted line.
+static const float ROAD_CONTACT_AO_M     = 0.8f;
+static const float ROAD_CONTACT_AO_FLOOR = 0.45f;
+
+// =============================================================================
+// LANE MARKINGS — the atlas layout, the style ids, and how a crossing treats them.
+// (socrep 2026-09-10: markings used to be ERASED inside a crossing; now they cross-fade.)
+//
+// WHY THE ERASE WAS WRONG. The rule was "a junction is bare asphalt", implemented as a hard
+// multiply by (1 - jbZone) over the crossing body. Two roads meeting therefore had their paint
+// deleted in a disc around the meeting point, which reads as a hole in the network rather than as
+// an intersection — and it deleted the paint of BOTH roads, including the one that runs straight
+// through. Real intersections keep their markings and simply lose definition where traffic wears
+// them; so the crossing now attenuates to ROAD_MARK_JUNCTION_FADE instead of to zero, over a
+// feather wide enough to read as wear rather than as a stencil.
+//
+// The two ribbons keep painting their OWN markings in their OWN frames, and because the senior one
+// is drawn last with its own alpha, the two sets composite over each other — that is the "flowing
+// into each other" part: no ribbon has to know anything about its neighbour's paint.
+//
+// THE ATLAS — the groundwork for several marking kinds. roadmark_albedo is treated as a COLUMN of
+// ROAD_MARK_ATLAS_ROWS equal rows stacked along V; a style is a row index. With one row (the art
+// shipping today) the remap is the identity, so nothing changes until a taller texture is dropped
+// in and this constant is raised. The PS wraps U and V FIRST and only then folds V into the row —
+// wrapping after the fold would tile the whole atlas and drag the neighbouring styles in. The V
+// gradient is divided by the row count for the same reason: an unscaled gradient makes the sampler
+// pick a mip for the FULL atlas height and rows bleed into one another two mips down.
+//
+// WHERE THE PER-ROAD SELECTOR WILL PLUG IN when there is more than one style: the road-type buffer
+// entry is full (32 B, see ROAD_TYPE_ENTRY_STRIDE) and all four userdata slots are taken, so the
+// cheapest channel is the ribbon's own seniority code — ROAD_RIBBON_CODE_SCALE is 32 today and the
+// UNORM16 stream resolves far more, so the code can grow a style field without a new vertex stream.
+// Until then every road uses ROAD_MARK_STYLE_DEFAULT.
+static const uint  ROAD_MARK_ATLAS_ROWS   = 1;
+static const uint  ROAD_MARK_STYLE_DEFAULT = 0;   // row 0 — the lane dash strip shipping today
+// Reserved ids for the styles already planned, so the numbering is fixed before the art exists:
+//   1 = solid centre line, 2 = double solid, 3 = stop line, 4 = crossing hatch.
+static const float ROAD_MARK_JUNCTION_FADE      = 0.55f;
+static const float ROAD_MARK_JUNCTION_FEATHER_M = 2.5f;
+// Width of the MATERIAL handover at the kerb (paved -> gravel). Not a coverage ramp: both sides are
+// fully covered here, this only crossfades the maps. Kept short so the kerb reads as a line; the PS
+// widens it to the pixel footprint at distance so it can never alias.
+static const float ROAD_GRAVEL_PAD_KERB_M = 0.35f;
+// Which surfaces get a pad, as a bitmask over RoadType. Lives here rather than in roads.json
+// because the per-type buffer entry is FULL (4 SRVs + 2 tiling floats + 2 material floats = 32 B)
+// and there is no free userdata slot to carry a per-type flag to the GPU.
+static const uint ROAD_GRAVEL_PAD_TYPE_MASK =
+	(1u << 4) |   // COBBLESTONE
+	(1u << 5) |   // ASPHALT
+	(1u << 6);    // CONCRETE
 
 // =============================================================================
 // JUNCTION FILLET — the ROUNDED corner where two roads meet: a real smooth union, at last.
@@ -213,7 +377,15 @@ static const float ROAD_EDGE_FADE_M = 1.2f;
 // ROAD_CORNER_FILLET_M or the clamp there cuts the fillet back into a straight bevel.
 //   k = 4.0  ->  the union grows by at most k/4 = 1.0 m, fillet radius ~2 m on a right-angle
 //                crossing. ROAD_CORNER_FILLET_M = 1.5 leaves head-room over that 1.0.
-static const float ROAD_JUNCTION_FILLET_M = 4.0f;
+//
+// LOWERED 4.0 -> 2.5 (socrep 2026-09-10, by request: "уменьши радиус скругления для перекрёстков").
+// The growth is k/4, so the blob now swells by at most 0.625 m instead of 1.0 and the corner radius
+// on a right-angle crossing drops from ~2 m to ~1.25 m — a junction reads as two streets meeting
+// rather than as a rounded blob. The side effect scales with it and is the reason not to go much
+// lower: two roads whose kerbs are closer than k/4 merge into one shape, and below ~2 m of k the
+// smooth union stops rounding the corner at all and the crossing goes back to a hard 90 degrees.
+// ROAD_CORNER_FILLET_M follows it down (it is the CLAMP on this growth and must stay above k/4).
+static const float ROAD_JUNCTION_FILLET_M = 2.5f;
 
 // =============================================================================
 // CORNER FILLET — the ROUNDED junction corner, restored (socrep 2026-09-09).
@@ -255,8 +427,14 @@ static const float ROAD_JUNCTION_FILLET_M = 4.0f;
 // read of a 1 m texel grid used to give away for free — about half a texel. It is now the CLAMP on
 // a real smooth union (ROAD_JUNCTION_FILLET_M), which grows the blob by up to k/4 = 1.0 m, so a
 // clamp of 0.5 would shave the new fillet straight back off into a bevel. 1.5 leaves head-room.
+//
+// LOWERED 1.5 -> 0.8 (socrep 2026-09-10) — it FOLLOWS ROAD_JUNCTION_FILLET_M down, it is not an
+// independent taste knob. That constant went 4.0 -> 2.5, so the union's growth went 1.0 -> 0.625 m,
+// and a clamp of 1.5 would now sit far above anything the smooth union can produce: the opaque
+// overhang would be reserved for a fillet that no longer exists, and it is exactly the part of the
+// ribbon budget the gravel pad needs. 0.8 keeps a little head-room over 0.625 and nothing more.
 // =============================================================================
-static const float ROAD_CORNER_FILLET_M = 1.5f;
+static const float ROAD_CORNER_FILLET_M = 0.8f;
 
 // OWNERSHIP TEST tolerance, in metres. NO LONGER READ BY THE PIXEL SHADER (socrep 2026-09-09):
 // the medial-split ownership test it belonged to is deleted, because "the true owner is never
@@ -271,6 +449,124 @@ static const float ROAD_RIBBON_OWN_EPS = 0.05f;
 // carriageway the game can build; 64 m leaves a 21-lane road head-room and still resolves the
 // width to 64/65535 ≈ 1 mm, which is far below anything the tiling can notice.
 static const float ROAD_RIBBON_WIDTH_SCALE = 64.0f;
+
+// =============================================================================
+// RIBBON SENIORITY CODE — the divisor that packs it into the UNORM `atlas`.x stream, and the three
+// bands the code is split into. Shared with RoadSDFSystem::BuildRibbonMeshes; it used to be a bare
+// 16 written out in both files, which is exactly how two halves of an encoding drift apart.
+//
+//   0                     = NOT a ribbon (the grid mesh and bridge decks leave the stream absent,
+//                           so it reads back as zero)
+//   ROAD_RIBBON_CODE_ROAD   + roadType = an ordinary road    (1 .. 7)
+//   ROAD_RIBBON_CODE_APRON  + roadType = a building apron    (9 .. 15)
+//   ROAD_RIBBON_CODE_PED    + PATHtype = a pedestrian path   (17 .. 23)
+//
+// THE PED BAND CARRIES A PATH TYPE, NOT A ROAD TYPE (socrep 2026-09-12). Footpaths are their own
+// surface family — socrep::roads::PathType, textured from resources/config/footpaths.json — and
+// the type buffer holds their materials in a second bank of entries, ROAD_PATH_SLOT_BASE +
+// pathType (8 .. 14), so a "paving slabs" footway never has to borrow a carriageway's material.
+// The SDF bake still sees the footpath as a road of the SAME INDEX (PathType mirrors RoadType
+// 0..6 one-to-one: dirt/gravel/crushed/slabs~panel/pavers~cobble/asphalt/concrete), so the
+// coverage shape, the union and the joint fields are untouched — only the material lookup changed.
+//
+// WHY PEDESTRIAN PATHS NEEDED THEIR OWN BAND (socrep 2026-09-10). A pavement is not a carriageway:
+// it runs ALONGSIDE a road for its whole length instead of crossing it, and where the two touch
+// there is a kerb, not a material joint. The apron and the corner fillet exist to hide the seam
+// where two carriageways MEET, and they are gated only by "is there another road's body under me"
+// — which is true along every metre of a pavement laid beside a street. So whichever of the two
+// ranked higher painted metres of its own surface over the other: with pavements senior (they are
+// CONCRETE, which used to be the top of the surface ranking) a concrete tongue lay over the
+// asphalt; with roads senior — the ordering lane count now produces — an asphalt tongue would lie
+// over 2 m of a 3 m pavement instead. Neither is right, and no ranking fixes it, because the
+// lapping itself is what does not belong here.
+// A pavement therefore paints its OWN carriageway and nothing else: no fillet, no apron, no lane
+// markings — and it is emitted LAST, so a road's apron reaching onto it is repainted by the
+// pavement's own full-alpha surface. Both directions of the tongue are gone by construction.
+// The band costs nothing: the scale moved 16 -> 32, and a UNORM16 resolves 32 steps exactly.
+//
+// BRIDGE DECKS ARE RIBBONS TOO (socrep 2026-09-12). The same word now also carries the SDF ARRAY
+// SLICE the deck's segment was baked into (ComputeStructBand, 0 = ground, 1..4 = stack bands):
+//   packed = code + slice * ROAD_RIBBON_SLICE_MUL,   code = packed % SLICE_MUL, slice = packed / SLICE_MUL
+// The scale moved 32 -> 256 to make room (8 slices x 32 codes); a UNORM16 resolves 256 steps with
+// 255 spare quanta per step, so round() is exact. A non-zero slice is ALSO the "this is a deck"
+// bit: a deck gets no gravel pad, no edge noise and no ground fade — its kerb is a line on a
+// concrete slab, and the slab (BridgeSystem's swept profile) is what shows past it.
+static const float ROAD_RIBBON_CODE_SCALE = 256.0f;
+static const uint  ROAD_RIBBON_SLICE_MUL  = 32u;
+static const uint  ROAD_RIBBON_CODE_ROAD  = 1u;
+static const uint  ROAD_RIBBON_CODE_APRON = 9u;
+static const uint  ROAD_RIBBON_CODE_PED   = 17u;
+
+// =============================================================================
+// FOOTPATHS — their own surface family (socrep 2026-09-12).
+//
+// A pedestrian path used to be "a 1-lane road of some RoadType": it borrowed the carriageway's
+// material and the carriageway's soft, noisy shoulder. It is now its own kind of surface:
+//   * ITS OWN TYPES: socrep::roads::PathType (ROAD_PATH_TYPE_COUNT of them), each with its own
+//     albedo/normal/surface/displacement, tiling and material knobs from footpaths.json;
+//   * ITS OWN BANK in the type buffer: entries ROAD_PATH_SLOT_BASE .. +COUNT-1 (8 .. 14). Entry 7
+//     stays the junction/joint/display-chain entry, entry 15 is spare. The ribbon's vertex code
+//     (ROAD_RIBBON_CODE_PED + pathType) is what selects the entry — the SDF never sees a path type;
+//   * ITS OWN EDGE: a laid footway ends on a kerb or a cut edge, not on a road's crumbling shoulder,
+//     so its terrain fade and edge break-up are the two narrower numbers below. Same single
+//     coverage ramp as the road (the one-alpha invariant is untouched), just a shorter one.
+// MUST match the CPU: RoadSDFSystem::m_roadTypeEntries has ROAD_TYPE_ENTRY_COUNT entries and
+// BuildRoadTypeTextureBuffer fills the path bank from RoadSDFConfig::pathTexturePaths.
+static const uint  ROAD_PATH_TYPE_COUNT   = 7u;
+static const uint  ROAD_PATH_SLOT_BASE    = 8u;
+static const uint  ROAD_TYPE_ENTRY_COUNT  = 16u;
+static const float ROAD_PATH_EDGE_FADE_M  = 0.35f;  // road: ROAD_EDGE_FADE_M  = 1.2
+static const float ROAD_PATH_EDGE_NOISE_M = 0.08f;  // road: ROAD_EDGE_NOISE_M = 0.30
+
+// =============================================================================
+// DEAD-END CAP (socrep 2026-09-14) — how a road ENDS, in METRES OF GROUND past its end face.
+//
+// WHAT WAS MISSING. dOwn was |lat - halfW| - halfW: a LATERAL distance only, so a ribbon's
+// coverage had no idea where the road stopped along its length — the strip simply ended on the
+// terminal station's flat cross-section and the surface was cut off on a hard line (every side
+// dissolves into the ground over ROAD_EDGE_FADE_M, the two ends did not dissolve at all).
+//
+// HOW IT WORKS. The ribbon now carries a LONGITUDINAL signed distance past each terminal face in
+// its VERTEX COLOUR (R = past the start face, G = past the end face; see the encoding below), and
+// BuildRibbonMeshes emits ROAD_END_EXT_M of extra strip past a DEAD-END terminal for the cap to
+// be rasterised on. dOwn becomes the 2-D box distance of (lateral, longitudinal), so the outer
+// corners of the cap are round (Euclidean), and EVERYTHING downstream — the one coverage ramp, the
+// gravel pad handover, the edge break-up, the contact band — inherits the end edge for free
+// because they all read dCov. Still exactly one smoothstep writes alpha.
+//
+// THE CAP IS WIDER AND ROUGHER THAN THE SIDE. A road end is where the paving crew stopped: the
+// gravel bed runs out past the last slab, so the pad is wider (ROAD_END_PAD_M vs ROAD_GRAVEL_PAD_M),
+// the terrain fade longer and the break-up amplitude larger. The side numbers blend into the end
+// numbers over the last ROAD_END_ZONE_M before the face (wEnd in the PS), so the side shoulder
+// widens smoothly into the cap instead of stepping.
+//
+// WHERE THERE IS NO CAP: a terminal that meets another road end (a joint or a junction — the SDF
+// union and the corner fillet shape those), a terminal sitting on another road's body (a T), a
+// bridge deck (ends on its abutment), a tunnel and a building apron. Those terminals carry the
+// "no cap" value, and the box distance collapses to the plain lateral one — bit-for-bit what it
+// was before.
+//
+// BUDGET (longitudinal): PAD + FADE + NOISE = 1.2 + 1.6 + 0.55 = 3.35 <= ROAD_END_EXT_M = 4.0.
+// BUDGET (lateral, inside the end zone): the same 3.35 <= ROAD_END_MARGIN_M = 4.5 — the strip's
+// lateral overhang is widened from ROAD_RIBBON_MARGIN_M to this over the end zone, because the
+// wider pad + fade would otherwise be clipped by the mesh edge (a hard line, the exact defect the
+// cap exists to remove). BuildRibbonMeshes prints both budgets and the verdict ("END CAP: ... FITS").
+static const float ROAD_END_PAD_M        = 1.2f;   // gravel pad past a dead-end face (side: ROAD_GRAVEL_PAD_M = 0.5)
+static const float ROAD_END_FADE_M       = 1.6f;   // terrain fade past the end pad (side: ROAD_EDGE_FADE_M = 1.2)
+static const float ROAD_END_NOISE_M      = 0.55f;  // edge break-up amplitude at the end (side: ROAD_EDGE_NOISE_M = 0.30)
+static const float ROAD_END_ZONE_M       = 2.0f;   // side numbers blend into the end numbers over this much BEFORE the face
+static const float ROAD_END_EXT_M        = 4.0f;   // strip geometry emitted past a dead-end face
+static const float ROAD_END_MARGIN_M     = 4.5f;   // lateral overhang of the end zone + the cap
+static const float ROAD_PATH_END_FADE_M  = 0.6f;   // footpath end fade (side: ROAD_PATH_EDGE_FADE_M = 0.35)
+static const float ROAD_PATH_END_NOISE_M = 0.16f;  // footpath end break-up (side: 0.08)
+static const float ROAD_PATH_END_EXT_M   = 1.5f;   // strip geometry past a footpath's dead end
+// VERTEX-COLOUR ENCODING of the two longitudinal distances (R8G8B8A8_UNORM, read as input.color):
+//     c = (RANGE - d) / (2 * RANGE),   d = RANGE - 2 * RANGE * c,   d clamped to [-RANGE, +RANGE]
+// Chosen so that WHITE decodes to d = -RANGE = "deep inside, no cap": a mesh with no colour stream
+// at all (the legacy grid, the BridgeSystem deck) reads back white from GetVertexColor() and is
+// therefore untouched. 8 bits over 16 m = 6.3 cm per step at the vertices; the value is linear
+// along the strip, so the face (d = 0) is exact at its station.
+static const float ROAD_END_ENC_RANGE_M  = 8.0f;
 
 // Band period, in metres ACROSS the carriageway, of the black/white test pattern drawn by road
 // debug mode 15 (UV_V1). It was the surface itself for one iteration, before the real material set
@@ -382,6 +678,28 @@ static const int ROAD_DEBUG_METALNESS    = 10; // Surface .B — metalness; a ro
 // drawn too. That is the point: the polygon budget is spent on geometry you cannot otherwise see.
 // Density is one number, RoadSDFConfig::roadRibbonStepM (0 = follow the terrain cell size).
 static const int ROAD_DEBUG_WIREFRAME    = 11; // Polygon mesh of the road ribbons
+// --- the ribbon code stream, as the PS actually decodes it (socrep 2026-09-12) ----------------
+// RIBBON CODE paints what section 1 of the PS decodes from the `atlas.x` vertex stream — the
+// seniority code and the SDF slice — per PIXEL, BEFORE the coverage / height discard, opaque:
+//   GREEN (lighter = higher type)  ground road          BLUE (lighter = higher slice)  bridge deck
+//   YELLOW  building apron         CYAN  pedestrian path       RED  decodes to 0 (= "not a ribbon")
+//   MAGENTA the interpolated value sits BETWEEN two integer codes — this pixel lies in a quad
+//           whose two ends carry DIFFERENT codes. A vertex attribute is interpolated linearly
+//           across the quad, and this word is CATEGORICAL: between a deck station (code + 32) and
+//           a ground station (code) it sweeps through every code in between — codes 0 (not a
+//           ribbon: legacy path, wrong slice, height discard), 7..31 (apron / footpath bands,
+//           clamped types) — which is the stripe of garbage at every deck/road joint. NORM: no
+//           magenta and no red anywhere; BuildRibbonMeshes splits a chain at every code change
+//           into two coincident stations (DECK SEAMS log) precisely so no quad can straddle two.
+static const int ROAD_DEBUG_RIBBON_CODE  = 12; // Decoded ribbon code / slice per pixel, mixed = magenta
+// PLANNING SKETCH (socrep 2026-09-15). Not a diagnostic: the road painted as a flat, display-exact
+// CATEGORY colour (socrepSketchHF.hlsli SKETCH_CAT_ROAD_RGB) with a hard AA kerb, no lighting, no
+// fade / pad / apron, no fog. The planning sketch filter (sketchPostprocessCS) classifies pixels by
+// hue, so this is how a built road tells the filter "I am a road" — it then draws kerb lines and
+// keeps the paper bare inside. RoadSDFSystem::SetPlanningMode switches every chunk material here
+// and back (the previous mode is restored), the same userdata.z path the debug modes use.
+static const int ROAD_DEBUG_SKETCH       = 13;
+static const int ROAD_DEBUG_LAST         = 13; // highest enumerated mode (UI / SetShaderDebugMode range)
 
 // TEXEL-DENSITY CHECKER (Texel Density debug panel). userdata.z carries ONE int and all four
 // userdata slots are already taken (SDF index / texScale / debug mode / road-type buffer), so
@@ -416,17 +734,23 @@ static const uint ROAD_TONEMAP_ACES     = 4;
 
 // Road type constants — MUST match socrep::roads::RoadType (RoadSDFSystem.h)
 //
-// THE ORDER IS THE SENIORITY RANKING, NOT A NAMING ACCIDENT. Dirt is the most junior surface and
-// concrete the most senior, and the value itself is the rank. Two consequences already depend on
-// it and a third is planned, so this list must never be reordered or have a type inserted in the
-// middle without moving everything that reads it:
-//   * SURFACE OWNERSHIP — where two coverages overlap, the senior one keeps its FULL width and the
-//     junior one butts into its kerb (roadSDF_renderPS, the seniority discard). Without it the two
-//     split the overlap on the medial line and interlock as triangles, which is how a dirt track
-//     ended up driving a wedge into the asphalt it joins.
+// THE ORDER IS THE SURFACE RANKING, NOT A NAMING ACCIDENT. Dirt is the most junior surface and
+// concrete the most senior, and the value itself is that rank, so this list must never be reordered
+// or have a type inserted in the middle without moving everything that reads it:
+//   * SURFACE OWNERSHIP — where two coverages overlap, the senior one is painted over the junior.
+//     There is no longer a discard doing this: BuildRibbonMeshes emits the strips in rank order and
+//     the later strip simply paints over the earlier one (the road PSO writes no depth).
 //   * MATERIAL JOINT — the canonical (low, high) pair the bake publishes is sorted by this value.
 //   * RIGHT OF WAY — the priority-to-the-right rules will read the same ranking, so a junction's
 //     traffic behaviour and its looks stay derived from one number.
+//
+// IT IS ONLY HALF THE SENIORITY RANK (socrep 2026-09-10). The draw order is sorted by
+//     rank = laneCount * ROAD_TYPE_COUNT + type
+// i.e. WIDTH first and this ordering second, because width is the better proxy for "which of the
+// two is the major road". Reason it had to change: every pedestrian pavement is CONCRETE with
+// laneCount 1, which is the TOP of the list below — a 1 m footway outranked a six-lane highway and
+// painted its apron over the carriageway at every kerb. At equal lane count this ordering decides,
+// exactly as before. The full derivation is at the roadRank block in RoadSDFSystem::BuildRibbonMeshes.
 // A BUILDING APRON ranks below every road regardless of the surface it copied: it is cosmetic yard
 // asphalt, and a street crossing a yard is laid through it. The ribbon encodes that by carrying
 // type+9 instead of type+1 in its seniority code.

@@ -116,6 +116,8 @@
 #include "objectHF.hlsli"
 #include "ShaderInterop_RoadSDF.h"
 #include "texelChecker.hlsli"
+#include "socrepDisplayInverseHF.hlsli"   // display-chain inverse (debug views + the planning sketch)
+#include "socrepSketchHF.hlsli"           // planning-sketch category colours (ROAD_DEBUG_SKETCH)
 
 // =============================================================================
 // Decode packed G channel: intH + roadType * 0.01 + fracH * 0.001
@@ -345,59 +347,53 @@ float2 RoadPOM(Texture2D<float4> dispTex, float2 baseUV, float2 dx, float2 dy,
 // The values are clamped just under 1: every tone curve is asymptotic, so v = 1 has no finite
 // pre-image and would return +inf (which bloom would then smear over the screen).
 // =============================================================================
-// Numerically inverted from the two matrices in tonemapCS.hlsl (det 0.430026 / 1.853591). Sanity
-// check if they are ever re-derived: every row of both originals sums to 1, so every row of both
-// inverses must sum to 1 as well — which these do to five decimals.
-static const float3x3 ACESInputMatInv =
-{
-    { 1.76474f, -0.67578f, -0.08896f},
-    {-0.14703f,  1.16025f, -0.01322f},
-    {-0.03634f, -0.16244f,  1.19877f}
-};
-static const float3x3 ACESOutputMatInv =
-{
-    {0.64304f, 0.31119f, 0.04578f},
-    {0.05927f, 0.93144f, 0.00929f},
-    {0.00596f, 0.06393f, 0.93012f}
-};
-
-float3 RRTAndODTFitInverse(float3 y)
-{
-    // y = (v^2 + 0.0245786 v - 0.000090537) / (0.983729 v^2 + 0.432951 v + 0.238081)
-    // => (1 - 0.983729 y) v^2 + (0.0245786 - 0.432951 y) v - (0.000090537 + 0.238081 y) = 0
-    float3 a = 1.0f      - 0.983729f * y;
-    float3 b = 0.0245786f - 0.432951f * y;
-    float3 c = -(0.000090537f + 0.238081f * y);
-    float3 disc = max(b * b - 4.0f * a * c, 0.0f);
-    // The physical root is the positive one; `a` stays positive for every y a display can hold.
-    return (-b + sqrt(disc)) / (2.0f * max(a, 1e-4f));
-}
-
+// The inversion itself (matrices, RRTAndODTFit inverse, the curve switch) now lives in
+// socrepDisplayInverseHF.hlsli so the water / ocean sketch views can hit the SAME display colours;
+// this wrapper keeps the road's call sites unchanged. ROAD_TONEMAP_* ids == SOCREP_TONEMAP_*.
 float3 RoadDebugDisplay(float3 v, float exposure, uint tonemapMode)
 {
-    v = saturate(v);
-    float invE = 1.0f / max(exposure, 1e-3f);
+    return SocrepDisplayToScene(v, exposure, tonemapMode);
+}
 
-    [branch]
-    if (tonemapMode == ROAD_TONEMAP_ACES || tonemapMode == ROAD_TONEMAP_REINHARD)
-    {
-        // Undo the display encode. ApplySRGBCurve_Fast in tonemapCS is the 1/2.2 power form, so
-        // its inverse is pow(v, 2.2) — matched deliberately, not the piecewise sRGB standard.
-        float3 lin = pow(min(v, 0.985f), 2.2f);
-        float3 pre;
-        [branch]
-        if (tonemapMode == ROAD_TONEMAP_ACES)
-        {
-            float3 ap1 = mul(ACESOutputMatInv, lin);
-            pre = mul(ACESInputMatInv, RRTAndODTFitInverse(ap1));
-        }
-        else
-        {
-            pre = lin / max(1.0f - lin, 1e-3f);      // inverse Reinhard
-        }
-        return max(pre, 0.0f) * invE;
-    }
-    return v * invE;   // unknown curve: exposure only
+// =============================================================================
+// EDGE BREAK-UP NOISE — world-space value noise used to wobble the coverage DISTANCE FIELD.
+//
+// Pipeline stage: Pixel Shader. Two properties are load-bearing and neither is negotiable:
+//   * WORLD-SPACE input, so the pattern is nailed to the ground and does not swim when the camera
+//     moves — a screen- or UV-space noise on an edge reads as crawling dirt;
+//   * C1 CONTINUOUS (the smoothstep interpolant below, not a raw lerp), because ownAA is
+//     fwidth(dCov) taken after the perturbation. A noise with kinked derivatives would spike that
+//     anti-aliasing floor along every lattice line and print the noise's own grid onto the edge.
+//
+// Hash is Dave Hoskins' hash12: one frac-dot-frac round, no trig, no texture, and no visible
+// lattice resonance with the world grid at the scales this is used at.
+// =============================================================================
+float RoadHash12(float2 p)
+{
+    float3 p3 = frac(float3(p.x, p.y, p.x) * 0.1031f);
+    p3 += dot(p3, p3.yzx + 33.33f);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float RoadValueNoise(float2 p)
+{
+    float2 i = floor(p);
+    float2 f = frac(p);
+    f = f * f * (3.0f - 2.0f * f);   // C1 interpolant — see the note above
+    float a = RoadHash12(i);
+    float b = RoadHash12(i + float2(1.0f, 0.0f));
+    float c = RoadHash12(i + float2(0.0f, 1.0f));
+    float d = RoadHash12(i + float2(1.0f, 1.0f));
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+
+// Two octaves, returned in [-1, 1]. The second is deliberately at 2.37x rather than 2x: an exact
+// octave doubling lines both lattices up and the sum shows a square grid at the shared period.
+float RoadEdgeNoise(float2 worldXZ, float scaleM)
+{
+    float2 p = worldXZ / max(scaleM, 0.01f);
+    float  n = RoadValueNoise(p) * 0.65f + RoadValueNoise(p * 2.37f) * 0.35f;
+    return n * 2.0f - 1.0f;
 }
 
 // =============================================================================
@@ -429,9 +425,10 @@ float4 main(PixelInput input) : SV_TARGET
     float4 sdfPacked = float4(1000.0f, 0.0f, 0.0f, 10.5f);
 
     // ROAD RIBBON MARKER — decoded first, because it decides how uvset_1 is read.
-    // The atlas stream is R16G16_UNORM in [0,1]: .x = (roadType + 1)/16, which is non-zero only on
-    // ribbon vertices (the chunk grid and the bridge deck leave the stream absent, so it reads back
-    // as 0) and carries the road's OWN type; .y = the road's half-width normalised by
+    // The atlas stream is R16G16_UNORM in [0,1]: .x = code / ROAD_RIBBON_CODE_SCALE, which is
+    // non-zero only on ribbon vertices (the chunk grid and the bridge deck leave the stream absent,
+    // so it reads back as 0) and carries the surface's OWN type plus its BAND — road, building
+    // apron or pedestrian path; .y = the road's half-width normalised by
     // ROAD_RIBBON_WIDTH_SCALE. See ShaderInterop_RoadSDF.h for why the frame itself cannot live
     // here and the width cannot live in a uvset.
     //
@@ -439,18 +436,43 @@ float4 main(PixelInput input) : SV_TARGET
     // the SDF is a POINT sample that flips between texels wherever the runner-up changes, so a
     // material chosen from it dithers. A vertex attribute is exact and stable.
     float2 ribbonAtl   = input.atl;
-    uint   ribbonCode  = (uint)max(round(ribbonAtl.x * 16.0f), 0.0f);   // 0 = not a ribbon
+    // packed = code + slice * ROAD_RIBBON_SLICE_MUL (see the interop header). The slice is the SDF
+    // array layer a BRIDGE DECK ribbon samples; a non-zero slice is also the "elevated deck" bit.
+    uint   ribbonPacked = (uint)max(round(ribbonAtl.x * ROAD_RIBBON_CODE_SCALE), 0.0f);
+    uint   ribbonCode   = ribbonPacked % ROAD_RIBBON_SLICE_MUL;     // 0 = not a ribbon
+    uint   ribbonSlice  = ribbonPacked / ROAD_RIBBON_SLICE_MUL;     // 0 = ground road
     bool   onRibbon    = (ribbonCode > 0u);
-    bool   ribbonApron = (ribbonCode >= 9u);                            // cosmetic yard asphalt
+    bool   ribbonDeck  = onRibbon && (ribbonSlice > 0u);           // bridge deck ribbon
+    // Three bands, highest first — see ROAD_RIBBON_CODE_SCALE in the interop header.
+    bool   ribbonPed   = (ribbonCode >= ROAD_RIBBON_CODE_PED);          // pavement: never laps
+    bool   ribbonApron = !ribbonPed && (ribbonCode >= ROAD_RIBBON_CODE_APRON); // cosmetic yard asphalt
+    uint   ribbonBase  = ribbonPed   ? ROAD_RIBBON_CODE_PED
+                       : (ribbonApron ? ROAD_RIBBON_CODE_APRON : ROAD_RIBBON_CODE_ROAD);
+    // On a footpath this is a PATH type (socrep::roads::PathType), on anything else a road type —
+    // both families are 7 wide, so one clamp serves both (see ROAD_PATH_TYPE_COUNT).
     uint   ribbonType  = onRibbon
-                       ? min(ribbonCode - (ribbonApron ? 9u : 1u), ROAD_TYPE_COUNT - 1u) : 0u;
+                       ? min(ribbonCode - ribbonBase,
+                             (ribbonPed ? ROAD_PATH_TYPE_COUNT : ROAD_TYPE_COUNT) - 1u) : 0u;
     float  ribbonHalfW = ribbonAtl.y * ROAD_RIBBON_WIDTH_SCALE;
     float2 ribbonFrame = uvsets.zw;   // (lateral metres from the kerb, arc metres) — ribbons only
 
-    // uvset_1.x is the SDF array slice on the grid mesh and on bridge decks; on a ribbon that slot
-    // holds the lateral instead, and ribbons are ground-only by construction (elevated segments are
-    // skipped in BuildRibbonMeshes and drawn by BridgeSystem), so the slice is 0 there.
-    int sliceIdx = onRibbon ? 0 : clamp((int)(uvsets.z + 0.5f), 0, 63);
+    // DEAD-END CAP (socrep 2026-09-14) — the ribbon's LONGITUDINAL edge, from the vertex colour.
+    // R = signed metres past the START face, G = past the END face, both encoded as
+    // c = (RANGE - d) / (2 RANGE), so a WHITE colour (no colour stream at all: the legacy grid, the
+    // BridgeSystem deck) decodes to -RANGE = "deep inside, no cap". A terminal that is not a dead
+    // end (a joint, a junction, a T, a deck) carries that same value from the CPU, and the box
+    // distance below then collapses to the plain lateral one. Encoding: ROAD_END_ENC_RANGE_M.
+    // input.color is the material base colour x instance colour x vertex colour — the chunk
+    // material and the chunk object are both white, so this IS the vertex colour.
+    float2 endEnc = (float2)input.color.rg;
+    float  dEndS  = ROAD_END_ENC_RANGE_M - 2.0f * ROAD_END_ENC_RANGE_M * endEnc.x;
+    float  dEndE  = ROAD_END_ENC_RANGE_M - 2.0f * ROAD_END_ENC_RANGE_M * endEnc.y;
+    float  dEnd   = (onRibbon && !ribbonDeck) ? max(dEndS, dEndE) : -ROAD_END_ENC_RANGE_M;
+
+    // uvset_1.x is the SDF array slice on the grid mesh and on the legacy BridgeSystem deck; on a
+    // ribbon that slot holds the lateral instead, and the slice travels in the packed atlas code
+    // (ribbonSlice) — 0 for a ground road, the stack band for a bridge deck ribbon.
+    int sliceIdx = onRibbon ? (int)ribbonSlice : clamp((int)(uvsets.z + 0.5f), 0, 63);
 
     [branch]
     if (sdfTexIdx >= 0)
@@ -598,7 +620,19 @@ float4 main(PixelInput input) : SV_TARGET
     float3 worldPos = input.GetPos3D();
 
     // MY OWN carriageway. |lat - halfW| - halfW is the signed distance to this road's two kerbs.
-    float dOwn  = abs(ribbonFrame.x - ribbonHalfW) - ribbonHalfW;
+    float dOwnLat = abs(ribbonFrame.x - ribbonHalfW) - ribbonHalfW;
+    // ... AND my own two END FACES (socrep 2026-09-14). dOwn is the 2-D box distance of
+    // (lateral, longitudinal): inside the road (both negative) it is the larger of the two, i.e.
+    // whichever edge is nearer; past an outer corner it is Euclidean, so the cap's corners are
+    // ROUND. With dEnd = -RANGE (no cap) the expression is bit-for-bit the lateral distance.
+    // Everything downstream reads dOwn / dCov, so the end edge gets the same single coverage
+    // ramp, the same gravel handover, the same break-up and the same contact band as the sides.
+    float2 qEnd = float2(dOwnLat, dEnd);
+    float dOwn  = length(max(qEnd, 0.0f)) + min(max(qEnd.x, qEnd.y), 0.0f);
+    // END ZONE weight: 0 along the body, 1 at and past a dead-end face, blended over the last
+    // ROAD_END_ZONE_M. Selects the wider/rougher end numbers (pad, fade, break-up) below; taken
+    // from the RAW dEnd, before the noise touches dCov.
+    float wEnd  = smoothstep(-ROAD_END_ZONE_M, 0.0f, dEnd);
 
     // CORNER FILLET — the rounded junction corner, restored 2026-09-09. The full derivation is in
     // ShaderInterop_RoadSDF.h (ROAD_CORNER_FILLET_M); the short version:
@@ -626,8 +660,38 @@ float4 main(PixelInput input) : SV_TARGET
     float hSmooth = saturate((ROAD_JUNCTION_FILLET_M - roadGap) / ROAD_JUNCTION_FILLET_M);
     float dSmooth = d1 - hSmooth * hSmooth * ROAD_JUNCTION_FILLET_M * 0.25f;
 
-    float kFillet = min(ROAD_CORNER_FILLET_M, ROAD_RIBBON_MARGIN_M);   // cannot paint past the mesh
+    // A PAVEMENT GETS NO FILLET (socrep 2026-09-10). The fillet rounds the corner where two
+    // CARRIAGEWAYS meet; a pedestrian path runs beside a road rather than into it, so the same rule
+    // would paint its concrete opaquely up to 1.5 m into the carriageway along its whole length.
+    // See ROAD_RIBBON_CODE_SCALE for why the pavement is a band of its own and not a rank.
+    float kFillet = (onRibbon && ribbonPed) ? 0.0f
+                                            : min(ROAD_CORNER_FILLET_M, ROAD_RIBBON_MARGIN_M);
     float dCov    = min(dOwn, max(dSmooth, dOwn - kFillet));
+
+    // EDGE BREAK-UP (socrep 2026-09-10) — wobble the FIELD, not the alpha.
+    //
+    // Everything downstream reads dCov: the coverage ramp, the kerb handover to the gravel pad and
+    // the contact band. Perturbing the field itself is therefore the one place where an irregular
+    // boundary can be introduced without any two of those three disagreeing about where the edge
+    // is — and it adds no second ramp, so the single-coverage invariant is untouched.
+    //
+    // The amplitude fades to zero as one pixel grows to half a noise feature: below that the wobble
+    // is sub-pixel and would only shimmer, and a distant road is better off ending on its clean
+    // analytic edge. fwidth() here runs in UNIFORM control flow, and the noise is applied with a
+    // select rather than a branch for the same reason — ownAA below is fwidth(dCov) and would be
+    // undefined at the boundary of a divergent branch.
+    float pxWorldEdge = fwidth(worldPos.x) + fwidth(worldPos.z);
+    float noiseFade   = saturate(1.0f - pxWorldEdge / (ROAD_EDGE_NOISE_SCALE_M * 0.5f));
+    // A bridge DECK keeps a straight kerb: the wobble models a road edge crumbling into soil, and
+    // there is no soil on a concrete slab. A FOOTPATH keeps most of its line too: a laid footway
+    // is cut or kerbed, so it gets the narrower amplitude (ROAD_PATH_EDGE_NOISE_M) — enough to
+    // break a machined offset curve, not enough to read as a crumbling shoulder.
+    float edgeNoise   = (onRibbon && !ribbonDeck) ? RoadEdgeNoise(worldPos.xz, ROAD_EDGE_NOISE_SCALE_M) : 0.0f;
+    // The END of a road crumbles more than its side (socrep 2026-09-14): the amplitude grows to
+    // ROAD_END_NOISE_M over the end zone. Same noise field, same single ramp — only the amplitude.
+    float edgeNoiseM  = ribbonPed ? lerp(ROAD_PATH_EDGE_NOISE_M, ROAD_PATH_END_NOISE_M, wEnd)
+                                  : lerp(ROAD_EDGE_NOISE_M,      ROAD_END_NOISE_M,      wEnd);
+    dCov += edgeNoise * edgeNoiseM * noiseFade;
 
     // THE ROAD'S EDGE INTO THE GROUND (socrep 2026-09-09) — one ramp, not two.
     //
@@ -638,9 +702,37 @@ float4 main(PixelInput input) : SV_TARGET
     // hairline along every road once the edge goes sub-pixel — the defect the archived gravel pad
     // existed to prevent. Near the camera the fade wins (a soft metre-wide shoulder); far away the
     // AA floor wins (a crisp one-pixel edge). Nothing in between is ever a hard line.
+    // THE GRAVEL PAD WIDENS THIS RAMP — IT DOES NOT ADD ONE (socrep 2026-09-10).
+    //
+    // A hard-surfaced road (asphalt / cobblestone / concrete) is laid on a gravel bed, and that bed
+    // shows as a band around the carriageway. It is tempting to shade that band separately — and
+    // that is exactly what the 2026-09-07 archive exists to warn against: a separate path made the
+    // road TWO surfaces with two independent coverage ramps, and once the shared edge went sub-pixel
+    // neither covered the pixel and the terrain leaked through as a bright hairline along every
+    // road. So the pad is a MATERIAL, not a surface: the single smoothstep below simply starts its
+    // fall `padOuter` metres further out, and section 3d-ter decides which material the (fully
+    // covered) fragment shows. With padOuter = 0 the expression is bit-for-bit what it was.
+    //
+    // Which surfaces get one comes from the VERTEX type — exact and stable, no point sample.
+    // No gravel bed on a bridge deck either — the surface past the kerb there is the slab.
+    bool  hasPad   = onRibbon && !ribbonPed && !ribbonApron && !ribbonDeck &&
+                     ((ROAD_GRAVEL_PAD_TYPE_MASK & (1u << ribbonType)) != 0u);
+    // At a DEAD END the bed runs out past the last slab: the pad widens from the side value to
+    // ROAD_END_PAD_M over the end zone (socrep 2026-09-14). Still the same one ramp, started
+    // further out — and still gated by padFree below, so it never lands on another road's body.
+    float padOuter = hasPad ? lerp(ROAD_GRAVEL_PAD_M, ROAD_END_PAD_M, wEnd) : 0.0f;
+
     float ownAA   = clamp(fwidth(dCov) * 1.5f, 0.01f, 2.0f);
-    float fadeEnd = max(ROAD_EDGE_FADE_M, ownAA);
-    float aOwn    = 1.0f - smoothstep(-ownAA, fadeEnd, dCov);
+    // On a deck the ground fade collapses to the AA floor: the asphalt ends at the kerb line
+    // instead of dissolving over a metre of "soil" that is really concrete. A FOOTPATH keeps a
+    // short fade (ROAD_PATH_EDGE_FADE_M): a 2 m footway dissolving over 1.2 m of ground on each
+    // side would be half shoulder — its edge is laid, so it ends within a few decimetres.
+    // Both fades LENGTHEN into the end numbers over the end zone (socrep 2026-09-14).
+    float edgeFadeM = ribbonDeck ? 0.0f
+                    : (ribbonPed ? lerp(ROAD_PATH_EDGE_FADE_M, ROAD_PATH_END_FADE_M, wEnd)
+                                 : lerp(ROAD_EDGE_FADE_M,      ROAD_END_FADE_M,      wEnd));
+    float fadeEnd = padOuter + max(edgeFadeM, ownAA);
+    float aOwn    = 1.0f - smoothstep(padOuter - ownAA, fadeEnd, dCov);
 
     // UNION coverage — the fallback for everything that carries no road frame: the legacy grid
     // mesh and the bridge decks. Clamp edgeAA or a sharp SDF step (the dirty-rect boundary, where
@@ -669,7 +761,28 @@ float4 main(PixelInput input) : SV_TARGET
     // senior's apron is painted last and lands ON TOP, while the junior's apron under the senior is
     // repainted by the senior's own full-alpha carriageway. Two roads of the same type apron each
     // other in the same material, which is invisible — as it should be.
-    float aApron = (1.0f - smoothstep(0.0f, ROAD_SENIOR_BLEED_M, dCov)) * aUnion;
+    //
+    // DISTANCE AA FLOOR (socrep 2026-09-10). ROAD_SENIOR_BLEED_M is a FIXED 1.5 m of ground and,
+    // unlike aOwn just above (ownAA/fadeEnd), this ramp was never widened by the screen-space pixel
+    // footprint. Close to the camera 1.5 m spans many pixels and the ramp reads as a smooth bleed.
+    // Once fwidth(dCov) exceeds ~1.5 m/pixel — i.e. once the camera pulls back far enough that one
+    // pixel covers more ground than the whole ramp — smoothstep(0, 1.5, dCov) is no longer a ramp
+    // over the pixel, it is a THRESHOLD, and neighbouring pixels' independently-interpolated dCov
+    // land on different sides of it. That reads as exactly the dither this file exists to remove —
+    // weaker than the original argmin flip because it is an alpha fading from aUnion rather than a
+    // full material swap, which is why it was reported as "the same effect, fainter, only far away".
+    // Mirrors ownAA/edgeAA above: widen the far edge to at least one pixel's worth of dCov, never
+    // narrower than the artistic 1.5 m.
+    //
+    // AND A PAVEMENT PAINTS NO APRON AT ALL: it is a kerb, not a joint. Together with the pavement
+    // being emitted LAST (see the rank in BuildRibbonMeshes) this closes both directions of the
+    // tongue — the road's apron that reaches onto the pavement is repainted by the pavement's own
+    // full-alpha surface, and the pavement never reaches onto the road in the first place.
+    float apronAA  = clamp(fwidth(dCov) * 1.5f, 0.01f, 2.0f);
+    float apronEnd = max(ROAD_SENIOR_BLEED_M, apronAA);
+    float aApron   = (onRibbon && ribbonPed)
+                   ? 0.0f
+                   : (1.0f - smoothstep(0.0f, apronEnd, dCov)) * aUnion;
 
     // COVERAGE = the ONLY alpha this shader writes. Never add a second ramp for the area beyond
     // the edge: two independent coverage ramps put a bright terrain hairline along every road at
@@ -684,7 +797,40 @@ float4 main(PixelInput input) : SV_TARGET
     // ribbon (at bezier Y) → the road ghosts onto the terrain under the ramp. The encoded road
     // surface height is the bezier/ramp height: on the ground mesh it sits well above this texel's
     // worldPos.y → discard; on the deck ribbon it matches → kept.
-    bool killHeight = (roadHeight1 - worldPos.y > 1.5f);
+    //
+    // NOT ON A RIBBON (socrep 2026-09-10). `roadHeight1` is a POINT SAMPLE, so this is a HARD
+    // DISCARD gated by a point sample — the one defect class this whole surface layer was rebuilt
+    // to remove, and the last one left in the ribbon path. It cannot do useful work here anyway:
+    // the ghosting it guards against is the GRID mesh reading a texel that belongs to a road it is
+    // not, while a ribbon carries its own road's geometry at its own height and paints only its own
+    // carriageway. What it CAN still do on a ribbon is misfire — where the nearest baked road at a
+    // texel is a different, higher one (a road on a bank above another, a low ramp), the test flips
+    // between texels and punches holes on the TEXEL GRID, which reads as speckle along the joint.
+    // The grid mesh and bridge decks keep it: there it is load-bearing.
+    bool killHeight = !onRibbon && (roadHeight1 - worldPos.y > 1.5f);
+
+    // Mode 12: RIBBON CODE — what section 1 decoded from the atlas.x vertex stream, per pixel,
+    // BEFORE any discard and OPAQUE, because the pixels this mode exists to expose are exactly the
+    // ones the normal path throws away (a decoded code of 0 falls into the legacy branch, samples
+    // the wrong slice and dies on killHeight). Legend in ShaderInterop_RoadSDF.h. The one number
+    // that matters is `codeMix`: the distance of the INTERPOLATED packed value from the nearest
+    // integer. A quad whose two ends carry the same code interpolates a constant (mix = 0); a quad
+    // between a deck station (code + 32*slice) and a ground station (code) sweeps every value in
+    // between, and every pixel with mix > 0 is painted magenta — the joint stripe, made visible.
+    [branch]
+    if (debugMode == ROAD_DEBUG_RIBBON_CODE)
+    {
+        float  packedF = ribbonAtl.x * ROAD_RIBBON_CODE_SCALE;
+        float  codeMix = abs(packedF - round(packedF));         // 0 = exactly on an integer code
+        float3 cc;
+        if (codeMix > 0.02f)          cc = float3(1.0f, 0.0f, 1.0f);                       // MAGENTA: between two codes
+        else if (!onRibbon)           cc = float3(1.0f, 0.0f, 0.0f);                       // RED: decodes to "not a ribbon"
+        else if (ribbonDeck)          cc = float3(0.10f, 0.25f, 0.55f + 0.15f * min(ribbonSlice, 3u)); // BLUE by slice
+        else if (ribbonPed)           cc = float3(0.0f, 0.85f, 0.95f);                     // CYAN: footpath
+        else if (ribbonApron)         cc = float3(0.95f, 0.85f, 0.10f);                    // YELLOW: apron
+        else                          cc = float3(0.05f, 0.35f + 0.09f * ribbonType, 0.05f); // GREEN by type
+        return saturateMediump(float4(RoadDebugDisplay(cc, dbgExposure, dbgTonemap), 1.0f));
+    }
 
     // WIREFRAME keeps every triangle. The coverage discard would throw away exactly the geometry
     // this mode exists to show — the overhang outside the carriageway that carries the fade, the
@@ -692,6 +838,23 @@ float4 main(PixelInput input) : SV_TARGET
     [branch]
     if ((killEdge || killHeight) && debugMode != ROAD_DEBUG_WIREFRAME)
         discard;
+
+    // Mode 13: PLANNING SKETCH — the road as a flat category colour for sketchPostprocessCS.
+    // The kerb is the ANALYTIC own edge (dCov) with a one-pixel AA and nothing else: no ground
+    // fade, no gravel pad, no apron, because the filter draws the kerb line where this colour
+    // stops, and a metre of half-transparent fade would smear that line into a gradient. Off a
+    // ribbon (legacy grid, decks) the union coverage stands in. Display-exact through the same
+    // inversion the debug views use, so the hue the filter classifies on cannot drift with the
+    // tone curve. Returned BEFORE any material fetch: in planning mode the road costs a discard
+    // test and one MAD per pixel.
+    [branch]
+    if (debugMode == ROAD_DEBUG_SKETCH)
+    {
+        const float aSketch = onRibbon ? (1.0f - smoothstep(-ownAA, ownAA, dCov)) : aUnion;
+        if (aSketch < 0.004f)
+            discard;
+        return saturateMediump(float4(RoadDebugDisplay(SKETCH_CAT_ROAD_RGB, dbgExposure, dbgTonemap), aSketch));
+    }
 
     // =========================================================================
     // 3. SURFACE — one flat colour per coverage, geometric normal, fixed PBR constants.
@@ -764,7 +927,15 @@ float4 main(PixelInput input) : SV_TARGET
     //
     // The legacy grid mesh and bridge decks keep the medial blend below: they carry no vertex type,
     // so they have nothing to paint an apron WITH.
-    uint slotSelf = onRibbon ? (ribbonApron ? 7u : ribbonType) : slotLo;
+    //
+    // A FOOTPATH selects from the PATH BANK of the type buffer (socrep 2026-09-12): its vertex
+    // carries a PathType, and the material for that lives at ROAD_PATH_SLOT_BASE + pathType
+    // (entries 8..14), never in the road entries 0..6 — a paving-slab footway is its own material,
+    // not a narrow panel road. The bake's slots never produce a value >= 8, so nothing on the
+    // legacy path can land in the bank by accident.
+    uint slotSelf = onRibbon ? (ribbonApron ? 7u
+                             : (ribbonPed ? (ROAD_PATH_SLOT_BASE + ribbonType) : ribbonType))
+                             : slotLo;
     slotLo = slotSelf;
     slotHi = onRibbon ? slotSelf : slotHi;
     wJoint = onRibbon ? 0.0f     : wJoint;
@@ -890,12 +1061,36 @@ float4 main(PixelInput input) : SV_TARGET
     uint   slotSecond = slotOther;
     float  wSecond    = wOther;
 
-    // min(..., COUNT-1): a corrupt decode can hand back type 7, and entry[7] of this buffer is
-    // NOT a road type — it carries the junction/joint SRV indices. Sampling an SDF field as an
-    // albedo map would paint garbage; clamping paints CONCRETE instead, and debug mode 6 still
-    // shows the bad decode as MAGENTA.
-    uint texMain   = min((slotMain   == 7u) ? roadType : slotMain,   ROAD_TYPE_COUNT - 1u);
-    uint texSecond = min((slotSecond == 7u) ? roadType : slotSecond, ROAD_TYPE_COUNT - 1u);
+    // SLOT 7 BORROWS A TYPE — AND ON A RIBBON IT TAKES IT FROM THE VERTEX (socrep 2026-09-10).
+    //
+    // Slot 7 is the building apron, which has no material of its own: it is cosmetic yard asphalt
+    // copied from a road, so the underlying TYPE has to come from somewhere. It used to come from
+    // `roadType`, the POINT-SAMPLED packed channel — on an apron ribbon that is a per-texel material
+    // lottery wherever the nearest surface changes identity between texels (the apron/street kerb,
+    // and every place two surfaces are equidistant). The ribbon already carries the right answer in
+    // its vertex: the apron's seniority code is type+9, so `ribbonType` IS the borrowed type, exact
+    // and stable. The point sample survives only where there is no vertex to ask — the legacy grid
+    // mesh and bridge decks.
+    //
+    // The clamp: a corrupt decode can hand back type 7, and entry[7] of this buffer is NOT a
+    // road type — it carries the junction/joint SRV indices. Sampling an SDF field as an albedo
+    // map would paint garbage; clamping paints CONCRETE instead, and debug mode 6 still shows the
+    // bad decode as MAGENTA. (That clamp is also why a stray decode always looks like CONCRETE
+    // specifically — worth remembering when concrete-coloured speckle is reported.)
+    // Two banks since 2026-09-12: road slots 0..6 clamp to 6 as before; a FOOTPATH slot
+    // (ROAD_PATH_SLOT_BASE + pathType, only ever produced from a ribbon vertex) clamps to the top
+    // of the path bank instead, so a corrupt path code paints the last path type, never entry 7
+    // or the spare entry 15. borrowType is a road type on an apron and a path type on a footpath,
+    // but only slot 7 (apron) ever borrows, so it is never applied to a path bank slot.
+    uint borrowType = onRibbon ? ribbonType : roadType;
+    uint slotMainR  = (slotMain   == 7u) ? borrowType : slotMain;
+    uint slotSecR   = (slotSecond == 7u) ? borrowType : slotSecond;
+    uint texMain   = (slotMainR >= ROAD_PATH_SLOT_BASE)
+                   ? min(slotMainR, ROAD_PATH_SLOT_BASE + ROAD_PATH_TYPE_COUNT - 1u)
+                   : min(slotMainR, ROAD_TYPE_COUNT - 1u);
+    uint texSecond = (slotSecR >= ROAD_PATH_SLOT_BASE)
+                   ? min(slotSecR, ROAD_PATH_SLOT_BASE + ROAD_PATH_TYPE_COUNT - 1u)
+                   : min(slotSecR, ROAD_TYPE_COUNT - 1u);
 
     int4   mapsMain   = int4(-1, -1, -1, -1);
     int4   mapsSecond = int4(-1, -1, -1, -1);
@@ -1045,21 +1240,47 @@ float4 main(PixelInput input) : SV_TARGET
     // frac'd UV): a frac() seam otherwise jumps by a whole tile inside one 2x2 quad and the
     // hardware picks the coarsest mip for that pixel — a line of mush along every tile boundary.
     // -------------------------------------------------------------------------
+    // BOTH INPUTS COME FROM THE VERTEX ON A RIBBON (socrep 2026-09-10) — they used to be POINT
+    // SAMPLES, and both of them decide something VISIBLE per texel:
+    //   * `isApron` gates the markings entirely, so a per-texel flip makes stripes blink in and out
+    //     on the texel grid along every apron/street boundary;
+    //   * `laneCount` sets the marking REPEAT, so a per-texel flip re-phases frac() by a whole tile
+    //     and samples a completely different part of the stripe texture in neighbouring texels —
+    //     high-contrast paint, scattered on a 1 m grid. That is speckle, not a joint.
+    // The ribbon knows both exactly: its code carries the apron bit, and its half-width divided by
+    // the lane width IS the lane count (segment width == laneCount * ROAD_LANE_WIDTH_M is an
+    // invariant of RoadSDFSystem — the same one the lateral reconstruction in 3b relies on).
+    // A PAVEMENT IS ALSO NOT MARKED (socrep 2026-09-10). A pedestrian path is one lane wide by
+    // construction (AddPedestrianPath sets laneCount = 1), so the marking rule "one tile per lane"
+    // laid a full stripe tile down the middle of every footway. It shares the apron's exemption.
+    bool  markApron = onRibbon ? (ribbonApron || ribbonPed) : isApron;
+    float markLanes = onRibbon
+                    ? clamp(round(ribbonHalfW * 2.0f / ROAD_LANE_WIDTH_M), 1.0f, 64.0f)
+                    : max((float)laneCount, 1.0f);
+
     [branch]
-    if (material.textures[OCCLUSIONMAP].IsValid() && !isApron)
+    if (material.textures[OCCLUSIONMAP].IsValid() && !markApron)
     {
         float texScale = asfloat(material.userdata.y);
         if (texScale < 0.001f) texScale = 1.0f;
 
-        float lanes    = max((float)laneCount, 1.0f);
+        float lanes    = markLanes;
         float invWidth = 1.0f / max(roadWidthM, 0.001f);
 
         // 0 on the centreline, 1 at the kerb — markings stop before the edge of the carriageway.
         float edgeDistN = abs(latM - roadHalfW) * (1.0f / max(roadHalfW, 0.001f));
-        // The crossing body: d2 = d1 + roadGap is the second nearest ROAD, so < 0 means this
-        // ground is inside two roads at once, which is the intersection itself.
-        float jbZone    = 1.0f - smoothstep(-1.0f, 0.0f, d1 + roadGap);
-        float laneMask  = (1.0f - smoothstep(0.76f, 0.84f, edgeDistN)) * (1.0f - jbZone);
+        // THE CROSSING NO LONGER ERASES PAINT (socrep 2026-09-10). d2 = d1 + roadGap is the second
+        // nearest ROAD, so d2 < 0 is ground that lies inside TWO roads at once — the intersection
+        // body. That used to multiply the markings by zero, which deleted the paint of both roads
+        // in a disc around every meeting point and read as a hole in the network. It now attenuates
+        // to ROAD_MARK_JUNCTION_FADE over a wide feather, so the paint thins the way worn paint
+        // thins and the two roads' markings composite over each other in draw order instead.
+        float jbZone    = 1.0f - smoothstep(-ROAD_MARK_JUNCTION_FEATHER_M, 0.0f, d1 + roadGap);
+        float junction  = lerp(1.0f, ROAD_MARK_JUNCTION_FADE, jbZone);
+        // Paint stops short of a dead-end FACE the way it stops short of the kerb (socrep
+        // 2026-09-14): without this the stripe would run out onto the gravel cap.
+        float endMask   = 1.0f - smoothstep(-0.6f, -0.1f, dEnd);
+        float laneMask  = (1.0f - smoothstep(0.76f, 0.84f, edgeDistN)) * junction * endMask;
 
         [branch]
         if (laneMask > 0.01f)
@@ -1068,6 +1289,19 @@ float4 main(PixelInput input) : SV_TARGET
                                    frac(arcM * texScale * lanes * invWidth));
             float2 markDx = float2(dLatX * invWidth * lanes, dArcX * texScale * lanes * invWidth);
             float2 markDy = float2(dLatY * invWidth * lanes, dArcY * texScale * lanes * invWidth);
+
+            // MARKING ATLAS (socrep 2026-09-10) — the groundwork for several marking kinds.
+            // roadmark_albedo is a COLUMN of ROAD_MARK_ATLAS_ROWS rows and a style is a row index.
+            // U and V are already wrapped above; folding V into the row AFTER the wrap is what
+            // keeps the neighbouring styles out (wrapping the folded coordinate would tile the
+            // whole atlas), and dividing the V gradient by the row count is what stops the sampler
+            // from choosing a mip for the FULL atlas height, where rows bleed together.
+            // With ROAD_MARK_ATLAS_ROWS = 1 every line below is an identity.
+            const float markRows  = (float)max(ROAD_MARK_ATLAS_ROWS, 1u);
+            const uint  markStyle = min(ROAD_MARK_STYLE_DEFAULT, ROAD_MARK_ATLAS_ROWS - 1u);
+            markUV.y = (markUV.y + (float)markStyle) / markRows;
+            markDx.y /= markRows;
+            markDy.y /= markRows;
 
             float4 markSample = (float4)material.textures[OCCLUSIONMAP].SampleGrad(
                 sampler_objectshader, float4(markUV, 0, 0),
@@ -1078,6 +1312,71 @@ float4 main(PixelInput input) : SV_TARGET
             // Fresh paint is smoother than the surface under it; surfaceS.g is the roughness
             // channel and the material multiplier on it is 1, so this lands as-is.
             surfaceS.g  = lerp(surfaceS.g, 0.45f, markW);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3d-ter. GRAVEL BASE PAD — the unpaved bed a hard surface is laid on.
+    //
+    // Restored 2026-09-10 from acrhive/road_gravel_pad_2026-09-07/ and rebuilt for the ribbon
+    // architecture. The coverage half of it is in section 2 (the single ramp starts falling
+    // padOuter metres further out); this is the material half, and it runs LAST so it also covers
+    // any lane marking that reached the kerb.
+    //
+    // Reuses the GRAVEL road type's own maps out of the per-type buffer — no new assets, and a
+    // gravel road and the pad beside an asphalt one are then literally the same surface.
+    // -------------------------------------------------------------------------
+    [branch]
+    if (hasPad)
+    {
+        // GATE: only where no OTHER road's body lies under this fragment. Inside a junction the
+        // apron is painting this road's own PAVED material and gravel there would read as a hole.
+        // d1 < 0 means "some road covers this ground"; just past my own kerb over open terrain d1
+        // is my own distance and positive, which is exactly where the pad belongs.
+        // The feather is CLAMPED, not free: ownAA grows to 2 m at distance, and an unclamped gate
+        // would eat the whole 1.5 m pad — the road would quietly lose its bed when the camera
+        // pulls back, which is the distance-dependent class of bug this file keeps paying for.
+        float padGateAA = clamp(ownAA, 0.25f, 0.75f);
+        float padFree   = smoothstep(-padGateAA, padGateAA, d1);
+        // MATERIAL handover at the kerb. Both sides here are FULLY covered — this crossfades maps
+        // and writes no alpha. Widened to the pixel footprint at distance so it cannot alias.
+        float kerbW  = max(ROAD_GRAVEL_PAD_KERB_M, ownAA);
+        float padMix = smoothstep(0.0f, kerbW, dCov) * padFree;
+
+        [branch]
+        if (padMix > 0.002f)
+        {
+            // WORLD-PLANAR UV: gravel has no direction to align to, and the world plane stays
+            // continuous across a junction where the road frame hands over. Gradients are built
+            // from the world-position derivatives taken in UNIFORM control flow in section 3c —
+            // never from a ddx() inside this branch, where derivatives are undefined.
+            float2 padUV = worldPos.xz * (1.0f / ROAD_GRAVEL_PAD_TILE_M);
+            float2 padDx = float2(dPdx.x, dPdx.z) * (1.0f / ROAD_GRAVEL_PAD_TILE_M);
+            float2 padDy = float2(dPdy.x, dPdy.z) * (1.0f / ROAD_GRAVEL_PAD_TILE_M);
+
+            int4  mapsPad   = int4(-1, -1, -1, -1);
+            float nrmStrPad = 1.0f;
+            {
+                int rtbIdx = (int)material.userdata.w;
+                [branch]
+                if (rtbIdx >= 0)
+                {
+                    ByteAddressBuffer rtb = bindless_buffers[descriptor_index(rtbIdx)];
+                    mapsPad   = (int4)rtb.Load4(ROAD_TYPE_GRAVEL * ROAD_TYPE_ENTRY_STRIDE);
+                    uint4 pm  = rtb.Load4(ROAD_TYPE_GRAVEL * ROAD_TYPE_ENTRY_STRIDE + 16u);
+                    nrmStrPad = (asfloat(pm.z) > 0.0001f) ? asfloat(pm.z) : 1.0f;
+                }
+            }
+
+            float3 padAlb, padNrm; float4 padSrf; float padH;
+            SampleRoadCoverage(mapsPad.x, mapsPad.y, mapsPad.z, mapsPad.w,
+                               padUV, padDx, padDy,
+                               RoadTypeSolidColour(ROAD_TYPE_GRAVEL, false), nrmStrPad,
+                               padAlb, padNrm, padSrf, padH);
+
+            albedo   = lerp(albedo, padAlb, padMix);
+            normalTS = normalize(lerp(normalTS, padNrm, padMix));
+            surfaceS = lerp(surfaceS, padSrf, padMix);
         }
     }
 
@@ -1115,6 +1414,36 @@ float4 main(PixelInput input) : SV_TARGET
                                                        (float)material.GetNormalMapStrength(),
                                                        1.0f), TBN));
     float  ao        = surfaceS.r;
+
+    // -------------------------------------------------------------------------
+    // CONTACT OCCLUSION AT THE ROAD EDGE (socrep 2026-09-10) — what makes the road read as bedded
+    // in the ground instead of glued on top of it.
+    //
+    // WHY IT IS AO AND NOT A SHADOW. A screen-space contact shadow ray-marches the depth buffer,
+    // and the road deck is COPLANAR with the terrain — there is no height difference to march
+    // against, so the technique has nothing to find here whatever it is tuned to. The cue the eye
+    // actually reads at a flush join is ambient occlusion: the angle where two surfaces meet sees
+    // less sky. That is a material property and this shader can just write it.
+    //
+    // AND IT REACHES THE TERRAIN, not only the road. Ribbons are drawn after the terrain with a
+    // destination-read alpha blend and overhang the carriageway by ROAD_RIBBON_MARGIN_M, so these
+    // fragments are compositing over already-shaded ground: darkening them darkens the GROUND beside
+    // the road. No second pass and no extra geometry — but also no way to reach further than the
+    // coverage, which is why the band is anchored to fadeEnd and not to the kerb.
+    //
+    // Multiplying AO (not albedo) keeps it honest under lighting: the band darkens the ambient and
+    // leaves direct sun alone, so it deepens in shade and almost vanishes in full sun, which is how
+    // a real contact gradient behaves. Off a ribbon (grid mesh, bridge decks) dCov is not a valid
+    // lateral distance at all, so the band is switched off there rather than fed garbage.
+    // -------------------------------------------------------------------------
+    {
+        float contactBand = max(ROAD_CONTACT_AO_M, ownAA);
+        float contact     = onRibbon
+                          ? saturate((dCov - (fadeEnd - contactBand)) / contactBand)
+                          : 0.0f;
+        ao *= lerp(1.0f, ROAD_CONTACT_AO_FLOOR, contact);
+    }
+
     float  roughness = saturate(surfaceS.g * (float)material.GetRoughness());
     float  metalness = saturate(surfaceS.b * (float)material.GetMetalness());
 

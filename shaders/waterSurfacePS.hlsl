@@ -7,6 +7,9 @@
 #include "waterReflectionHF.hlsli"
 #include "lightingHF.hlsli"
 #include "iceSurfaceHF.hlsli"
+#include "socrepBiomeTintHF.hlsli"
+#include "socrepDisplayInverseHF.hlsli"   // planning sketch: display-exact category colour
+#include "socrepSketchHF.hlsli"
 
 Texture2D<half4>  texture_waterFlow   : register(t1); // .x=depth, .y=freeze state, .zw=velXZ
 Texture2D<float>  texture_waterHeight : register(t0);
@@ -68,6 +71,22 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth, float2 flowVel)
     const float  freshT = saturate(waterFreshTint);
     float4 wColor = float4(saturate(lerp(waterColor.rgb,     freshWater,        freshT)), waterColor.a);
     float4 wDeep  = float4(saturate(lerp(deepWaterColor.rgb, freshWater * 0.55, freshT)), deepWaterColor.a);
+
+    // ── Biome tint ───────────────────────────────────────────────────────────
+    // The BODY colours (shallow / deep / shore band) take the tint in full — that is the
+    // water's own colour, and it is what reads as "tropical turquoise" vs "polar steel". The
+    // light refracted THROUGH the water takes half of it: the ground under a clear shelf still
+    // has to look like the ground. Reflection, foam and specular are left alone — the sky is
+    // the same sky in every biome. Uses the heightmap uv, so it costs nothing extra to address.
+    const float2 biomeUV   = (input.worldPos.xz - waterTerrainWorldMin) / waterTerrainWorldSize;
+    const float3 biomeTint = EvalBiomeTint(waterBiomeMapIndex, biomeUV,
+                                           waterBiomeTint0, waterBiomeTint1,
+                                           waterBiomeTint2, waterBiomeTint3,
+                                           waterBiomeTintStrength);
+    wColor.rgb *= biomeTint;
+    wDeep.rgb  *= biomeTint;
+    const float3 shoreTintRGB = waterShoreColor.rgb * biomeTint;
+    const float3 refractTint  = lerp(float3(1, 1, 1), biomeTint, 0.5);
 
     float3 V    = input.GetViewDir();
     float  dist = input.GetDistance();
@@ -225,7 +244,7 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth, float2 flowVel)
     // ── Underwater color ──────────────────────────────────────────────────────
     // Same three-band model as the ocean (shore → shallow → deep) driven by the TRUE depth, so a
     // lake shelf and a sea shelf shade identically instead of by two different formulas.
-    float4 baseWC      = calculateWaterColor3(ppDepth, waterShoreColor.rgb, waterShoreColor.a,
+    float4 baseWC      = calculateWaterColor3(ppDepth, shoreTintRGB, waterShoreColor.a,
                                               wColor, wDeep, maxVisibleDepth);
     float3 underwaterC = baseWC.rgb * ambient;
 
@@ -239,7 +258,7 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth, float2 flowVel)
         float3 refracted  = bindless_textures[descriptor_index(GetCamera().texture_refraction_index)]
                                .SampleLevel(sampler_linear_clamp, refrUV, 2.0).rgb;
         float3 extinction = calculateExtinction(opticalDepth, extinctionColor);
-        underwaterC       = refracted * extinction + underwaterC * (1.0 - extinction);
+        underwaterC       = refracted * refractTint * extinction + underwaterC * (1.0 - extinction);
     }
 
     // ── Shading ───────────────────────────────────────────────────────────────
@@ -295,18 +314,19 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth, float2 flowVel)
     //
     // DISTANCE LOD, identical model to the ocean (see oceanCDLOD_PS): the mip read ramps up to
     // waterPlanarMaxLod because a far pixel's reflection is an average over many square metres of
-    // the mirrored scene, and the sample is dropped completely at waterPlanarFadeDistance.
-    const float planarDistFade = (waterPlanarFadeDistance > 0.0)
-        ? 1.0 - smoothstep(waterPlanarFadeDistance * 0.75, waterPlanarFadeDistance, dist)
-        : 1.0;
+    // the mirrored scene, and saturates there. THE FAR CASCADE IS ALWAYS ON (socrep 2026-09-12):
+    // the sample is no longer dropped past waterPlanarFadeDistance — the top mip is kept at full
+    // weight to the horizon, so distant water still reads as reflective instead of switching to
+    // the probe/sky at a visible line. Only the plane-tolerance and frame-border confidences
+    // (inside WaterPlanarReflection) still attenuate it.
     [branch]
-    if (waterPlanarStrength > 0.001 && planarDistFade > 0.001)
+    if (waterPlanarStrength > 0.001)
     {
         const float planarLod = (waterPlanarFadeDistance > 0.0)
             ? waterPlanarMaxLod * saturate(dist / waterPlanarFadeDistance)
             : 0.0;
         const float4 planar = WaterPlanarReflection(input.worldPos, N, waterPlanarDistortion, 4.0, planarLod);
-        reflected = lerp(reflected, planar.rgb, planar.a * waterPlanarStrength * planarDistFade);
+        reflected = lerp(reflected, planar.rgb, planar.a * waterPlanarStrength);
     }
 
     float sunDiff  = pow(saturate(dot(N, sunDir)  * 0.4 + 0.6), 80.0) * shadowTerm;
@@ -439,6 +459,24 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth, float2 flowVel)
     // Contact shadow needs coverage to be seen (see the note where contactShade is applied).
     alpha  = max(alpha, (1.0 - contactShade) * 0.7);
 
+    // ── FINAL shore fade — the soft waterline ────────────────────────────────
+    // Every floor above is a MAX, and the three of them (foam, contact band, Fresnel) all peak
+    // exactly at the waterline, so whatever the earlier drawFadeBand ramp took away they gave
+    // straight back: the surface still met the terrain as a hard, fully opaque line. This ramp
+    // multiplies LAST, after all of them, so nothing can re-open it. Its width is the foam
+    // band itself (foamThr — foamThreshold raised to the screen-width floor, so the fade is
+    // never thinner than a couple of pixels on a steep bank or at distance): the foam thins
+    // to nothing as the water thins to nothing, the same way the gravel shoulder of a road
+    // dissolves into the ground. Anchored at the draw threshold like the earlier ramp, so
+    // the first drawn pixel starts from alpha 0.
+    [branch]
+    if (waterShoreFadeScale > 0.0)
+    {
+        const float fadeStart = max(waterMinDrawDepth, 0.0);
+        const float fadeBand  = max(foamThr * waterShoreFadeScale, 0.01);
+        alpha *= smoothstep(fadeStart, fadeStart + fadeBand, ppDepth);
+    }
+
     return float4(finalColor, alpha);
 }
 
@@ -554,6 +592,21 @@ float4 main(WaterPSInput input) : SV_TARGET
     const float minDraw = max(waterMinDrawDepth, 0.001);
     if (ppDepth < minDraw)
         discard;
+
+    // ── PLANNING SKETCH ───────────────────────────────────────────────────────
+    // The surface as a flat, display-exact category colour (socrepSketchHF): no lighting, no
+    // reflection, no fog, so sketchPostprocessCS can classify it by hue and draw the survey
+    // water symbol itself. Alpha is the same screen-width shore ramp the foam uses, so the
+    // shoreline the filter outlines is one clean AA edge. Derivative taken in uniform flow.
+    const float sketchDepthPx = fwidth(ppDepth);
+    [branch]
+    if (waterSketchMode != 0)
+    {
+        const float shoreBand = max(sketchDepthPx * 2.5, 0.02);
+        const float aSketch   = smoothstep(minDraw, minDraw + shoreBand, ppDepth);
+        return float4(SocrepDisplayToScene(SKETCH_CAT_WATER_RGB, waterSketchExposure, waterSketchTonemap),
+                      aSketch);
+    }
     // NOTE: the old second discard here was a DITHER (`aboveMin < ditherPattern(pos)*0.15`),
     // meant as a cheap soft edge. It is a screen-space checker, so it showed up as visible
     // speckle along every shoreline — exactly the noise a "solid" waterline must not have. The

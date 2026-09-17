@@ -108,7 +108,8 @@ CBUFFER(WaterSurfaceParams, CBSLOT_RENDERER_WATER_SURFACE)
     float waterFoamFadeDistance;    // metres; foam fades out over the last 25 % of this
     // --- Planar reflection LOD (same model as the ocean, see ShaderInterop_CDLODOcean.h) ---
     // rtReflection_resolved carries a mip chain; the mip read ramps to waterPlanarMaxLod at
-    // waterPlanarFadeDistance, where the sample is dropped altogether. 0 = no gate.
+    // waterPlanarFadeDistance and that top mip is then KEPT to the horizon (far cascade always
+    // on, 2026-09-12 — the sample is no longer dropped). 0 = always mip 0.
     float waterPlanarFadeDistance;
     float waterPlanarMaxLod;
 
@@ -168,11 +169,43 @@ CBUFFER(WaterSurfaceParams, CBSLOT_RENDERER_WATER_SURFACE)
     // Amplitude of the calm large-scale swell that EVERY pixel gets, moving or not, as a
     // fraction of the ripple amplitude. This is what a lake looks like: 0 = a perfect mirror.
     float waterFlowStillAmount;
-    // Keep the struct a whole number of 16-byte rows — the CB is created with
-    // sizeof(WaterSurfaceParams) and a partial trailing row is a portability trap.
-    float waterSurfacePad4;
-    float waterSurfacePad5;
-    float waterSurfacePad6;
+
+    // --- BIOME TINT (socrepBiomeTintHF.hlsli) ------------------------------------------------
+    // Bindless SRV of the RGBA8 biome-weight map baked by SurfaceTerrain over the terrain XZ
+    // bounds (R/G/B/A = equatorial/tropical/temperate/polar, sum 1). -1 = no tint. The map is
+    // addressed with the SAME uv as the heightmap (waterTerrainWorldMin/Size), so a lake that
+    // straddles a biome boundary changes colour across it, per pixel.
+    int   waterBiomeMapIndex;
+    // 0 = the palette is ignored (identical to the pre-tint look), 1 = full palette.
+    float waterBiomeTintStrength;
+    // --- SHORE ALPHA FADE ---------------------------------------------------------------------
+    // Width of the FINAL alpha ramp at the waterline, as a multiple of the per-pixel foam band
+    // (foamThr in the PS, i.e. foamThreshold raised to the screen-width floor). Applied AFTER
+    // every alpha floor (foam, contact band, Fresnel), which is what makes the edge soft: the
+    // floors used to sit after the old drawFadeBand ramp and re-opened alpha to ~1 right at the
+    // terrain, so the water met the ground as a hard line. <= 0 = legacy drawFadeBand ramp only.
+    float waterShoreFadeScale;
+    // ^ waterFlowStillAmount / waterBiomeMapIndex / waterBiomeTintStrength / waterShoreFadeScale
+    //   complete a 16-byte row, so the float4s below start on a row boundary in BOTH languages
+    //   (HLSL would silently pad before a float4, C++ would not — the layouts must never rely
+    //   on that). Keep the struct a whole number of rows: the CB is created with sizeof().
+
+    // Per-biome colour multipliers (rgb; a unused), desert variants already resolved on the CPU.
+    // Order == BIOME_TYPE: 0 equatorial, 1 tropical, 2 temperate, 3 polar.
+    float4 waterBiomeTint0;
+    float4 waterBiomeTint1;
+    float4 waterBiomeTint2;
+    float4 waterBiomeTint3;
+
+    // --- PLANNING SKETCH (socrepSketchHF.hlsli) ----------------------------------------------
+    // 1 = the surface is painted as the flat, display-exact WATER category colour (no lighting,
+    // no reflection, no fog) so sketchPostprocessCS can classify it by hue and draw the survey
+    // symbol (wash + ripple strokes + shoreline). Exposure / tonemap are GraphicsConfig's live
+    // values for the exact inverse (socrepDisplayInverseHF.hlsli).
+    int   waterSketchMode;
+    float waterSketchExposure;
+    uint  waterSketchTonemap;
+    float waterSketchPad;
 };
 // Push constants for water surface rendering
 // struct WaterSurfacePushConstants

@@ -61,8 +61,10 @@
 //     reflection is an AVERAGE over that patch, not a point sample. Reading mip 0 there is the
 //     same undersampling that makes a texture shimmer without mipmaps, and it crawls with the
 //     camera because the mirrored render is re-rasterised every frame;
-//   - cost: the callers ramp this to the top of the chain and then drop the sample entirely at
-//     their fade distance, so the far sea does not touch the reflection target at all.
+//   - cost: the callers ramp this to the top of the chain at their fade distance. Since
+//     2026-09-12 that top mip — the FAR CASCADE — is then KEPT at full weight to the horizon
+//     instead of being dropped: one coarse read per far pixel is the price of the sea still
+//     looking reflective at range, and a mip-4 read is the cheapest sample in the chain.
 // ============================================================================
 float4 WaterPlanarReflection(float3 worldPos, float3 N, float distortion, float planeTolerance, float lod)
 {
