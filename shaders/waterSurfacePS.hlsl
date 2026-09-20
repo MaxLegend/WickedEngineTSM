@@ -430,7 +430,15 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth, float2 flowVel)
         float  edgeSharp = smoothstep(0.0, 0.7, foamDepthFade)
                          * (1.0 + input.depthGradient * 2.0);
         foamAmt = saturate((foamNoise * 0.65 + wavePulse * 0.35) * edgeSharp) * foamIntensity;
-        finalColor = lerp(finalColor, float3(0.94, 0.97, 1.0), foamAmt * 0.55);
+        // LIT foam — same model as oceanCDLOD_PS (2026-09-19): the bare albedo used to be
+        // painted with no sun/sky/shadow, so the rim stayed noon-white at night. `ambient` is
+        // already the AO-scaled sky factor of this pixel; sun/moon wrapped and LDR-saturated.
+        const float  foamSun  = saturate(dot(N, sunDir)  * 0.5 + 0.5) * shadowTerm;
+        const float  foamMoon = saturate(dot(N, moonDir) * 0.5 + 0.5);
+        const float3 foamLight = saturate(ambient
+                                        + saturate(sunColor)  * foamSun  * 0.35
+                                        + saturate(moonColor) * foamMoon * 0.15);
+        finalColor = lerp(finalColor, float3(0.94, 0.97, 1.0) * foamLight, foamAmt * 0.55);
     }
 
     // ── Alpha — Beer-Lambert, идентично oceanCDLOD ────────────────────────────

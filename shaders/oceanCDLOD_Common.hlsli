@@ -18,6 +18,10 @@ struct OceanPixelInput
     float4 pos           : SV_POSITION;
     float3 worldPos      : TEXCOORD0;
     float2 uv            : TEXCOORD1;
+    // DEBUG WIREFRAME only (oceanWireframe != 0): the CDLOD level of the node this vertex belongs
+    // to, flat per node, so the PS can colour the grid by LOD. One uint, never interpolated —
+    // costs nothing measurable and is ignored by the normal shading path.
+    nointerpolation uint lodLevel : TEXCOORD2;
 };
 
 #endif // OCEAN_CDLOD_COMMON_HLSLI

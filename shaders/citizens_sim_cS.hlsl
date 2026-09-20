@@ -14,6 +14,11 @@ PUSHCONSTANT(push, CitizensGpuSimPushConstants);
 RWStructuredBuffer<AgentGPU>  g_agents           : register(u0);
 RWStructuredBuffer<uint>      g_typeCount        : register(u1);
 RWStructuredBuffer<uint>      g_workplacePresent : register(u2);
+// Per-agent "arrived at its destination" bitset (1 bit per agent index, cleared every frame
+// by the CPU). The staffing counter above only says HOW MANY people stand in a building; the
+// CPU needs WHO (socrep 2026-09-19: a cargo truck is driven by one specific citizen, and it may
+// only leave the depot while that person is inside). Read back like the counter.
+RWStructuredBuffer<uint>      g_arrivedBits      : register(u3);
 StructuredBuffer<PathNodeGPU> g_pathNodes        : register(t0);
 
 // Visible flag + selected LOD level live in high bits of AgentGPU.flags (written here,
@@ -96,6 +101,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
     const bool going   = (a.flags & CITIZEN_AGENT_GOING) != 0u;
     if (arrived && going && a.workplaceIndex >= 0 && (uint)a.workplaceIndex < push.workplaceCount)
         InterlockedAdd(g_workplacePresent[a.workplaceIndex], 1u);
+    // Same predicate, per agent: bit `id` of the arrived bitset (word id/32). The CPU sums
+    // these against the counter as its self-check (ARRIVAL BITS line in AgentManager).
+    if (arrived && going)
+        InterlockedOr(g_arrivedBits[id >> 5u], 1u << (id & 31u));
 
     // --- Visibility: cyclic agents always; commuters until they arrive; then LOD distance ---
     bool visible = cyclic || (a.progress < 0.999f);

@@ -386,9 +386,37 @@ half2 DetailTriNormal(Texture2D tex, DetailTriProj p)
     return n * (half)rcp(max(wsum, 1e-4f));
 }
 
+// Solid rainbow per CDLOD node level — shared by DIAG 20 and the debug wireframe.
+float3 LodLevelColor(uint lodLevel)
+{
+    static const float3 kLodColors[8] = {
+        float3(1.00, 0.10, 0.10), // 0 finest  - red
+        float3(1.00, 0.55, 0.05), // 1         - orange
+        float3(1.00, 0.95, 0.10), // 2         - yellow
+        float3(0.20, 0.90, 0.20), // 3         - green
+        float3(0.10, 0.85, 0.85), // 4         - cyan
+        float3(0.20, 0.35, 1.00), // 5         - blue
+        float3(0.65, 0.15, 0.90), // 6         - purple
+        float3(1.00, 1.00, 1.00), // 7 coarsest- white
+    };
+    return kLodColors[min(lodLevel, 7u)];
+}
+
 [earlydepthstencil]
 float4 main(PixelInput input) : SV_TARGET
 {
+    // ── DEBUG WIREFRAME (terrainWireframe != 0) — see ShaderInterop_CDLODTerrain.h ────────
+    // 1 = the solid underlay (dim LOD colour, so the pixels between the lines are defined and
+    // the ring structure still reads), 2 = the wireframe overlay draw (full LOD colour). Before
+    // anything else: no VT, no lighting, nothing but the node level from the VS. Uniform branch
+    // (CB constant), so the derivatives below are unaffected on the normal path.
+    [branch]
+    if (terrainWireframe != 0)
+    {
+        const float3 c = LodLevelColor(input.lodLevel);
+        return float4(c * ((terrainWireframe == 2) ? 1.0 : 0.22), 1.0);
+    }
+
     float2 uv = input.terrainUV;
 
     // Anti-tiling technique gates (TERRAIN DEBUG cycle).
@@ -1508,19 +1536,7 @@ float4 main(PixelInput input) : SV_TARGET
     // node instance). Lets you eyeball whether the LOD rings sit exactly where crack/sparkle
     // artifacts appear on screen, independent of material/lighting noise.
     [branch] if (terrainDiagMode == 20)
-    {
-        float3 lodColors[8] = {
-            float3(1.00, 0.10, 0.10), // 0 finest  - red
-            float3(1.00, 0.55, 0.05), // 1         - orange
-            float3(1.00, 0.95, 0.10), // 2         - yellow
-            float3(0.20, 0.90, 0.20), // 3         - green
-            float3(0.10, 0.85, 0.85), // 4         - cyan
-            float3(0.20, 0.35, 1.00), // 5         - blue
-            float3(0.65, 0.15, 0.90), // 6         - purple
-            float3(1.00, 1.00, 1.00), // 7 coarsest- white
-        };
-        return float4(lodColors[min(input.lodLevel, 7u)], 1.0);
-    }
+        return float4(LodLevelColor(input.lodLevel), 1.0);
 
     // [DIAG 21 = SKY_OCC] The baked macro sky-visibility map, after the contrast power but
     // BEFORE either weight — i.e. exactly what the bake produced. Magenta = nothing bound.

@@ -106,6 +106,25 @@ float rippleWave(float2 coord, float t)
 }
 
 // ─── Seascape water color ─────────────────────────────────────────────────────
+// Sky-lit FACTOR for the water body (not radiance) — see the kOceanAmbientRef note inside.
+// Hoisted out of seaGetColor (2026-09-19) because the shore foam needs the same term: the foam
+// used to be painted as an UNLIT constant (0.94, 0.97, 1.0), i.e. it stayed noon-white at night
+// and in every shadow, which is the "glowing surf line" seen from afar after dusk.
+float3 OceanAmbientFactor(float3 N)
+{
+    // GetAmbient() returns radiance — the sky probe plus the flat weather.ambient — and this
+    // used to be a bare saturate(). That was a latent bug: the old flat ambient alone peaked at
+    // 0.65, so the sum cleared 1.0 all day and the clamp pinned this term to a CONSTANT 1.0. The
+    // ocean therefore never tracked the sky at all, and the moment weather.ambient was rebalanced
+    // down (GetAmbientForTime noon 0.65 -> 0.21) the clamp stopped saturating and the sea
+    // collapsed into a flat dark navy slab. Normalising against a daylight reference restores the
+    // intended "how lit is the sky" meaning: full daylight still saturates to 1.0 (as before),
+    // while dusk and night now genuinely dim.
+    // Keep kOceanAmbientRef in step with GetAmbientForTime's daytime peak in GameState.cpp.
+    const float kOceanAmbientRef = 0.25;
+    return max(saturate((float3)GetAmbient(N) / kOceanAmbientRef), 0.03);
+}
+
 float3 seaGetColor(
     float3 worldPos,
     float3 N,
@@ -115,7 +134,9 @@ float3 seaGetColor(
     float  shadowTerm,
     float3 underwaterColor,
     float2 pixelPos,
-    float  dist)
+    float  dist,
+    float3 ambient,     // OceanAmbientFactor(N) * sceneAO, computed by the caller
+    float  sceneAO)     // camera AO buffer at this pixel (1 = unoccluded)
 {
     // PHYSICAL Schlick Fresnel for an air/water interface (F0 = 0.02).
     //
@@ -148,15 +169,9 @@ float3 seaGetColor(
     // --- SCREEN-SPACE AO. Every other surface in the frame (terrain, roads, meshes, snow)
     // scales its occlusion by the camera AO buffer; the sea did not, so water in a bay, under
     // a pier or beside a cliff was lit as open sea and read as a flat sheet pasted over the
-    // scene. Sampled here so it can dim BOTH the ambient body colour below and the ambient
-    // half of the reflection (sky + probe) — never SSR/planar, which are real captures.
-    float sceneAO = 1.0;
-    [branch]
-    if (GetCamera().texture_ao_index >= 0)
-    {
-        sceneAO = (float)bindless_textures_half4[descriptor_index(GetCamera().texture_ao_index)]
-                    .SampleLevel(sampler_linear_clamp, pixelPos * GetCamera().internal_resolution_rcp, 0).r;
-    }
+    // scene. The caller samples it (main needs it for the foam too) so it can dim BOTH the
+    // ambient body colour below and the ambient half of the reflection (sky + probe) — never
+    // SSR/planar, which are real captures.
     reflected *= lerp(1.0, sceneAO, 0.8);
 
     // --- Screen-space reflection: terrain, buildings, trees — everything actually on screen.
@@ -214,18 +229,7 @@ float3 seaGetColor(
     float moonDiff = pow(saturate(dot(N, moonDir) * 0.4 + 0.6), 80.0);
 
     float3 seaWater  = oceanWaterColor.rgb;
-    // Sky-lit factor for the water BODY (not radiance). GetAmbient() returns radiance — the sky
-    // probe plus the flat weather.ambient — and this used to be a bare saturate(). That was a
-    // latent bug: the old flat ambient alone peaked at 0.65, so the sum cleared 1.0 all day and
-    // the clamp pinned this term to a CONSTANT 1.0. The ocean therefore never tracked the sky at
-    // all, and the moment weather.ambient was rebalanced down (GetAmbientForTime noon 0.65 -> 0.21)
-    // the clamp stopped saturating and the sea collapsed into a flat dark navy slab.
-    // Normalising against a daylight reference restores the intended "how lit is the sky" meaning:
-    // full daylight still saturates to 1.0 (as before), while dusk and night now genuinely dim.
-    // Keep kOceanAmbientRef in step with GetAmbientForTime's daytime peak in GameState.cpp.
-    const float kOceanAmbientRef = 0.25;
-    float3 ambient   = max(saturate((float3)GetAmbient(N) / kOceanAmbientRef), 0.03);
-    ambient *= sceneAO;   // see the SCREEN-SPACE AO note above
+    // `ambient` = OceanAmbientFactor(N) * sceneAO, handed in by main (shared with the foam).
     float3 refracted = underwaterColor * ambient;
     refracted += sunDiff  * saturate(sunColor)  * seaWater * 0.12;
     refracted += moonDiff * saturate(moonColor) * seaWater * 0.06;
@@ -262,6 +266,28 @@ float3 seaGetColor(
 [earlydepthstencil]
 float4 main(OceanPixelInput input) : SV_TARGET
 {
+    // ── DEBUG WIREFRAME (oceanWireframe != 0) ─────────────────────────────────
+    // Flat colour keyed by the node's CDLOD level, before ANY shading and before the depth
+    // discard: what is on screen is exactly the geometry the quadtree emitted (the C++ side draws
+    // this with a WIREFRAME-fill PSO). Nodes over land never get here — they are removed by the
+    // coverage cull before the vertex shader — and lines under the terrain are hidden by the
+    // depth test, so the picture is "the sea mesh as rasterised".
+    [branch]
+    if (oceanWireframe != 0)
+    {
+        static const float3 kLodPalette[8] = {
+            float3(1.00, 0.15, 0.15),   // LOD0 red     — full terrain density (4 m quads)
+            float3(1.00, 0.55, 0.10),   // LOD1 orange  — 8 m
+            float3(1.00, 1.00, 0.15),   // LOD2 yellow  — 16 m
+            float3(0.20, 1.00, 0.25),   // LOD3 green   — 32 m
+            float3(0.20, 0.95, 1.00),   // LOD4 cyan    — 64 m
+            float3(0.25, 0.40, 1.00),   // LOD5 blue    — 128 m
+            float3(0.80, 0.30, 1.00),   // LOD6 violet  — 256 m
+            float3(1.00, 1.00, 1.00),   // LOD7 white   — 512 m
+        };
+        return float4(kLodPalette[min(input.lodLevel, 7u)], 1.0);
+    }
+
     // Per-pixel depth from heightmap — eliminates staircase from vertex-interpolated depth.
     // Falls back to oceanMaxVisibleDepth in open ocean (no heightmap or outside terrain bounds).
     // tUV / terrainUVValid are HOISTED out of the branch: the shore-foam block far below now
@@ -447,12 +473,23 @@ float4 main(OceanPixelInput input) : SV_TARGET
         underwaterColor   = refracted * refractTint * extinction + baseWaterColor.rgb * (1.0 - extinction);
     }
 
+    // ── Ambient factor + screen-space AO (shared by the body shading and the foam) ─────
+    float sceneAO = 1.0;
+    [branch]
+    if (GetCamera().texture_ao_index >= 0)
+    {
+        sceneAO = (float)bindless_textures_half4[descriptor_index(GetCamera().texture_ao_index)]
+                    .SampleLevel(sampler_linear_clamp, screenUV, 0).r;
+    }
+    const float3 ambient = OceanAmbientFactor(N) * sceneAO;
+
     // ── Seascape shading everywhere ───────────────────────────────────────────
     float3 finalColor = seaGetColor(
         input.worldPos, N, V,
         sunDir, sunColor, moonDir, moonColor,
         shadowTerm, underwaterColor,
-        input.pos.xy, dist);
+        input.pos.xy, dist,
+        ambient, sceneAO);
 
     // ── Alpha — Beer-Lambert extinction ───────────────────────────────────────
     // 1 - exp(-k*x): at x=0 → fully transparent; at x=maxDepth → ~0.97 opaque.
@@ -498,7 +535,13 @@ float4 main(OceanPixelInput input) : SV_TARGET
     [branch]
     if (foamDepthFade > 0.001 && oceanFoamIntensity > 0.001)
     {
-        float foamNoise = 0.80;   // flat rim — the far-field look
+        // Flat rim — the far-field look. THINNER than the near-field average on purpose
+        // (0.80 -> 0.55): past the FBM gate every pixel of the band used to get the full 0.80,
+        // while the near field averages the noise (mean ~0.55) — so the surf line got visibly
+        // BRIGHTER the moment it was far enough to lose its detail, and read as a glowing
+        // white outline from any strategy-camera distance.
+        const float kFoamRimFar = 0.55;
+        float foamNoise = kFoamRimFar;
         [branch]
         if (foamDistFade > 0.001)
         {
@@ -508,7 +551,7 @@ float4 main(OceanPixelInput input) : SV_TARGET
             // Two-scale FBM: slow large drift + faster fine texture
             float noiseA = fbm(worldXZ * 0.20 + float2( ft,        ft * 0.55), 3);
             float noiseB = fbm(worldXZ * 0.45 + float2(-ft * 0.70, ft * 0.30), 2);
-            foamNoise = lerp(0.80, saturate(noiseA * 0.55 + noiseB * 0.45 + 0.25), foamDistFade);
+            foamNoise = lerp(kFoamRimFar, saturate(noiseA * 0.55 + noiseB * 0.45 + 0.25), foamDistFade);
         }
 
         // Sync with wave crests: foam surges when a crest reaches the shore
@@ -540,7 +583,21 @@ float4 main(OceanPixelInput input) : SV_TARGET
         float foamAmt = saturate((foamNoise * 0.65 + wavePulse * 0.35) * edgeSharp)
                       * oceanFoamIntensity;
 
-        finalColor = lerp(finalColor, float3(0.94, 0.97, 1.0), foamAmt);
+        // LIT foam. The colour used to be the bare albedo (0.94, 0.97, 1.0) — no sun, no sky,
+        // no shadow — so the surf stayed noon-white at midnight and inside every cliff shadow
+        // while the sea around it went dark: a glowing outline of the coast. Foam is a diffuse
+        // white sheet on the surface, so it is lit like the water BODY next to it: the same
+        // AO-scaled sky factor (1.0 at noon, ~0.03..0.1 at night), plus the shadowed wrapped
+        // sun and the moon, in the same LDR-saturated units seaGetColor uses. Saturated so the
+        // noon look is unchanged (factor 1.0) and the foam can never exceed its albedo.
+        const float  foamSun  = saturate(dot(N, sunDir)  * 0.5 + 0.5) * shadowTerm;
+        const float  foamMoon = saturate(dot(N, moonDir) * 0.5 + 0.5);
+        const float3 foamLight = saturate(ambient
+                                        + saturate(sunColor)  * foamSun  * 0.35
+                                        + saturate(moonColor) * foamMoon * 0.15);
+        const float3 foamColor = float3(0.94, 0.97, 1.0) * foamLight;
+
+        finalColor = lerp(finalColor, foamColor, foamAmt);
         alpha      = max(alpha, foamAmt * foamDepthFade);
     }
 

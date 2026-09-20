@@ -124,6 +124,25 @@ CBUFFER(CDLODOceanCB, CBSLOT_RENDERER_OCEAN_SURFACE)
     float  oceanSketchExposure;
     uint   oceanSketchTonemap;
     float  oceanSketchPad;
+
+    // --- SHORE-AWARE GEOMETRY LOD (socrep 2026-09-19, SurfaceTerrain::RebuildOceanShoreField) --
+    // The sea plane only has geometric CONTRAST where it meets land: the shore wave train, the
+    // shallow-water displacement fade and the waterline itself. Everywhere else it is a flat
+    // sheet displaced by a 512^2 texture. So the CDLOD selection metric is no longer the camera
+    // distance alone but max(cameraDist, shoreDist * oceanShoreLodScale): a vertex far from any
+    // coast is treated as if it were far from the camera and collapses to a coarse level, while
+    // the coast keeps the terrain's own tessellation. The CPU (CDLODQuadTree refinement field)
+    // and this VS morph MUST evaluate the same metric or the CDLOD crack-free guarantee breaks —
+    // both read the same R16_UNORM distance map in the terrain uv frame (terrainOriginX/Z,
+    // terrainInvSizeX/Z), metres = texel * oceanShoreDistNormM.
+    int    oceanShoreDistTexIndex;  // bindless SRV of the shore distance map; -1 = off
+    float  oceanShoreLodScale;      // camera-metres per shore-metre (k); <= 0 = off
+    float  oceanShoreDistNormM;     // metres represented by a UNORM value of 1.0
+    // DEBUG WIREFRAME: != 0 -> oceanCDLOD_PS returns a flat colour keyed by the node's LOD level
+    // before any shading (the C++ side pairs it with a WIREFRAME-fill PSO), so the CDLOD node
+    // grid itself is what is on screen. Palette: LOD0 red, 1 orange, 2 yellow, 3 green, 4 cyan,
+    // 5 blue, 6 violet, 7 white.
+    int    oceanWireframe;
 };
 
 #ifdef __cplusplus
@@ -216,8 +235,13 @@ struct CDLODOceanCB_Data
     float     oceanSketchExposure;
     uint32_t  oceanSketchTonemap;
     float     oceanSketchPad;
+
+    int32_t   oceanShoreDistTexIndex;
+    float     oceanShoreLodScale;
+    float     oceanShoreDistNormM;
+    int32_t   oceanWireframe;
 };
-static_assert(sizeof(CDLODOceanCB_Data) == 400, "CDLODOceanCB_Data size mismatch with HLSL");
+static_assert(sizeof(CDLODOceanCB_Data) == 416, "CDLODOceanCB_Data size mismatch with HLSL");
 #endif
 
 #endif // WI_SHADERINTEROP_CDLOD_OCEAN_H

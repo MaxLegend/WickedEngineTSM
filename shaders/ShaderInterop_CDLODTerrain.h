@@ -211,6 +211,14 @@ CBUFFER(CDLODTerrainCB, CBSLOT_CDLOD_TERRAIN)
     // water column attenuates sunlight too), so 0 = off, 1 = the baked attenuation in full.
     // Not applied to the DYNAMIC water's beds (rivers/lakes move and shrink).
     float  terrainOceanOccStrength;
+
+    // DEBUG WIREFRAME (SurfaceTerrain::SetTerrainWireframe, 2026-09-19). The terrain writes no
+    // depth in its main pass (the Z-prepass does), so a wireframe-only draw would leave the
+    // pixels between the lines holding whatever the render target had before. The main pass is
+    // therefore drawn TWICE: once solid with this = 1 (dim per-LOD fill, the "paper"), once with
+    // the WIREFRAME PSO and a second CB where this = 2 (bright per-LOD lines). 0 = normal shading.
+    // Palette = the DIAG 20 one (LOD0 red .. LOD7 white), see LodLevelColor in terrainCDLOD_PS.
+    int    terrainWireframe;
 };
 
 #endif // WI_SHADERINTEROP_CDLOD_TERRAIN_H

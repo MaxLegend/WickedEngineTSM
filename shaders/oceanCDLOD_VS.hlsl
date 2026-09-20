@@ -50,6 +50,26 @@ OceanPixelInput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceI
     // Compute morph factor from 3D distance (Y = oceanLevelY for flat ocean)
     float3 camPos = GetCamera().position;
     float  dist   = distance(camPos, float3(worldXZ.x, oceanLevelY, worldXZ.y));
+
+    // ── SHORE-AWARE LOD METRIC (see ShaderInterop_CDLODOcean.h) ──────────────────────────
+    // The selection metric is max(cameraDist, k * shoreDist), NOT the camera distance alone.
+    // CDLODQuadTree picks the node level with a per-node LOWER BOUND of this same value
+    // (min over the node's texels, bilinear reach included), so for every vertex of an emitted
+    // node metric >= morphStart holds exactly as it does for the camera-only case — the morph
+    // toward the coarser neighbour therefore stays crack-free. Sampled at the UNMORPHED position,
+    // same convention as `dist` above. Open sea: shoreDist is large -> metric large -> the vertex
+    // morphs to the coarse grid even right under the camera. Coast: shoreDist ~ 0 -> the terrain's
+    // own camera ranges apply, i.e. the sea keeps the land's vertex density along the waterline.
+    [branch]
+    if (oceanShoreDistTexIndex >= 0 && oceanShoreLodScale > 0.0)
+    {
+        const float2 sUV = float2((worldXZ.x - terrainOriginX) * terrainInvSizeX,
+                                  (worldXZ.y - terrainOriginZ) * terrainInvSizeZ);
+        const float shoreM = bindless_textures_float[descriptor_index(oceanShoreDistTexIndex)]
+                                 .SampleLevel(sampler_linear_clamp, sUV, 0) * oceanShoreDistNormM;
+        dist = max(dist, shoreM * oceanShoreLodScale);
+    }
+
     float  morphK = smoothstep(0.0, 1.0,
                     saturate((dist - node.morphStart) /
                     max(node.morphEnd - node.morphStart, 0.001)));
@@ -94,6 +114,7 @@ OceanPixelInput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceI
     output.pos      = mul(GetCamera().view_projection, float4(worldPos, 1.0));
     output.worldPos = worldPos;
     output.uv       = uv;
+    output.lodLevel = node.lodLevel;   // debug wireframe colour key (see oceanCDLOD_Common.hlsli)
 
     return output;
 }

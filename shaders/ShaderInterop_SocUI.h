@@ -21,3 +21,21 @@ struct SocUIPushConstants
 	float2 scale;    // logical px -> clip: ( 2/W, -2/H )
 	float2 offset;   // ( -1, +1 )
 };
+
+// Push constants of the display-calibration preview quad (socui_calib_vS/pS) —
+// 48 bytes, the project limit. The PS re-plays the engine's display chain on a
+// flat LDR picture: exposure (relative to the reference exposure) -> sRGB encode
+// -> contrast/brightness -> saturation -> display gamma. Both stages declare the
+// same struct so the root constant range matches for the whole pipeline.
+struct SocUICalibPushConstants
+{
+	float2 scale;          // logical px -> clip (same as SocUIPushConstants)
+	float2 offset;
+	float  exposureScale;  // exposure / reference exposure (1 = as authored)
+	float  brightness;     // tonemapCS: (c - 0.5) * contrast + 0.5 + brightness
+	float  contrast;
+	float  saturation;     // tonemapCS: saturationMatrix(saturation)
+	float  invGamma;       // socgamma_cS: pow(c, 1 / gamma)
+	uint   texIndex;       // bindless SRV of the calibration picture
+	float2 pad;
+};
