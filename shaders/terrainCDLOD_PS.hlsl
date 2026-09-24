@@ -16,6 +16,16 @@
 #include "ShaderInterop_CDLODOre.h"
 #include "texelChecker.hlsli"   // shared texel-density checker (CB terrainCheckerTexels)
 
+// PRODUCTION PERMUTATION (socrep perf 2026-09-24). The ~20 diagnostic modes of this shader sit
+// behind a CB value, so the compiler allocated registers for the heaviest debug path in EVERY
+// shipped pixel (RenderDoc driver ISA: 128 VGPR at wave64, ~30k instructions, 942 branches).
+// terrainCDLOD_PS_TERRAIN_DIAG.cso keeps them (SurfaceTerrain binds it only while a diag mode is
+// on); the default .cso folds the mode to 0 here — AFTER the CB declaration above — so every
+// `terrainDiagMode == N` branch below is a compile-time false and is removed.
+#ifndef TERRAIN_DIAG
+#define terrainDiagMode 0
+#endif
+
 #define WETMAP_DEBUG_VISUAL 0
 #define DECAL_DEBUG_VISUAL 0
 
@@ -664,6 +674,17 @@ float4 main(PixelInput input) : SV_TARGET
     // 0=VT atlas, 1=detail BASECOLORMAP dominant, 2=procedural gray
     uint diagAlbedoSrc = (vtResidencyDescriptor >= 0) ? 0u : 2u;
 
+    // OVERLAY BAKE bookkeeping (CB vtOverlaysBaked, socrep perf 2026-09-24): the VT values as
+    // sampled and the detail layer's raw contribution, so macro tint / decals / ore can be applied
+    // to the DETAIL part only — the VT tiles already carry them (see the block after the detail
+    // layer).
+    const half3 vtAlbedoBase = albedo.rgb;
+    const half2 vtNormalBase = normalSample.rg;
+    half3 detailAlbedoRaw   = half3(0.0h, 0.0h, 0.0h);
+    half2 detailNormalRaw   = half2(0.5h, 0.5h);
+    bool  detailAlbedoValid = false;
+    bool  detailNormalValid = false;
+
     // =========================================================================
     // DETAIL LAYER — bypass VT for close-up full-res DDS sampling
     // At low VT LOD (close camera), VT resolution is limited to
@@ -979,12 +1000,16 @@ float4 main(PixelInput input) : SV_TARGET
                 detail_color /= accum_color;
                 albedo.rgb = (half3)lerp((float3)albedo.rgb, (float3)detail_color, detailFade);
                 if (detailFade > 0.5f) diagAlbedoSrc = 1u; // detail BASECOLORMAP dominant
+                detailAlbedoRaw   = (half3)detail_color;
+                detailAlbedoValid = true;
             }
             [branch]
             if (accum_normal > 0.001h)
             {
                 detail_normal /= accum_normal;
                 normalSample.rg = lerp(normalSample.rg, detail_normal, (half)detailFade);
+                detailNormalRaw   = (half2)detail_normal;
+                detailNormalValid = true;
             }
         }
     }
@@ -992,9 +1017,28 @@ float4 main(PixelInput input) : SV_TARGET
     // END DETAIL LAYER
     // =========================================================================
 
+    // OVERLAYS BAKED INTO THE VT (CB vtOverlaysBaked): the tiles already carry macro tint, decals
+    // and ore, so the far field (no detail layer) skips all three blocks below. Where the detail
+    // layer replaced part of the VT sample, the overlays still have to reach THAT part: run them on
+    // the raw detail values and recombine afterwards —
+    //     lerp(VT_baked, overlays(detail), detailFade) == overlays(lerp(VT, detail, detailFade))
+    // because every overlay op (tint multiply, lerp toward a decal/ore sample, normal bump) is
+    // affine in the colour it modifies. The VT surface map carries the baked roughness/AO deltas,
+    // so surfaceSamp is restored after the near-field pass instead of receiving them twice.
+    const bool overlaysBaked   = (vtOverlaysBaked != 0);
+    const bool overlayOnDetail = overlaysBaked && detailFade > 0.001f && (detailAlbedoValid || detailNormalValid);
+    const bool runOverlays     = !overlaysBaked || overlayOnDetail;
+    const half4 surfaceBeforeOverlays = surfaceSamp;
+    [branch]
+    if (overlayOnDetail)
+    {
+        albedo.rgb      = detailAlbedoValid ? detailAlbedoRaw : vtAlbedoBase;
+        normalSample.rg = detailNormalValid ? detailNormalRaw : vtNormalBase;
+    }
+
     // Anti-tiling A: macro color variation over the (now combined) base albedo.
     [branch]
-    if (atMacro)
+    if (atMacro && runOverlays)
         albedo.rgb *= TerrainMacroTint(worldXZc, uv);
 
     // =========================================================================
@@ -1016,7 +1060,7 @@ float4 main(PixelInput input) : SV_TARGET
     //  - tiling LINKED to material tile (tileScale × materialWorldTile) → scales with the ground
     // =========================================================================
     [branch]
-    if (layerCount > 0 && atDecals)
+    if (layerCount > 0 && atDecals && runOverlays)
     {
         const float globalSeed = float(noiseSeed) * 0.0073f;
 
@@ -1276,7 +1320,7 @@ float4 main(PixelInput input) : SV_TARGET
     // Pipeline stage: Pixel Shader (terrainCDLOD_PS.hlsl)
     // =========================================================================
     [branch]
-    if (oreLayerCount > 0)
+    if (oreLayerCount > 0 && runOverlays)
     {
         float oreSlopeW;
         if (vtDetailBlendmapDesc >= 0)
@@ -1372,6 +1416,19 @@ float4 main(PixelInput input) : SV_TARGET
     // =========================================================================
     // END ORE OVERLAY
     // =========================================================================
+
+    // Recombine the near-field pass with the baked VT (see OVERLAYS BAKED INTO THE VT above).
+    [branch]
+    if (overlayOnDetail)
+    {
+        albedo.rgb      = detailAlbedoValid
+                        ? (half3)lerp((float3)vtAlbedoBase, (float3)albedo.rgb, detailFade)
+                        : vtAlbedoBase;
+        normalSample.rg = detailNormalValid
+                        ? lerp(vtNormalBase, normalSample.rg, (half)detailFade)
+                        : vtNormalBase;
+        surfaceSamp     = surfaceBeforeOverlays;
+    }
 
     // Decode tangent-space normal from BC5 (RG only). TBN basis (N,T,B) was built
     // up front (before the detail layer) and shared with the parallax mapping.

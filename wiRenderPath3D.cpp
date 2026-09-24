@@ -427,7 +427,8 @@ namespace wi
 			camera_reflection = *camera;
 			camera_reflection.jitter = XMFLOAT2(0, 0);
 			camera_reflection.Reflect(visibility_main.reflectionPlane);
-			visibility_reflection.layerMask = getLayerMask();
+			// MODIFY (socrep): reflectionLayerMask drops "not reflected" layers (construction sites).
+			visibility_reflection.layerMask = getLayerMask() & reflectionLayerMask;
 			visibility_reflection.scene = scene;
 			visibility_reflection.camera = &camera_reflection;
 			visibility_reflection.flags =
@@ -437,6 +438,52 @@ namespace wi
 				wi::renderer::Visibility::ALLOW_LIGHTS
 				;
 			wi::renderer::UpdateVisibility(visibility_reflection);
+
+			// MODIFY (socrep perf): the reflection camera used to draw every object of the mirrored
+			// frustum — the whole city — into a mirror that is rippled and blurred. Objects that
+			// subtend less than reflectionMinAngularSize (radius / distance from the mirrored eye)
+			// cannot show up there, so they are dropped from both reflection passes.
+			reflectionStatsCulledAngular = 0;
+			if (reflectionMinAngularSize > 0.0f)
+			{
+				const XMVECTOR eye = XMLoadFloat3(&camera_reflection.Eye);
+				auto& objs = visibility_reflection.visibleObjects;
+				size_t keep = 0;
+				for (size_t i = 0; i < objs.size(); ++i)
+				{
+					const uint32_t idx = objs[i];
+					if (idx >= scene->aabb_objects.size())
+						continue;
+					const wi::primitive::AABB& aabb = scene->aabb_objects[idx];
+					const float radius = aabb.getRadius();
+					const XMFLOAT3 c = aabb.getCenter();
+					const float dist = std::max(0.001f, XMVectorGetX(XMVector3Length(XMVectorSubtract(XMLoadFloat3(&c), eye))) - radius);
+					if (radius >= reflectionMinAngularSize * dist)
+						objs[keep++] = idx;
+					else
+						reflectionStatsCulledAngular++;
+				}
+				objs.resize(keep);
+			}
+
+			// MODIFY (socrep perf 2026-09-24): game-side "can this mirror image land on water"
+			// test (see reflectionObjectFilter). Runs last, on what the cheaper culls left.
+			reflectionStatsCulledFilter = 0;
+			if (reflectionObjectFilter)
+			{
+				auto& objs = visibility_reflection.visibleObjects;
+				size_t keep = 0;
+				for (size_t i = 0; i < objs.size(); ++i)
+				{
+					const uint32_t idx = objs[i];
+					if (reflectionObjectFilter(*scene, idx))
+						objs[keep++] = idx;
+					else
+						reflectionStatsCulledFilter++;
+				}
+				objs.resize(keep);
+			}
+			reflectionStatsVisible = (uint32_t)visibility_reflection.visibleObjects.size();
 		}
 
 		XMUINT2 internalResolution = GetInternalResolution();
@@ -1580,31 +1627,57 @@ namespace wi
 				device->EventBegin("Planar reflections", cmd);
 				auto range = wi::profiler::BeginRangeGPU("Planar Reflections", cmd);
 
-				RenderPassImage rp[] = {
-					RenderPassImage::RenderTarget(
-						&rtReflection,
-						RenderPassImage::LoadOp::CLEAR,
-						RenderPassImage::StoreOp::DONTCARE,
-						ResourceState::RENDERTARGET,
-						ResourceState::RENDERTARGET
-					),
-					// MODIFY: explicit subresource 0 (= mip 0, created by CreateMipgenSubresources).
-					// The default -1 resolves through the FULL-resource SRV, and with a mip chain
-					// the backend then emits one resolve per mip — into subresources the 4x MSAA
-					// source does not have. Only mip 0 is ever resolved; 1..N come from
-					// GenerateMipChain right after the pass.
-					RenderPassImage::Resolve(&rtReflection_resolved,
-						ResourceState::SHADER_RESOURCE, ResourceState::SHADER_RESOURCE, 0),
-					RenderPassImage::DepthStencil(
-						&depthBuffer_Reflection,
-						RenderPassImage::LoadOp::LOAD,
-						RenderPassImage::StoreOp::STORE,
-						ResourceState::SHADER_RESOURCE,
-						ResourceState::DEPTHSTENCIL,
-						ResourceState::SHADER_RESOURCE
-					),
-				};
-				device->RenderPassBegin(rp, arraysize(rp), cmd);
+				// MODIFY (socrep perf): single-sample reflection (reflectionSampleCount = 1) renders
+				// straight into mip 0 of rtReflection_resolved — no MSAA target, no colour resolve.
+				if (rtReflection.IsValid())
+				{
+					RenderPassImage rp[] = {
+						RenderPassImage::RenderTarget(
+							&rtReflection,
+							RenderPassImage::LoadOp::CLEAR,
+							RenderPassImage::StoreOp::DONTCARE,
+							ResourceState::RENDERTARGET,
+							ResourceState::RENDERTARGET
+						),
+						// MODIFY: explicit subresource 0 (= mip 0, created by CreateMipgenSubresources).
+						// The default -1 resolves through the FULL-resource SRV, and with a mip chain
+						// the backend then emits one resolve per mip — into subresources the 4x MSAA
+						// source does not have. Only mip 0 is ever resolved; 1..N come from
+						// GenerateMipChain right after the pass.
+						RenderPassImage::Resolve(&rtReflection_resolved,
+							ResourceState::SHADER_RESOURCE, ResourceState::SHADER_RESOURCE, 0),
+						RenderPassImage::DepthStencil(
+							&depthBuffer_Reflection,
+							RenderPassImage::LoadOp::LOAD,
+							RenderPassImage::StoreOp::STORE,
+							ResourceState::SHADER_RESOURCE,
+							ResourceState::DEPTHSTENCIL,
+							ResourceState::SHADER_RESOURCE
+						),
+					};
+					device->RenderPassBegin(rp, arraysize(rp), cmd);
+				}
+				else
+				{
+					RenderPassImage rp[] = {
+						RenderPassImage::RenderTarget(
+							&rtReflection_resolved,
+							RenderPassImage::LoadOp::CLEAR,
+							RenderPassImage::StoreOp::STORE,
+							ResourceState::SHADER_RESOURCE,
+							ResourceState::SHADER_RESOURCE
+						),
+						RenderPassImage::DepthStencil(
+							&depthBuffer_Reflection,
+							RenderPassImage::LoadOp::LOAD,
+							RenderPassImage::StoreOp::STORE,
+							ResourceState::SHADER_RESOURCE,
+							ResourceState::DEPTHSTENCIL,
+							ResourceState::SHADER_RESOURCE
+						),
+					};
+					device->RenderPassBegin(rp, arraysize(rp), cmd);
+				}
 
 				Viewport vp;
 				vp.width = (float)depthBuffer_Reflection.GetDesc().width;
@@ -3631,7 +3704,19 @@ namespace wi
 				return;
 
 			TextureDesc desc;
-			desc.sample_count = 4;
+			// MODIFY (socrep perf): sample count is reflectionSampleCount (was a hardcoded 4).
+			uint32_t reflSamples = reflectionSampleCount >= 8 ? 8u : reflectionSampleCount >= 4 ? 4u
+			                     : reflectionSampleCount >= 2 ? 2u : 1u;
+			if (reflSamples == 1 && !wi::renderer::IsSingleSampleDepthResolveAvailable())
+			{
+				// The non-MSAA depth copy shader is missing (no runtime shader compiler) — keep the
+				// original 4x MSAA path rather than leave the water with no reflection depth.
+				reflSamples = 4;
+				wi::backlog::post("[RenderPath3D::setReflectionsEnabled] single-sample reflection requested but "
+					"resolveMSAADepthStencilCS_SINGLE_SAMPLE is unavailable — falling back to 4x MSAA",
+					wi::backlog::LogLevel::Warning);
+			}
+			desc.sample_count = reflSamples;
 			desc.bind_flags = BindFlag::RENDER_TARGET;
 			desc.format = wi::renderer::format_rendertarget_main;
 			// MODIFY: divider is configurable (was a hardcoded /4) — see reflectionResolutionDivider.
@@ -3640,8 +3725,15 @@ namespace wi
 			desc.height = std::max(1u, internalResolution.y / reflDiv);
 			desc.misc_flags = ResourceMiscFlag::TRANSIENT_ATTACHMENT;
 			desc.layout = ResourceState::RENDERTARGET;
-			device->CreateTexture(&desc, nullptr, &rtReflection);
-			device->SetName(&rtReflection, "rtReflection");
+			if (reflSamples > 1)
+			{
+				device->CreateTexture(&desc, nullptr, &rtReflection);
+				device->SetName(&rtReflection, "rtReflection");
+			}
+			else
+			{
+				rtReflection = {}; // single sample: the colour pass renders straight into rtReflection_resolved
+			}
 
 			desc.misc_flags = ResourceMiscFlag::NONE;
 			desc.bind_flags = BindFlag::DEPTH_STENCIL | BindFlag::SHADER_RESOURCE;
@@ -3669,12 +3761,19 @@ namespace wi
 			// Back to a single mip for the depth resolve target — desc is reused and a mipped
 			// R16_UNORM depth copy would be both wasted memory and a wrong resolve destination.
 			desc.mip_levels = 1;
+			// Kept for every sample count: the reflection camera's texture_depth must NOT alias the
+			// depth buffer that is bound as DSV during the reflection colour pass. With 1 sample the
+			// "resolve" is a plain copy (resolveMSAADepthStencilCS_SINGLE_SAMPLE).
 			desc.format = Format::R16_UNORM;
 			desc.bind_flags = BindFlag::UNORDERED_ACCESS | BindFlag::SHADER_RESOURCE;
 			device->CreateTexture(&desc, nullptr, &depthBuffer_Reflection_resolved);
 			device->SetName(&depthBuffer_Reflection_resolved, "depthBuffer_Reflection_resolved");
 
 			wi::renderer::CreateTiledLightResources(tiledLightResources_planarReflection, XMUINT2(depthBuffer_Reflection.desc.width, depthBuffer_Reflection.desc.height));
+			wi::backlog::post("[RenderPath3D::setReflectionsEnabled] planar reflection targets " +
+				std::to_string(desc.width) + "x" + std::to_string(desc.height) + " samples=" +
+				std::to_string(reflSamples) + (reflSamples > 1 ? " (MSAA colour resolve)" : " (single sample, colour rendered straight into rtReflection_resolved)"),
+				wi::backlog::LogLevel::Success);
 		}
 		else
 		{
@@ -3682,6 +3781,18 @@ namespace wi
 			depthBuffer_Reflection = {};
 			tiledLightResources_planarReflection = {};
 		}
+	}
+	// MODIFY (socrep perf): live reflection sample count, gated on an actual change like the divider.
+	void RenderPath3D::setReflectionSampleCount(uint32_t value)
+	{
+		value = value >= 8 ? 8u : value >= 4 ? 4u : value >= 2 ? 2u : 1u;
+		if (value == reflectionSampleCount)
+			return;
+		reflectionSampleCount = value;
+		if (reflectionsEnabled)
+			setReflectionsEnabled(true);
+		wi::backlog::post("[RenderPath3D::setReflectionSampleCount] planar reflection samples=" +
+			std::to_string(value), wi::backlog::LogLevel::Success);
 	}
 	// MODIFY: live planar-reflection resolution. Recreating the targets is the only way to change
 	// it, so the call is gated on an actual change — the Graphics Settings apply path and the

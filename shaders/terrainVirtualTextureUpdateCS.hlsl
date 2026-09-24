@@ -3,6 +3,10 @@
 #include "ColorSpaceUtility.hlsli"
 #include "ShaderInterop_CDLODTerrain.h"
 #include "terrainFBM.hlsli"   // anti-tiling C: kTerrainDualFreqRatio + TerrainDualFreqMix (shared with the PS)
+// Overlay bake (CB vtOverlaysBaked, socrep perf 2026-09-24): SurfaceTerrain binds its own copies
+// of these two CBs (b9 decals, b10 ore) on the bake command list; read only when the flag is set.
+#include "ShaderInterop_TerrainDecal.h"
+#include "ShaderInterop_CDLODOre.h"
 
 #define BLENDMAP_BASE_LAYERS 4         // base, slope, low, high
 #define BLENDMAP_VARIANT_LAYERS 4      // варианты
@@ -128,6 +132,291 @@ half4 TP_SampleDualFreq(Texture2D tex, float2 uvX, float2 uvY, float2 uvZ, float
     const float lod2 = max(0.0f, lod + log2(r));
     half4 c2 = TP_Sample(tex, uvX * r, uvY * r, uvZ * r, blend, lod2);
     return lerp(c1, c2, (half)mixT);
+}
+
+// ===== OVERLAY BAKE (macro tint, decal layers, ore) =====================================
+// Everything below mirrors terrainCDLOD_PS (TerrainMacroTint, the MICRO-DETAIL OVERLAY block,
+// the ORE OVERLAY block) with the view-dependent parts replaced by their texel-space equivalents:
+//   * fwidth / ddx of a noise field  -> finite difference over ONE OUTPUT TEXEL (h = texelWorld),
+//     so a coarse residency LOD gets exactly the wide AA band a far pixel used to get;
+//   * SampleGrad with screen gradients -> SampleLevel at the texel footprint's mip;
+//   * the geometric normal / height / curvature gates -> the heightmap (TP_GeoNormal etc.).
+// Not bakeable, dropped here and kept only in the PS near field: per-layer camera distance fades
+// (distFadeEnd) and the ore parallax.
+
+float2 Bake_WorldXZ(float2 uv)
+{
+    // Same frame as the VS (terrainUV = (worldXZ - terrainWorldMin) / size, no flip) — and the PS
+    // decals key on input.worldPos.xz, i.e. exactly this.
+    return terrainWorldMin + uv * float2(terrainWorldSizeX, terrainWorldSizeZ);
+}
+
+// == terrainCDLOD_PS TerrainMacroTint (LUT or inline FBM, same remap).
+half3 Bake_MacroTint(float2 worldXZ, float2 uv)
+{
+    float n1, n2;
+    [branch]
+    if (macroTintLUTIndex >= 0)
+    {
+        const float2 lut = bindless_textures[descriptor_index(macroTintLUTIndex)]
+            .SampleLevel(sampler_linear_clamp, uv, 0).rg;
+        n1 = lut.r;
+        n2 = lut.g;
+    }
+    else
+    {
+        n1 = TerrainDecal_FBM(worldXZ * 0.0016f, 11.7f, 3);
+        n2 = TerrainDecal_FBM(worldXZ * 0.0007f, 53.3f, 3);
+    }
+    float bright = lerp(0.72f, 1.28f, n1);
+    half3 warm = half3(1.08h, 1.00h, 0.92h);
+    half3 cool = half3(0.93h, 1.00h, 1.08h);
+    return (half3)bright * lerp(cool, warm, (half)n2);
+}
+
+// The three shared decal fields at a world point, warp included (same seeds as the PS).
+float3 Bake_DecalFields(float2 worldXZ, out float2 warpP)
+{
+    const float globalSeed = float(noiseSeed) * 0.0073f;
+    warpP = worldXZ;
+    [branch]
+    if (decalWarpAmount > 0.001f)
+    {
+        const float2 wc = worldXZ * decalWarpFrequency;
+        warpP += float2(TerrainDecal_GradNoise(wc, globalSeed + 11.3f),
+                        TerrainDecal_GradNoise(wc, globalSeed + 71.7f)) * decalWarpAmount;
+    }
+    return float3(
+        TerrainDecal_FBM(warpP * decalFreqMacro, globalSeed +  0.0f, noiseOctaves),
+        TerrainDecal_FBM(warpP * decalFreqMid,   globalSeed + 23.9f, noiseOctaves),
+        TerrainDecal_FBM(warpP * decalFreqFine,  globalSeed + 57.1f, noiseOctaves));
+}
+
+// One layer's mask source value (shared field / OWN / FLOW / INVERT) — PS logic.
+float Bake_LayerNoise(TerrainDecalLayer layer, float3 fields, float2 warpP, float3 geoN)
+{
+    const float globalSeed = float(noiseSeed) * 0.0073f;
+    const uint fieldIdx = (layer.flags >> TERRAIN_DECAL_FIELD_SHIFT) & TERRAIN_DECAL_FIELD_MASK;
+    float n;
+    [branch]
+    if (fieldIdx == TERRAIN_DECAL_FIELD_OWN)
+    {
+        n = TerrainDecal_FBM(warpP * layer.noiseFrequency, globalSeed + layer.noiseSeedOffset, noiseOctaves);
+    }
+    else
+    {
+        const uint fi = min(fieldIdx, 2u);
+        n = (fi == 0u) ? fields.x : ((fi == 1u) ? fields.y : fields.z);
+    }
+    [branch]
+    if ((layer.flags & TERRAIN_DECAL_FLAG_FLOW) != 0u)
+    {
+        const float2 down = normalize(float2(geoN.x, geoN.z) + float2(1e-5f, 0.0f));
+        const float2 side = float2(-down.y, down.x);
+        const float2 fp = float2(dot(warpP, down), dot(warpP, side) * 6.0f);
+        n = TerrainDecal_FBM(fp * decalFreqMid, globalSeed + layer.noiseSeedOffset, noiseOctaves);
+    }
+    if ((layer.flags & TERRAIN_DECAL_FLAG_INVERT) != 0u)
+        n = 1.0f - n;
+    return n;
+}
+
+// Applies the overlays to one texel of the map this permutation writes:
+//   BASECOLOR: c.rgb = linear albedo      NORMAL: c.rg = tangent normal (0..1)
+//   SURFACE:   c.r = AO, c.g = roughness  (same layout the PS reads)
+void Bake_Overlays(float2 uv, float resolution_rcp, Texture2DArray blendmap, inout half4 c)
+{
+    const float2 worldXZ    = Bake_WorldXZ(uv);
+    const float  texelWorld = max(terrainWorldSizeX * resolution_rcp, 1e-3f);  // metres per output texel
+    const bool   atMacro    = (antiTilingMode == 1) || (antiTilingMode == 4);
+    const bool   atDecals   = (antiTilingMode == 2) || (antiTilingMode == 4);
+
+#ifdef UPDATE_BASECOLORMAP
+    // Anti-tiling A — the PS applied it to the combined albedo right before the decals.
+    [branch]
+    if (atMacro)
+        c.rgb *= Bake_MacroTint(worldXZ, uv);
+#endif
+
+    // ---- Decal layers (anti-tiling B) ----
+    [branch]
+    if (atDecals && layerCount > 0)
+    {
+        const float h = texelWorld;
+        float2 warp0, warpX, warpZ;
+        const float3 f0 = Bake_DecalFields(worldXZ,                 warp0);
+        const float3 fX = Bake_DecalFields(worldXZ + float2(h, 0),  warpX);
+        const float3 fZ = Bake_DecalFields(worldXZ + float2(0, h),  warpZ);
+
+        const float3 geoN      = (heightmapIndex >= 0) ? TP_GeoNormal(uv) : float3(0, 1, 0);
+        const float  gateSlope = saturate(1.0f - geoN.y);
+        const float  gateHeight = (heightmapIndex >= 0) ? TP_SampleHeightUV(uv) : 0.0f;
+        const float  materialWorldTile = terrainWorldSizeX / max(vtMaterialTilingScale, 1.0f);
+        float gateCurv = 0.0f;
+        bool  curvReady = false;
+
+        for (uint dl = 0; dl < layerCount; dl++)
+        {
+            TerrainDecalLayer layer = layers[dl];
+
+            const float n0 = Bake_LayerNoise(layer, f0, warp0, geoN);
+            const float nX = Bake_LayerNoise(layer, fX, warpX, geoN);
+            const float nZ = Bake_LayerNoise(layer, fZ, warpZ, geoN);
+            // Per-texel stand-ins for fwidth(noise) and the world gradient the PS took with ddx/ddy.
+            const float  fw   = abs(nX - n0) + abs(nZ - n0);
+            const float2 grad = float2(nX - n0, nZ - n0) / h;
+
+            const float aaWidth = clamp(max(layer.noiseEdgeSoftness, fw), layer.noiseEdgeSoftness, 0.35f);
+            float mask = smoothstep(layer.noiseThreshold - aaWidth, layer.noiseThreshold + aaWidth, n0) * layer.opacity;
+
+            [branch]
+            if (layer.slopeSoftness > 0.0f)
+            {
+                const float s = layer.slopeSoftness;
+                mask *= smoothstep(layer.slopeMin - s, layer.slopeMin + s, gateSlope) *
+                        (1.0f - smoothstep(layer.slopeMax - s, layer.slopeMax + s, gateSlope));
+            }
+            [branch]
+            if (layer.heightSoftness > 0.0f)
+            {
+                const float s = layer.heightSoftness;
+                mask *= smoothstep(layer.heightMin - s, layer.heightMin + s, gateHeight) *
+                        (1.0f - smoothstep(layer.heightMax - s, layer.heightMax + s, gateHeight));
+            }
+            [branch]
+            if (abs(layer.curvatureGate) > 0.001f && heightmapIndex >= 0)
+            {
+                [branch]
+                if (!curvReady)
+                {
+                    curvReady = true;
+                    // Same 24 m laplacian as the PS (SurfaceTerrain::TerrainRidgeConvexity convention).
+                    const float kCurvStepM = 24.0f;
+                    const float2 hstep = kCurvStepM / float2(max(terrainWorldSizeX, 1.0f), max(terrainWorldSizeZ, 1.0f));
+                    Texture2D hmap = bindless_textures[descriptor_index(heightmapIndex)];
+                    const float hC = hmap.SampleLevel(sampler_linear_clamp, uv, 0).r;
+                    const float hL = hmap.SampleLevel(sampler_linear_clamp, uv - float2(hstep.x, 0), 0).r;
+                    const float hR = hmap.SampleLevel(sampler_linear_clamp, uv + float2(hstep.x, 0), 0).r;
+                    const float hD = hmap.SampleLevel(sampler_linear_clamp, uv - float2(0, hstep.y), 0).r;
+                    const float hU = hmap.SampleLevel(sampler_linear_clamp, uv + float2(0, hstep.y), 0).r;
+                    const float lap = (hC - (hL + hR + hD + hU) * 0.25f) * (heightMax - heightMin);
+                    gateCurv = lap / kCurvStepM;
+                }
+                const float want = (layer.curvatureGate > 0.0f) ? gateCurv : -gateCurv;
+                const float curvSel = smoothstep(0.004f, 0.030f, want);
+                mask *= lerp(1.0f, curvSel, saturate(abs(layer.curvatureGate)));
+            }
+
+            [branch]
+            if (mask < 0.003f)
+                continue;
+            const half hmask = (half)saturate(mask);
+            const float invTile = 1.0f / max(materialWorldTile * layer.tileScale, 0.01f);
+            const float2 decalUV = worldXZ * invTile;
+
+#ifdef UPDATE_BASECOLORMAP
+            [branch]
+            if (layer.tintStrength > 0.001f)
+                c.rgb = lerp(c.rgb, c.rgb * (half3)layer.tintColor, hmask * (half)layer.tintStrength);
+            [branch]
+            if (layer.albedoDesc >= 0)
+            {
+                Texture2D decalTex = bindless_textures[descriptor_index(layer.albedoDesc)];
+                float2 dim; decalTex.GetDimensions(dim.x, dim.y);
+                const float lod = max(0.0f, log2(max(dim.x, dim.y) * texelWorld * invTile));
+                c.rgb = lerp(c.rgb, (half3)decalTex.SampleLevel(sampler_linear_wrap, decalUV, lod).rgb, hmask);
+            }
+#endif
+#ifdef UPDATE_NORMALMAP
+            [branch]
+            if (layer.albedoDesc >= 0 || layer.normalDesc >= 0)
+            {
+                [branch]
+                if (layer.normalDesc >= 0)
+                {
+                    Texture2D decalNrm = bindless_textures[descriptor_index(layer.normalDesc)];
+                    float2 dim; decalNrm.GetDimensions(dim.x, dim.y);
+                    const float lod = max(0.0f, log2(max(dim.x, dim.y) * texelWorld * invTile));
+                    const half2 dn = (half2)decalNrm.SampleLevel(sampler_linear_wrap, decalUV, lod).rg;
+                    c.rg = lerp(c.rg, dn, hmask * (half)max(layer.normalStrength, 0.0f));
+                }
+            }
+            else if (layer.normalStrength > 0.001f)
+            {
+                // Texture-less relief: tilt along the field's world gradient (T ~ +X, B ~ -Z).
+                const half2 bump = (half2)(grad * (layer.normalStrength * mask));
+                c.rg = saturate(c.rg + bump * 0.5h);
+            }
+#endif
+#ifdef UPDATE_SURFACEMAP
+            [branch]
+            if (abs(layer.roughnessDelta) > 0.001f)
+                c.g = saturate(c.g + hmask * (half)layer.roughnessDelta);
+            [branch]
+            if (abs(layer.aoDelta) > 0.001f)
+                c.r = saturate(c.r + hmask * (half)layer.aoDelta);
+#endif
+        }
+    }
+
+    // ---- Ore overlay ----
+    [branch]
+    if (oreLayerCount > 0)
+    {
+        // Raw MATERIAL_SLOPE weight (blendmap layer 1), as OreOverlay_SlopeWeight reads it in the PS.
+        const float oreSlopeW = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, 1), 0).r;
+        for (uint oi = 0; oi < oreLayerCount; oi++)
+        {
+            OreOverlayLayer ore = oreLayers[oi];
+            float presence = 0.0f;
+            [branch]
+            if (ore.maskTexIndex >= 0)
+                presence = bindless_textures[descriptor_index(ore.maskTexIndex)].SampleLevel(sampler_linear_clamp, uv, 0).r;
+            [branch]
+            if (presence < 0.005f)
+                continue;
+            const float slopeGate = smoothstep(ore.slopeBias - ore.slopeSoftness, ore.slopeBias + ore.slopeSoftness, oreSlopeW);
+            const float oreBlend = presence * slopeGate * ore.opacity;
+            [branch]
+            if (oreBlend < 0.005f)
+                continue;
+            const float  tile  = max(ore.worldTileSize, 0.01f);
+            const float2 oreUV = uv * float2(terrainWorldSizeX, terrainWorldSizeZ) / tile;   // PS: terrainUV * size / tile
+
+#ifdef UPDATE_BASECOLORMAP
+            [branch]
+            if (ore.albedoDesc >= 0)
+            {
+                Texture2D t = bindless_textures[descriptor_index(ore.albedoDesc)];
+                float2 dim; t.GetDimensions(dim.x, dim.y);
+                const float lod = max(0.0f, log2(max(dim.x, dim.y) * texelWorld / tile));
+                c.rgb = lerp(c.rgb, (half3)t.SampleLevel(sampler_linear_wrap, oreUV, lod).rgb, (half)oreBlend);
+            }
+#endif
+#ifdef UPDATE_NORMALMAP
+            [branch]
+            if (ore.normalDesc >= 0)
+            {
+                Texture2D t = bindless_textures[descriptor_index(ore.normalDesc)];
+                float2 dim; t.GetDimensions(dim.x, dim.y);
+                const float lod = max(0.0f, log2(max(dim.x, dim.y) * texelWorld / tile));
+                c.rg = lerp(c.rg, (half2)t.SampleLevel(sampler_linear_wrap, oreUV, lod).rg, (half)(oreBlend * 0.5f));
+            }
+#endif
+#ifdef UPDATE_SURFACEMAP
+            [branch]
+            if (ore.surfaceDesc >= 0)
+            {
+                Texture2D t = bindless_textures[descriptor_index(ore.surfaceDesc)];
+                float2 dim; t.GetDimensions(dim.x, dim.y);
+                const float lod = max(0.0f, log2(max(dim.x, dim.y) * texelWorld / tile));
+                const half4 s = (half4)t.SampleLevel(sampler_linear_wrap, oreUV, lod);
+                c.g = lerp(c.g, s.g, (half)oreBlend);   // roughness
+                c.r = lerp(c.r, s.r, (half)oreBlend);   // AO
+            }
+#endif
+        }
+    }
 }
 
 [numthreads(8, 8, 1)]
@@ -483,6 +772,13 @@ void main(uint3 DTid : SV_DispatchThreadID)
 			total_color += weight * emissiveColor;
 #endif // UPDATE_EMISSIVEMAP
 		} // spline materials
+
+#if defined(UPDATE_BASECOLORMAP) || defined(UPDATE_NORMALMAP) || defined(UPDATE_SURFACEMAP)
+		// Macro tint / decal layers / ore, baked on top of the blended materials (see Bake_Overlays).
+		[branch]
+		if (vtOverlaysBaked != 0)
+			Bake_Overlays(uv, push.resolution_rcp, blendmap, total_color);
+#endif
 
 #ifdef UPDATE_BASECOLORMAP
 		block_rgb[idx] = ApplySRGBCurve_Fast(total_color.rgb);

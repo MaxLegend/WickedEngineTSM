@@ -1469,6 +1469,14 @@ namespace wi::renderer
 	// pair costs more than the draw it could save. 0 = test every object in the frustum.
 	void SetOcclusionCullingMinScreenPixels(float pixels);
 	float GetOcclusionCullingMinScreenPixels();
+	// MODIFY (socrep perf): false when resolveMSAADepthStencilCS_SINGLE_SAMPLE failed to compile; the
+	// single-sample planar reflection then falls back to MSAA.
+	bool IsSingleSampleDepthResolveAvailable();
+	// MODIFY (socrep perf): meshes lighter than this are never occlusion-tested (0 = off).
+	void SetOcclusionCullingMinTriangles(uint32_t triangles);
+	uint32_t GetOcclusionCullingMinTriangles();
+	// Counters of the last main-camera visibility pass: queries issued / skipped by size / by geometry.
+	void GetOcclusionQueryStats(uint32_t& issued, uint32_t& skippedSmall, uint32_t& skippedCheap);
 	void SetTemporalAAEnabled(bool enabled);
 	bool GetTemporalAAEnabled();
 	void SetTemporalAADebugEnabled(bool enabled);

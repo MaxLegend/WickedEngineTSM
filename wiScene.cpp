@@ -152,8 +152,10 @@ namespace wi::scene
 			rainInstanceOffset = uint32_t(instanceArraySize);
 			instanceArraySize += 1;
 		}
+		bool instanceBufferRecreated = false;
 		if (instanceUploadBuffer[0].desc.size < (instanceArraySize * sizeof(ShaderMeshInstance)))
 		{
+			instanceBufferRecreated = true;
 			GPUBufferDesc desc;
 			desc.stride = sizeof(ShaderMeshInstance);
 			desc.size = desc.stride * instanceArraySize * 2; // *2 to grow fast
@@ -178,6 +180,50 @@ namespace wi::scene
 			}
 		}
 		instanceArrayMapped = (ShaderMeshInstance*)instanceUploadBuffer[device->GetBufferIndex()].mapped_data;
+
+		// MODIFY (socrep perf): dirty-range instance upload bookkeeping (see wiScene.h). A FULL upload
+		// (every object slot rewritten + the whole array copied) is needed when instanceBuffer was
+		// just (re)created — its content is undefined — and always on UMA, where shaders read the
+		// upload buffer itself and a skipped write would leave a stale slot visible.
+		{
+			const uint64_t frame = device->GetFrameCount();
+			bool forceFull = false;
+			bool staleCarry = false;
+			if (frame != instanceDirtyFrame)
+			{
+				// First Update of this device frame. If the previous frame's changes never reached the
+				// GPU (no render consumed them, or an Update came after the copy), the shadow no longer
+				// matches instanceBuffer → rewrite and copy everything once.
+				staleCarry = (instanceDirtyFrame != ~0ull) &&
+					(instanceUploadConsumedFrame != instanceDirtyFrame || instanceDirtyAfterConsume);
+				forceFull = staleCarry;
+				instanceDirty.assign(instanceArraySize, 0);
+				instanceDirtyFrame = frame;
+				instanceDirtyAfterConsume = false;
+			}
+			else
+			{
+				// Another Update in the same frame: keep accumulating this frame's flags.
+				forceFull = instanceUploadFull;
+				instanceDirty.resize(instanceArraySize, 0);
+				if (instanceUploadConsumedFrame == frame)
+					instanceDirtyAfterConsume = true;   // the copy already ran this frame
+			}
+			instanceUploadFull = forceFull || instanceBufferRecreated || instanceShadow.empty() ||
+				device->CheckCapability(GraphicsDeviceCapability::CACHE_COHERENT_UMA);
+			if (staleCarry)
+			{
+				static uint32_t s_forcedFullLogs = 0;
+				if (s_forcedFullLogs++ < 8)
+					wi::backlog::post("[Scene::Update] instance upload: FULL this frame (previous frame's changes were not consumed by the renderer)",
+						wi::backlog::LogLevel::Default);
+			}
+		}
+		instanceShadow.resize(instanceArraySize);   // new slots start zeroed → compare as changed
+		// Non-object slots (hair, emitters, impostors, rain) are rewritten by their systems every
+		// frame and are few — always copied.
+		for (size_t i = objects.GetCount(); i < instanceArraySize; ++i)
+			instanceDirty[i] = 1;
 
 		materialArraySize = materials.GetCount();
 		if (impostors.GetCount() > 0)
@@ -296,10 +342,22 @@ namespace wi::scene
 			// Scan mesh subset counts and skinning data sizes to allocate GPU geometry data:
 			geometryAllocator.store(0u);
 			skinningAllocator.store(0u);
-			wi::jobsystem::Dispatch(ctx, (uint32_t)meshes.GetCount(), small_subtask_groupsize, [&](wi::jobsystem::JobArgs args) {
-				MeshComponent& mesh = meshes[args.jobIndex];
-				mesh.geometryOffset = geometryAllocator.fetch_add((uint32_t)mesh.subsets.size());
-				skinningAllocator.fetch_add(uint32_t(mesh.morph_targets.size() * sizeof(MorphTargetGPU)));
+			// MODIFY (socrep perf): DETERMINISTIC (index-order) geometry offsets. The parallel
+			// fetch_add handed every mesh a different offset each frame, which changed every
+			// object's ShaderMeshInstance and defeated the dirty-range instance upload. A serial
+			// prefix over a few thousand meshes is microseconds.
+			wi::jobsystem::Execute(ctx, [&](wi::jobsystem::JobArgs args) {
+				uint32_t geometryTotal = 0;
+				uint32_t morphBytes = 0;
+				for (size_t i = 0; i < meshes.GetCount(); ++i)
+				{
+					MeshComponent& mesh = meshes[i];
+					mesh.geometryOffset = geometryTotal;
+					geometryTotal += (uint32_t)mesh.subsets.size();
+					morphBytes += uint32_t(mesh.morph_targets.size() * sizeof(MorphTargetGPU));
+				}
+				geometryAllocator.fetch_add(geometryTotal);
+				skinningAllocator.fetch_add(morphBytes);
 			});
 			wi::jobsystem::Dispatch(ctx, (uint32_t)armatures.GetCount(), small_subtask_groupsize, [&](wi::jobsystem::JobArgs args) {
 				ArmatureComponent& armature = armatures[args.jobIndex];
@@ -307,10 +365,14 @@ namespace wi::scene
 			});
 
 			wi::jobsystem::Execute(ctx, [&](wi::jobsystem::JobArgs args) {
-				// Must not keep inactive instances, so init them for safety:
+				// Must not keep inactive instances, so init them for safety.
+				// MODIFY (socrep perf): object slots are NOT pre-filled any more — RunObjectUpdateSystem
+				// writes every object slot itself (init() for an object without a valid mesh), and
+				// only when it changed (dirty-range upload). Pre-filling them here was ~14 MB of
+				// write-combined stores per frame AND would overwrite the unchanged slots.
 				ShaderMeshInstance inst;
 				inst.init();
-				for (uint32_t i = 0; i < instanceArraySize; ++i)
+				for (size_t i = objects.GetCount(); i < instanceArraySize; ++i)
 				{
 					std::memcpy(instanceArrayMapped + i, &inst, sizeof(inst));
 				}
@@ -475,6 +537,20 @@ namespace wi::scene
 		RunFontUpdateSystem(ctx);
 
 		wi::jobsystem::Wait(ctx); // dependencies
+
+		// MODIFY (socrep perf): rebuild the stable object meshlet layout when any object's meshlet
+		// count changed this frame (those objects allocated past the reserved region). From the next
+		// frame on, unchanged objects keep identical instance data and are not re-uploaded.
+		if (objectMeshletLayoutChanged.load(std::memory_order_relaxed) || objectMeshletOffset.size() != objects.GetCount())
+		{
+			uint32_t total = 0;
+			for (size_t i = 0; i < objectMeshletCount.size(); ++i)
+			{
+				objectMeshletOffset[i] = total;
+				total += (objectMeshletCount[i] == ~0u) ? 0u : objectMeshletCount[i];
+			}
+			objectMeshletTotal = total;
+		}
 
 		// Merge parallel bounds computation (depends on object update system):
 		bounds = AABB();
@@ -4507,12 +4583,39 @@ namespace wi::scene
 		matrix_objects_prev.resize(objects.GetCount());
 		occlusion_results_objects.resize(objects.GetCount());
 
-		meshletAllocator.store(0u);
+		// MODIFY (socrep perf): STABLE object meshlet layout (see wiScene.h). The object region
+		// [0, objectMeshletTotal) is reserved first; an object whose meshlet count equals last
+		// frame's reuses its offset from that region, anything else (new slot, LOD/mesh change)
+		// allocates past it from the shared atomic exactly as before and flags a layout rebuild.
+		// Other systems (impostors, particles) allocate after the reserved region, as before.
+		objectMeshletCount.resize(objects.GetCount(), ~0u);
+		objectMeshletOffset.resize(objects.GetCount(), 0u);
+		meshletAllocator.store(objectMeshletTotal);
+		objectMeshletLayoutChanged.store(false, std::memory_order_relaxed);
 
 		parallel_bounds.clear();
 		parallel_bounds.resize((size_t)wi::jobsystem::DispatchGroupCount((uint32_t)objects.GetCount(), small_subtask_groupsize));
-		
+
 		wi::jobsystem::Dispatch(ctx, (uint32_t)objects.GetCount(), small_subtask_groupsize, [&](wi::jobsystem::JobArgs args) {
+
+			// MODIFY (socrep perf): write an object's instance only when it differs from what the GPU
+			// instanceBuffer already holds (instanceShadow), and flag the slot for the ranged copy.
+			// Defined INSIDE the job on purpose: these jobs run after RunObjectUpdateSystem has
+			// returned (the context is waited in Scene::Update), so a lambda local to the function
+			// would be a dangling reference here (that was an access violation at load).
+			auto writeObjectInstance = [this](uint32_t index, const ShaderMeshInstance& inst) {
+				if (index >= instanceShadow.size())
+				{
+					std::memcpy(instanceArrayMapped + index, &inst, sizeof(inst));
+					return;
+				}
+				if (instanceUploadFull || std::memcmp(&instanceShadow[index], &inst, sizeof(inst)) != 0)
+				{
+					std::memcpy(instanceArrayMapped + index, &inst, sizeof(inst)); // whole struct into WC memory
+					instanceShadow[index] = inst;
+					instanceDirty[index] = 1;
+				}
+			};
 
 			Entity entity = objects.GetEntity(args.jobIndex);
 			ObjectComponent& object = objects[args.jobIndex];
@@ -4730,7 +4833,20 @@ namespace wi::scene
 				inst.baseGeometryCount = (uint)mesh.subsets.size();
 				inst.geometryOffset = inst.baseGeometryOffset + first_subset;
 				inst.geometryCount = last_subset - first_subset;
-				inst.meshletOffset = meshletAllocator.fetch_add(mesh.meshletCount);
+				{
+					// MODIFY (socrep perf): stable meshlet offset (see the layout note above).
+					uint32_t& lastCount = objectMeshletCount[args.jobIndex];
+					if (lastCount == mesh.meshletCount)
+					{
+						inst.meshletOffset = objectMeshletOffset[args.jobIndex];
+					}
+					else
+					{
+						inst.meshletOffset = meshletAllocator.fetch_add(mesh.meshletCount);
+						lastCount = mesh.meshletCount;
+						objectMeshletLayoutChanged.store(true, std::memory_order_relaxed);
+					}
+				}
 				inst.fadeDistance = object.fadeDistance;
 				inst.center = object.center;
 				inst.radius = object.radius;
@@ -4740,7 +4856,7 @@ namespace wi::scene
 				inst.SetUserStencilRef(object.userStencilRef);
 				inst.rimHighlight = wi::math::pack_half4(XMFLOAT4(object.rimHighlightColor.x * object.rimHighlightColor.w, object.rimHighlightColor.y * object.rimHighlightColor.w, object.rimHighlightColor.z * object.rimHighlightColor.w, object.rimHighlightFalloff));
 
-				std::memcpy(instanceArrayMapped + args.jobIndex, &inst, sizeof(inst)); // memcpy whole structure into mapped pointer to avoid read from uncached memory
+				writeObjectInstance(args.jobIndex, inst); // MODIFY (socrep perf): dirty-tracked write
 
 				if (TLAS_instancesMapped != nullptr)
 				{
@@ -4882,6 +4998,20 @@ namespace wi::scene
 				else
 				{
 					shared_bounds = AABB::Merge(shared_bounds, aabb_objects[args.jobIndex]);
+				}
+			}
+			else
+			{
+				// MODIFY (socrep perf): an object without a valid mesh/transform used to rely on the
+				// per-frame pre-fill of ALL slots (removed); it now writes its own inactive instance.
+				ShaderMeshInstance inst;
+				inst.init();
+				writeObjectInstance(args.jobIndex, inst);
+				uint32_t& lastCount = objectMeshletCount[args.jobIndex];
+				if (lastCount != 0u)
+				{
+					lastCount = 0u;
+					objectMeshletLayoutChanged.store(true, std::memory_order_relaxed);
 				}
 			}
 

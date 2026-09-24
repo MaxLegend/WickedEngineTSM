@@ -60,6 +60,8 @@ DepthStencilState	depthStencils[DSSTYPE_COUNT];
 BlendState			blendStates[BSTYPE_COUNT];
 GPUBuffer			buffers[BUFFERTYPE_COUNT];
 Sampler				samplers[SAMPLER_COUNT];
+// MODIFY (socrep perf): non-MSAA depth "resolve" (plain copy) for the single-sample planar reflection.
+static Shader		shader_resolveDepthSingleSample;
 
 #if __has_include("wiShaderDump.h")
 // In this case, wiShaderDump.h contains precompiled shader binary data
@@ -135,9 +137,17 @@ bool occlusionCulling = true;
 // occlusion history already falls back to when no query exists. 0 = test everything (old
 // behaviour).
 float occlusionCullingMinScreenPixels = 24.0f;
+// MODIFY (socrep perf 2026-09-24): occlusion-query GEOMETRY gate. Hidden pixels are already
+// rejected by the Z-prepass (the main pass draws with depth EQUAL), so what a query can save is
+// only the vertex work + draw of the object. For a mesh of a few dozen triangles (a bridge pillar,
+// a lamp post) the box draw + query + resolve costs MORE than the object; the RenderDoc capture
+// had 620 queries per frame, most of them on such meshes. Objects whose mesh has fewer triangles
+// than this are drawn untested. 0 = off.
+uint32_t occlusionCullingMinTriangles = 0;
 // Diagnostics for the gate: filled by UpdateVisibility, reported by OcclusionCulling_Resolve.
 std::atomic<uint32_t> occlusionQueriesIssued{ 0 };
 std::atomic<uint32_t> occlusionQueriesSkippedSmall{ 0 };
+std::atomic<uint32_t> occlusionQueriesSkippedCheap{ 0 };
 bool temporalAA = false;
 bool temporalAADEBUG = false;
 uint32_t raytraceBounceCount = 8;
@@ -1056,6 +1066,7 @@ void LoadShaders()
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_LIGHTCULLING_ADVANCED], "lightCullingCS_ADVANCED.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_LIGHTCULLING_ADVANCED_DEBUG], "lightCullingCS_ADVANCED_DEBUG.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_RESOLVEMSAADEPTHSTENCIL], "resolveMSAADepthStencilCS.cso"); });
+	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shader_resolveDepthSingleSample, "resolveMSAADepthStencilCS.cso", ShaderModel::SM_5_0, { "SINGLE_SAMPLE" }); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_VXGI_OFFSETPREV], "vxgi_offsetprevCS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_VXGI_TEMPORAL], "vxgi_temporalCS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_VXGI_SDF_JUMPFLOOD], "vxgi_sdf_jumpfloodCS.cso"); });
@@ -4142,6 +4153,7 @@ void UpdateVisibility(Visibility& vis)
 	{
 		occlusionQueriesIssued.store(0, std::memory_order_relaxed);
 		occlusionQueriesSkippedSmall.store(0, std::memory_order_relaxed);
+		occlusionQueriesSkippedCheap.store(0, std::memory_order_relaxed);
 	}
 
 	if (!GetFreezeCullingCameraEnabled())
@@ -4306,6 +4318,21 @@ void UpdateVisibility(Visibility& vis)
 									testWorthIt = screenDiameterPx >= occlusionCullingMinScreenPixels;
 								}
 							}
+							// MODIFY (socrep perf): GEOMETRY gate — see occlusionCullingMinTriangles.
+							bool cheapMesh = false;
+							if (testWorthIt && occlusionCullingMinTriangles > 0 &&
+								object.mesh_index < vis.scene->meshes.GetCount())
+							{
+								const MeshComponent& gateMesh = vis.scene->meshes[object.mesh_index];
+								size_t idxCount = gateMesh.indices.size();
+								if (idxCount == 0)
+								{
+									for (const auto& s : gateMesh.subsets)
+										idxCount += s.indexCount;
+								}
+								cheapMesh = (idxCount / 3) < occlusionCullingMinTriangles;
+								testWorthIt = !cheapMesh;
+							}
 
 							if (testWorthIt)
 							{
@@ -4315,7 +4342,10 @@ void UpdateVisibility(Visibility& vis)
 							else
 							{
 								occlusion_result.occlusionHistory |= 1; // drawn untested
-								occlusionQueriesSkippedSmall.fetch_add(1, std::memory_order_relaxed);
+								if (cheapMesh)
+									occlusionQueriesSkippedCheap.fetch_add(1, std::memory_order_relaxed);
+								else
+									occlusionQueriesSkippedSmall.fetch_add(1, std::memory_order_relaxed);
 							}
 						}
 					}
@@ -5004,6 +5034,11 @@ void UpdateVirtualShadowMaps(const Visibility& vis, FrameCB& frameCB)
 	}
 }
 
+// MODIFY (socrep perf): sun/moon elevation of the last main-camera frame, read by DrawMoon to skip
+// its fullscreen pass when nothing on the sky dome can be lit (see DrawMoon).
+static float s_drawMoonSunY = -1.0f;
+static float s_drawMoonMoonY = 1.0f;
+
 void UpdatePerFrameData(
 	Scene& scene,
 	const Visibility& vis,
@@ -5011,6 +5046,14 @@ void UpdatePerFrameData(
 	float dt
 )
 {
+	{
+		const XMFLOAT3& s = scene.weather.sunDirection;
+		const XMFLOAT3& m = scene.weather.moonDirection;
+		const float sl = std::sqrt(s.x * s.x + s.y * s.y + s.z * s.z);
+		const float ml = std::sqrt(m.x * m.x + m.y * m.y + m.z * m.z);
+		s_drawMoonSunY  = sl > 1e-6f ? s.y / sl : -1.0f;
+		s_drawMoonMoonY = ml > 1e-6f ? m.y / ml : 1.0f;
+	}
 	// Calculate volumetric cloud shadow data:
 	if (vis.scene->weather.IsVolumetricClouds() && vis.scene->weather.IsVolumetricCloudsCastShadow())
 	{
@@ -6042,15 +6085,72 @@ void UpdateRenderData(
 
 	if (vis.scene->instanceBuffer.IsValid() && vis.scene->instanceArraySize > 0)
 	{
-		device->CopyBuffer(
-			&vis.scene->instanceBuffer,
-			0,
-			&vis.scene->instanceUploadBuffer[device->GetBufferIndex()],
-			0,
-			vis.scene->instanceArraySize * sizeof(ShaderMeshInstance),
-			cmd
-		);
+		// MODIFY (socrep perf 2026-09-24): DIRTY-RANGE instance upload (see wiScene.h). Only the
+		// slots rewritten this frame are copied, as EXACT runs: clean slots of this frame's upload
+		// buffer hold data from an older frame (the upload buffers are double-buffered), so a run
+		// must never bridge a clean gap. A full copy happens only when every slot was rewritten
+		// (instanceBuffer recreated, first frame, UMA).
+		const size_t count = vis.scene->instanceArraySize;
+		const uint64_t stride = sizeof(ShaderMeshInstance);
+		const GPUBuffer& src = vis.scene->instanceUploadBuffer[device->GetBufferIndex()];
+		const auto& dirty = vis.scene->instanceDirty;
+		uint32_t runs = 0;
+		uint64_t copiedSlots = 0;
+		// Flags written in another device frame refer to the OTHER upload buffer: nothing to copy
+		// (the scene was not updated this frame; its last changes were consumed then, or the next
+		// Scene::Update forces a full upload).
+		const bool currentFrame = (vis.scene->instanceDirtyFrame == device->GetFrameCount());
+		const bool full = currentFrame && (vis.scene->instanceUploadFull || dirty.size() < count);
+		if (currentFrame)
+			vis.scene->instanceUploadConsumedFrame = device->GetFrameCount();
+		if (!currentFrame)
+		{
+			// no copy
+		}
+		else if (full)
+		{
+			device->CopyBuffer(&vis.scene->instanceBuffer, 0, &src, 0, count * stride, cmd);
+			runs = 1;
+			copiedSlots = count;
+		}
+		else
+		{
+			size_t i = 0;
+			while (i < count)
+			{
+				if (!dirty[i])
+				{
+					++i;
+					continue;
+				}
+				size_t end = i + 1;
+				while (end < count && dirty[end])
+					++end;
+				device->CopyBuffer(&vis.scene->instanceBuffer, i * stride, &src, i * stride, (end - i) * stride, cmd);
+				++runs;
+				copiedSlots += end - i;
+				i = end;
+			}
+		}
 		PushBarrier(GPUBarrier::Buffer(&vis.scene->instanceBuffer, ResourceState::COPY_DST, ResourceState::SHADER_RESOURCE));
+
+		// PROOF LINE. NORM on a still camera over a static city: copied a few % of slots in a
+		// handful of runs (moving vehicles / LOD swaps); "full" only on the first frame / growth.
+		static uint32_t s_instLogFrame = 0;
+		static bool s_instAnnounced = false;
+		if (!s_instAnnounced && currentFrame && !full)
+		{
+			s_instAnnounced = true;
+			wi::backlog::post("[wi::renderer::UpdateRenderData] dirty-range instance upload ACTIVE: first partial frame copied " +
+				std::to_string(copiedSlots) + "/" + std::to_string(count) + " instances in " + std::to_string(runs) + " runs",
+				wi::backlog::LogLevel::Success);
+		}
+		if (wi::dbg::logging && (++s_instLogFrame % 600) == 0)
+		{
+			wi::backlog::post("[wi::renderer::UpdateRenderData] instance upload: copied " + std::to_string(copiedSlots) + "/" +
+				std::to_string(count) + " slots (" + std::to_string((copiedSlots * stride) / 1024) + " KB of " +
+				std::to_string((count * stride) / 1024) + " KB) in " + std::to_string(runs) + " runs" + (full ? " [FULL]" : ""));
+		}
 	}
 
 	if (vis.scene->geometryBuffer.IsValid() && vis.scene->geometryArraySize > 0)
@@ -10989,6 +11089,29 @@ void DrawSun(CommandList cmd)
 
 	void DrawMoon(CommandList cmd)
 	{
+		// MODIFY (socrep perf 2026-09-24): this is a FULLSCREEN additive pass (0.13-0.18 ms in the
+		// RenderDoc captures, drawn at 09:44 in-game). moonPS multiplies the disc by
+		// dayFade = saturate(1 - 2*sunY), so with the sun above 30° or the moon well below the
+		// horizon the disc is exactly zero; planets are gated by their CPU brightness. When neither
+		// can put a single non-zero pixel on the sky, the pass is skipped.
+		{
+			bool anyBody = false;
+			for (uint32_t i = 0; i < s_celestialBodyCount; ++i)
+				anyBody |= (s_celestialBodies[i].brightness > 0.0f);
+			const bool moonCanShow = (s_drawMoonSunY < 0.5f) && (s_drawMoonMoonY > -0.1f);
+			const bool run = anyBody || moonCanShow;
+			static int s_lastRun = -1;
+			if ((int)run != s_lastRun)
+			{
+				s_lastRun = (int)run;
+				wi::backlog::post(std::string("[wi::renderer::DrawMoon] moon/planet pass ") +
+					(run ? "ACTIVE" : "SKIPPED") + " (sunY=" + std::to_string(s_drawMoonSunY) +
+					" moonY=" + std::to_string(s_drawMoonMoonY) + " litBodies=" + (anyBody ? "yes" : "no") +
+					"; moon disc is zero when sunY >= 0.5 or moonY <= -0.1)", wi::backlog::LogLevel::Success);
+			}
+			if (!run)
+				return;
+		}
 		device->EventBegin("DrawMoon", cmd);
 		device->BindPipelineState(&PSO_sky[SKYRENDERING_MOON], cmd);
 		BindCommonResources(cmd);
@@ -12236,8 +12359,16 @@ void ResolveMSAADepthBuffer(const Texture& dst, const Texture& src, CommandList 
 
 	const TextureDesc& desc = src.GetDesc();
 
-	device->BindComputeShader(&shaders[CSTYPE_RESOLVEMSAADEPTHSTENCIL], cmd);
-	device->Dispatch((desc.width + 7) / 8, (desc.height + 7) / 8, 1, cmd);
+	// MODIFY (socrep perf): a single-sample source is read as Texture2D (the MSAA shader declares
+	// Texture2DMS, which a non-MSAA SRV must not be bound to). If that permutation failed to compile
+	// the dispatch is skipped (dst stays cleared) instead of binding an invalid shader —
+	// RenderPath3D falls back to the MSAA path in that case anyway (IsSingleSampleDepthResolveAvailable).
+	const Shader* resolveCS = desc.sample_count > 1 ? &shaders[CSTYPE_RESOLVEMSAADEPTHSTENCIL] : &shader_resolveDepthSingleSample;
+	if (resolveCS->IsValid())
+	{
+		device->BindComputeShader(resolveCS, cmd);
+		device->Dispatch((desc.width + 7) / 8, (desc.height + 7) / 8, 1, cmd);
+	}
 
 	device->Barrier(GPUBarrier::Image(&dst, ResourceState::UNORDERED_ACCESS, dst.desc.layout), cmd);
 
@@ -18053,7 +18184,22 @@ void Postprocess_ScreenSpaceShadow(
 		cmd
 	);
 
-	device->ClearUAV(&output, 0, cmd);
+	// MODIFY (socrep perf 2026-09-24): the full clear of the 16-slice output ran EVERY frame and
+	// cost 0.4-0.54 ms (RenderDoc, 1920x1061 / 2560x1080, R8 x16 = 33-44 MB). It is redundant:
+	// rtshadow_upsampleCS writes, for every pixel, the slice of every shadowed light listed in that
+	// pixel's entity tile, and the shading only ever reads exactly those slices (directional lights
+	// are in every tile; spot/point lights via the same tile lists). So it is cleared once when the
+	// texture is (re)created — nothing reads it before the first upsample — and never again.
+	static const void* s_rtShadowCleared = nullptr;
+	if (output.internal_state.get() != s_rtShadowCleared)
+	{
+		device->ClearUAV(&output, 0, cmd);
+		s_rtShadowCleared = output.internal_state.get();
+		wi::backlog::post("[wi::renderer::Postprocess_ScreenSpaceShadow] rtShadow cleared ONCE on (re)creation (" +
+			std::to_string(output.desc.width) + "x" + std::to_string(output.desc.height) + "x" +
+			std::to_string(output.desc.array_size) + "); per-frame full clear dropped — upsample writes every slice the shading reads",
+			wi::backlog::LogLevel::Success);
+	}
 
 	{
 		GPUBarrier barriers[] = {
@@ -21261,10 +21407,47 @@ void DrawBox(const XMFLOAT4X4& boxMatrix, const XMFLOAT4& color, bool depth)
 }
 void DrawSphere(const Sphere& sphere, const XMFLOAT4& color, bool depth)
 {
-	if(depth)
-		renderableSpheres_depth.push_back(std::make_pair(sphere, color));
-	else
-		renderableSpheres.push_back(std::make_pair(sphere, color));
+	// MODIFY (socrep perf 2026-09-24): spheres go into the debug LINE stream, which DrawDebugWorld
+	// renders as ONE draw from one dynamic vertex buffer, instead of one draw + one constant buffer
+	// per sphere (the lane-graph overlay submitted 200+ of them per frame; RenderDoc: 206 draws,
+	// 0.48 ms). Same wire shape as the old per-sphere mesh: three 36-segment great circles.
+	static constexpr int kSeg = 36;
+	static float s_sin[kSeg + 1];
+	static float s_cos[kSeg + 1];
+	static bool s_tableReady = false;
+	if (!s_tableReady)
+	{
+		for (int i = 0; i <= kSeg; ++i)
+		{
+			const float a = (float)i / (float)kSeg * XM_2PI;
+			s_sin[i] = sinf(a);
+			s_cos[i] = cosf(a);
+		}
+		s_tableReady = true;
+		wi::backlog::post("[wi::renderer::DrawSphere] debug spheres batched into the debug line stream "
+			"(3x36 segments each, drawn with all other debug lines in one call)", wi::backlog::LogLevel::Success);
+	}
+	auto& dst = depth ? renderableLines_depth : renderableLines;
+	const XMFLOAT3 c = sphere.center;
+	const float r = sphere.radius;
+	RenderableLine line;
+	line.color_start = color;
+	line.color_end = color;
+	for (int i = 0; i < kSeg; ++i)
+	{
+		// XY circle
+		line.start = XMFLOAT3(c.x + r * s_sin[i], c.y + r * s_cos[i], c.z);
+		line.end = XMFLOAT3(c.x + r * s_sin[i + 1], c.y + r * s_cos[i + 1], c.z);
+		dst.push_back(line);
+		// XZ circle
+		line.start = XMFLOAT3(c.x + r * s_sin[i], c.y, c.z + r * s_cos[i]);
+		line.end = XMFLOAT3(c.x + r * s_sin[i + 1], c.y, c.z + r * s_cos[i + 1]);
+		dst.push_back(line);
+		// YZ circle
+		line.start = XMFLOAT3(c.x, c.y + r * s_sin[i], c.z + r * s_cos[i]);
+		line.end = XMFLOAT3(c.x, c.y + r * s_sin[i + 1], c.z + r * s_cos[i + 1]);
+		dst.push_back(line);
+	}
 }
 void DrawCapsule(const Capsule& capsule, const XMFLOAT4& color, bool depth)
 {
@@ -21444,6 +21627,23 @@ void SetOcclusionCullingMinScreenPixels(float pixels)
 		wi::backlog::LogLevel::Success);
 }
 float GetOcclusionCullingMinScreenPixels() { return occlusionCullingMinScreenPixels; }
+bool IsSingleSampleDepthResolveAvailable() { return shader_resolveDepthSingleSample.IsValid(); }
+void SetOcclusionCullingMinTriangles(uint32_t triangles)
+{
+	if (triangles == occlusionCullingMinTriangles)
+		return;
+	occlusionCullingMinTriangles = triangles;
+	wi::backlog::post("[wi::renderer] Occlusion query geometry gate: minTriangles=" +
+		std::to_string(triangles) + (triangles == 0 ? " (OFF)" : " (lighter meshes are drawn untested)"),
+		wi::backlog::LogLevel::Success);
+}
+uint32_t GetOcclusionCullingMinTriangles() { return occlusionCullingMinTriangles; }
+void GetOcclusionQueryStats(uint32_t& issued, uint32_t& skippedSmall, uint32_t& skippedCheap)
+{
+	issued       = occlusionQueriesIssued.load(std::memory_order_relaxed);
+	skippedSmall = occlusionQueriesSkippedSmall.load(std::memory_order_relaxed);
+	skippedCheap = occlusionQueriesSkippedCheap.load(std::memory_order_relaxed);
+}
 void SetTemporalAAEnabled(bool enabled) { temporalAA = enabled; }
 bool GetTemporalAAEnabled() { return temporalAA; }
 void SetTemporalAADebugEnabled(bool enabled) { temporalAADEBUG = enabled; }

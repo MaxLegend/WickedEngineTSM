@@ -118,6 +118,28 @@ namespace wi::scene
 		ShaderMeshInstance* instanceArrayMapped = nullptr;
 		size_t instanceArraySize = 0;
 		wi::graphics::GPUBuffer instanceBuffer;
+		// MODIFY (socrep perf 2026-09-24): DIRTY-RANGE instance upload. The whole instance array
+		// (14 MB in a city frame) used to be copied upload->instanceBuffer every frame (RenderDoc:
+		// 0.43-0.54 ms of PCIe copy at frame start). Now an object's instance is written to the upload
+		// buffer — and flagged for the copy — only when it differs from instanceShadow, the CPU copy
+		// of what instanceBuffer already holds. Full upload on buffer (re)creation and on UMA.
+		wi::vector<ShaderMeshInstance> instanceShadow;
+		wi::vector<uint8_t> instanceDirty;          // per slot, accumulated over this device frame
+		bool instanceUploadFull = true;
+		// The flags live in THIS frame's upload buffer (double-buffered), so they are only valid for
+		// the device frame they were written in. Several Scene::Update calls in one frame (the FBX
+		// importer calls Update(0) on the live scene) accumulate; a frame whose flags the renderer
+		// never consumed — or an Update that lands after the copy — forces a full upload next frame.
+		uint64_t instanceDirtyFrame = ~0ull;
+		mutable uint64_t instanceUploadConsumedFrame = ~0ull;   // written by wi::renderer::UpdateRenderData
+		bool instanceDirtyAfterConsume = false;
+		// Stable meshlet layout for OBJECT instances: an object keeps last frame's meshlet offset
+		// while its meshlet count is unchanged (the atomic allocator gave every object a new offset
+		// each frame, which alone made every instance "changed"). Rebuilt when a count changes.
+		wi::vector<uint32_t> objectMeshletCount;    // per object slot, as used last frame (~0u = none)
+		wi::vector<uint32_t> objectMeshletOffset;   // prefix sum of the above
+		uint32_t objectMeshletTotal = 0;
+		std::atomic<bool> objectMeshletLayoutChanged{ true };
 
 		// Geometries for bindless visiblity indexing:
 		//	contains in order:

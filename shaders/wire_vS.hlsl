@@ -85,10 +85,18 @@ WireVSOut main(uint vid : SV_VertexID, uint iid : SV_InstanceID)
     float3 d1 = normalize(sideways + camPerp);    // strip 0: +45°
     float3 d2 = normalize(sideways - camPerp);    // strip 1: -45°
     float3 d  = (strip == 0) ? d1 : d2;
-    float3 n  = normalize(cross(wireDir, d));      // outward face normal
+    float3 n  = normalize(cross(wireDir, d));      // face normal (sign is arbitrary here)
 
     // ---- World position of this vertex -------------------------------------
     float3 worldPos = center + d * (side * wire.radius);
+
+    // The strips are drawn with cull NONE, so the only thing "inside-out" can mean for a
+    // wire is its LIGHTING: cross(wireDir, d) points away from the viewer for one of the
+    // two ±45° strips (and for the whole cable when seen from the other side), which
+    // shaded that strip as if lit from behind. Orient the normal toward the camera so the
+    // visible side is always the lit side (2026-09-22).
+    if (dot(n, camPos - worldPos) < 0.0)
+        n = -n;
 
     // ---- Alpha fade (screen-space projected width) -------------------------
     float dist       = max(0.001, length(camPos - midPt));

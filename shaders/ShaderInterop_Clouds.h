@@ -57,6 +57,17 @@ CBUFFER(CloudRenderParams, CBSLOT_RENDERER_CLOUDS)
     float  lightStepCount;      // steps toward the sun for cheap self-shadow
     float  ambientStrength;     // sky ambient contribution
     float  cloudBrightness;     // final scatter scale — lowers how much clouds add to HDR (bloom/exposure)
+
+    // MODIFY (socrep perf 2026-09-24): temporal reuse of the half-res raymarch. The march runs
+    // only every raymarchInterval frames; in between, cloudUpsamplePS looks the cached buffer up
+    // by VIEW DIRECTION through the view-projection the march was made with, so a camera rotation
+    // does not drag the clouds along with the screen (a pure rotation reprojects exactly; camera
+    // translation is negligible against a slab 1200+ m up).
+    float4x4 cloudMarchViewProjection;
+    int    cloudReprojEnabled;  // 0 = plain bilinear upsample (legacy)
+    float  cloudPad0;
+    float  cloudPad1;
+    float  cloudPad2;
 };
 
 // ----------------------------------------------------------------------------

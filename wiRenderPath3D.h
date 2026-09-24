@@ -443,6 +443,34 @@ namespace wi
 		};
 		wi::vector<CustomPostprocess> custom_post_processes;
 
+		// MODIFY (socrep perf 2026-09-24): planar reflection cost controls. Kept at the END of the
+		// data members so the layout of everything above is unchanged.
+		// Sample count of the reflection passes. Was a hardcoded 4 (4x MSAA): at divider 2 that is
+		// as many samples as the whole main frame. With 1 the colour pass renders straight into
+		// rtReflection_resolved and the shaders read depthBuffer_Reflection itself (no colour or
+		// depth resolve, no rtReflection / depthBuffer_Reflection_resolved allocations).
+		uint32_t reflectionSampleCount = 1;
+		// ANDed with getLayerMask() for the reflection camera only: objects on a layer outside it
+		// (the game puts construction sites there) skip both reflection passes.
+		uint32_t reflectionLayerMask = ~0u;
+		// Objects whose bounding-sphere angular size seen by the reflection camera
+		// (radius / distance) is below this are not drawn into the mirror. 0 = off.
+		float reflectionMinAngularSize = 0.0f;
+		// Stats of the last reflection visibility pass (read by the game for its proof log).
+		uint32_t reflectionStatsVisible = 0;
+		uint32_t reflectionStatsCulledAngular = 0;
+		// Recreates the reflection targets when the value changes (1, 2, 4 or 8).
+		void setReflectionSampleCount(uint32_t value);
+
+		// MODIFY (socrep perf 2026-09-24): per-object admission test for the planar reflection,
+		// run after the frustum/layer/angular culls on the survivors only. Returning false drops
+		// the object from BOTH reflection passes (Z-prepass + colour). The game uses it to keep
+		// only objects whose mirror image can land on visible water; terrain, sky and clouds are
+		// not scene objects and are unaffected. Empty = keep everything (stock behaviour).
+		// Called on the thread that runs RenderPath3D::Update, once per surviving object.
+		std::function<bool(const wi::scene::Scene&, uint32_t objectIndex)> reflectionObjectFilter;
+		uint32_t reflectionStatsCulledFilter = 0;
+
 		void PreUpdate() override;
 		void Update(float dt) override;
 		void PreRender() override;

@@ -219,6 +219,16 @@ CBUFFER(CDLODTerrainCB, CBSLOT_CDLOD_TERRAIN)
     // the WIREFRAME PSO and a second CB where this = 2 (bright per-LOD lines). 0 = normal shading.
     // Palette = the DIAG 20 one (LOD0 red .. LOD7 white), see LodLevelColor in terrainCDLOD_PS.
     int    terrainWireframe;
+
+    // --- OVERLAYS BAKED INTO THE VT (socrep perf 2026-09-24) ----------------------------------
+    // 1 = terrainVirtualTextureUpdateCS bakes the macro tint (anti-tiling A), the decal layers
+    // (anti-tiling B, TerrainDecalCB) and the ore overlay (OreSystemCB) into the tiles, and
+    // terrainCDLOD_PS applies them ONLY to the near-field detail layer (which bypasses the VT).
+    // Every overlay op is affine in the colour it modifies, so lerp(VT_baked, overlay(detail), f)
+    // equals the old overlay(lerp(VT, detail, f)). What the bake cannot carry: per-layer camera
+    // distance fades (distFadeEnd) and the ore parallax — both view-dependent — so those survive
+    // only in the near field. 0 = legacy per-pixel overlays everywhere.
+    int    vtOverlaysBaked;
 };
 
 #endif // WI_SHADERINTEROP_CDLOD_TERRAIN_H
