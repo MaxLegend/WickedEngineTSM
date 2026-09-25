@@ -47,6 +47,17 @@ void main(uint3 DTid : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 
 	// LOD2 -> LOD MAX:
 	//	- Need atomics
+	// With a 2048^2 feedback map this is ~1M threads x 11 levels, and at the coarse levels every
+	// thread of the dispatch hits the same 1..4 addresses, so the atomics serialize (measured
+	// ~1.8-2.1 ms/frame on an RTX 4060 Laptop). Two cuts, both exact for the allocator, which only
+	// acts on requestMinLod <= lod (the buffer is cleared to 0xFFFFFFFF every frame):
+	//	- a request >= lodCount means "nothing requested" -> its min() can never matter, skip it;
+	//	- when the whole wave targets one parent tile (every level whose tile spans the wave's
+	//	  footprint), reduce in-wave and let a single lane issue the atomic.
+	const bool has_request = page_request < push.lodCount;
+	if (!WaveActiveAnyTrue(has_request))
+		return;
+
 	for (uint lod = 2; lod < push.lodCount; ++lod)
 	{
 		const uint l_x = x >> lod;
@@ -54,6 +65,15 @@ void main(uint3 DTid : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 		const uint l_width = max(1u, push.width >> lod);
 		const uint l_page_offset = lod_offsets[lod];
 		const uint l_index = l_page_offset + l_x + l_y * l_width;
-		requestBuffer.InterlockedMin(uint(l_index * sizeof(uint)), page_request);
+		if (WaveActiveAllEqual(l_index))
+		{
+			const uint wave_request = WaveActiveMin(page_request); // "none" lanes are >= lodCount
+			if (WaveIsFirstLane() && wave_request < push.lodCount)
+				requestBuffer.InterlockedMin(uint(l_index * sizeof(uint)), wave_request);
+		}
+		else if (has_request)
+		{
+			requestBuffer.InterlockedMin(uint(l_index * sizeof(uint)), page_request);
+		}
 	}
 }

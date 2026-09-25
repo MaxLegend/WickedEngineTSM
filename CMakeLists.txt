@@ -1,8 +1,65 @@
 cmake_minimum_required(VERSION 3.19)
+
+# ОБЯЗАТЕЛЬНО до project(): см. подробное объяснение в SocialistRepublic/CMakeLists.txt
+# (блок SOCREP_ASCII_DIAGNOSTICS) - тот же баг: русский языковой пакет cl.exe пишет
+# диагностику (в т.ч. /showIncludes) в cp866, ninja/CLion декодируют как UTF-8 -> "абракадабра",
+# а рассинхрон detected-vs-runtime языка ломает dependency scanning (ninja не узнаёт строки
+# "Note: including file: ..." -> они сыплются в лог сплошным потоком И зависимости заголовков
+# не регистрируются). WickedEngine - отдельный CMake-проект со своим build.ninja, поэтому
+# фикс приходится дублировать здесь же.
+set(ENV{VSLANG} "1033")
+
+# ОБЯЗАТЕЛЬНО до project(): см. подробное объяснение в SocialistRepublic/CMakeLists.txt
+# (блок SOCREP_PIN_MSVC_TOOLSET) - постмортем 2026-09-25: дефолтный тулсет v145 (14.50,
+# preview-линейка "VS 2026") давал случайные STATUS_HEAP_CORRUPTION/STATUS_BREAKPOINT и
+# крахи во внутренних проверках STL-итераторов на местах кода, которые сами по себе
+# корректны; тот же код на v143 (14.44, стабильный VS2022) отрабатывал без единого
+# падения. WickedEngine и игра линкуются вместе (game.exe против engine.lib), так что
+# тулсет должен совпадать буквально везде - дублируется здесь же, как и VSLANG выше.
+option(WICKED_PIN_MSVC_TOOLSET "Pin the MSVC toolset to v143 (14.44.x) instead of a newer default with known STL/codegen bugs" ON)
+if(CMAKE_HOST_WIN32 AND WICKED_PIN_MSVC_TOOLSET AND NOT CMAKE_CXX_COMPILER AND DEFINED ENV{VCINSTALLDIR})
+    file(GLOB _wicked_v143_dirs LIST_DIRECTORIES true "$ENV{VCINSTALLDIR}Tools/MSVC/14.44.*")
+    if(_wicked_v143_dirs)
+        list(SORT _wicked_v143_dirs)
+        list(GET _wicked_v143_dirs -1 _wicked_v143_dir)
+        set(_wicked_v143_cl "${_wicked_v143_dir}/bin/Hostx64/x64/cl.exe")
+        if(EXISTS "${_wicked_v143_cl}")
+            set(CMAKE_C_COMPILER   "${_wicked_v143_cl}" CACHE FILEPATH "Pinned to v143 - see WICKED_PIN_MSVC_TOOLSET above" FORCE)
+            set(CMAKE_CXX_COMPILER "${_wicked_v143_cl}" CACHE FILEPATH "Pinned to v143 - see WICKED_PIN_MSVC_TOOLSET above" FORCE)
+            # See SocialistRepublic/CMakeLists.txt SOCREP_PIN_MSVC_TOOLSET for why this is needed
+            # AND why set(ENV{INCLUDE}/{LIB} ...) does NOT work: that only touches this cmake.exe
+            # configure process's environment, not the separate `ninja`/`cmake --build` process
+            # that actually runs cl.exe later (still v145's INCLUDE/LIB). Bake the v143 dirs in as
+            # explicit flags instead - those DO end up in the generated build.ninja command lines.
+            include_directories(SYSTEM "${_wicked_v143_dir}/include")
+            link_directories("${_wicked_v143_dir}/lib/x64")
+            message(STATUS "[WickedEngine] MSVC toolset pinned to v143: ${_wicked_v143_dir}")
+        endif()
+    else()
+        message(STATUS "[WickedEngine] MSVC toolset v143 (14.44.x) not found under $ENV{VCINSTALLDIR}Tools/MSVC - using the default toolset")
+    endif()
+endif()
+
 project(WickedEngine)
 get_filename_component(WICKED_ROOT_DIR ${CMAKE_CURRENT_SOURCE_DIR} DIRECTORY)
 set(WICKED_ROOT_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 set(MIN_OpenImageDenoise_VERSION "2.0")
+
+# Явное присваивание (не автодетект) - детект кэшируется в CMakeFiles/<ver>/CMakeCXXCompiler.cmake
+# при первой конфигурации и в уже существующем cmake-build-* каталоге остался бы русским навсегда.
+# Цена: один короткоживущий процесс `cmake -E env` на файл. Отключается через
+# -DWICKED_ASCII_DIAGNOSTICS=OFF. Генератор Visual Studio *_COMPILER_LAUNCHER игнорирует.
+option(WICKED_ASCII_DIAGNOSTICS "Force English (ASCII) MSVC compiler diagnostics" ON)
+if(MSVC AND WICKED_ASCII_DIAGNOSTICS AND NOT CMAKE_GENERATOR MATCHES "Visual Studio")
+    set(CMAKE_C_COMPILER_LAUNCHER   "${CMAKE_COMMAND}" -E env VSLANG=1033)
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${CMAKE_COMMAND}" -E env VSLANG=1033)
+    set(CMAKE_CL_SHOWINCLUDES_PREFIX "Note: including file: ")
+    message(STATUS "[WickedEngine] MSVC diagnostics: English (VSLANG=1033), deps prefix pinned to "
+                   "'${CMAKE_CL_SHOWINCLUDES_PREFIX}'")
+elseif(MSVC AND WICKED_ASCII_DIAGNOSTICS)
+    message(STATUS "[WickedEngine] MSVC diagnostics: compiler launcher unsupported on the "
+                   "'${CMAKE_GENERATOR}' generator - set VSLANG=1033 in the environment instead")
+endif()
 
 include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
