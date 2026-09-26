@@ -337,8 +337,24 @@ struct alignas(16) ShaderWind
 
 	float wavesize;
 	float randomness;
-	float padding0;
-	float padding1;
+	// MODIFY (socrep): game-driven wind clock (seconds). > 0 → windCS animates on this clock
+	// instead of the renderer's real-time GetTime(), so foliage sway follows GAME time (freezes on
+	// pause, speeds up with the game). 0 (default, nothing published) keeps the engine behaviour.
+	float clock;
+	float clock_prev;
+
+	// MODIFY (socrep): per-INSTANCE sway model (sample_wind with an anchor, globals.hlsli).
+	// gust_wavelength_rcp > 0 enables it (0 = stock engine field). Phase, frequency and strength
+	// come from a hash of the instance origin, so a crown moves as one piece while neighbours differ.
+	float gust_wavelength_rcp;	// 1 / metres between travelling gust fronts
+	float lean;					// steady downwind bend, units of |direction|
+	float crosswind;			// crosswind sway amplitude, units of |direction|
+	float variation;			// per-tree strength spread (0..1)
+
+	float flutter;				// leaf shimmer from the stock 1 m noise field, units of |direction|
+	float gust_front;			// depth of the travelling gust modulation (0..1)
+	float padding2;
+	float padding3;
 };
 
 struct alignas(16) ShaderOcean

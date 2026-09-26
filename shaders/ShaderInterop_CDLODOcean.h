@@ -26,7 +26,9 @@ CBUFFER(CDLODOceanCB, CBSLOT_RENDERER_OCEAN_SURFACE)
     float  terrainInvSizeZ;
     float  terrainYMin;
     float  terrainYRange;
-    float  _terrainPad0;
+    // MID wave tier (WaterWaveTiers, waterWavesHF.hlsli): octave count of the coarse chain that
+    // runs between oceanWaveFadeFootprint and oceanWaveMidFootprint. Takes a former pad slot.
+    int    oceanWaveMidIterations;
     float  _terrainPad1;
 
     // --- Visual params ---
@@ -48,7 +50,9 @@ CBUFFER(CDLODOceanCB, CBSLOT_RENDERER_OCEAN_SURFACE)
     int    oceanFlowTexIndex;
     float  oceanWaveSpeed;
     float  oceanWaveFrequency;
-    float  _oceanPad;
+    // Footprint (world m/px) at which the MID wave tier gives way to the flat MIRROR tier
+    // (fully flat at 2x). <= 0 = no mid tier: mirror right after oceanWaveFadeFootprint.
+    float  oceanWaveMidFootprint;
 
     // --- Freeze (ice). Temperature field (°C) bound at t1; same one the dynamic water uses ---
     float  oceanFreezeOriginX;     // temperature-field world origin (XZ)
@@ -166,7 +170,7 @@ struct CDLODOceanCB_Data
     float     terrainInvSizeZ;
     float     terrainYMin;
     float     terrainYRange;
-    float     _terrainPad0;
+    int32_t   oceanWaveMidIterations;
     float     _terrainPad1;
 
     XMFLOAT4 oceanWaterColor;
@@ -187,7 +191,7 @@ struct CDLODOceanCB_Data
     int32_t   oceanFlowTexIndex;
     float     oceanWaveSpeed;
     float     oceanWaveFrequency;
-    float     _oceanPad;
+    float     oceanWaveMidFootprint;
 
     float     oceanFreezeOriginX;
     float     oceanFreezeOriginZ;

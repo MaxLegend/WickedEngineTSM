@@ -120,7 +120,22 @@ struct WaterFlowWaveParams
     // map. Clamped to WATER_FLOW_MAX_TRAVEL_FEATURES here regardless of what the caller asks.
     float  travelFeatures;
     float  time;
+    // THREE-TIER LOD (see WaterFlowWaveTierWeights). nearWeight scales the full ripple field
+    // (two directional taps per layer); midWeight scales the COARSE mid field — same advected
+    // ping-pong, but one tap per layer at midScale (< scale, i.e. bigger features that stay
+    // representable further out). nearWeight = 1, midWeight = 0 is the old single-tier field.
+    float  nearWeight;
+    float  midWeight;
+    float  midScale;
 };
+
+// Mid-tier layer: ONE tap instead of the directional pair — the streak/band split needs a
+// feature spanning several pixels to be readable, which is exactly what the mid range no
+// longer has; what survives there is "moving roughness", and that is one noise tap.
+float WaterFlowLayerCoarse(float2 xz, float2 dir, float scale, float offset)
+{
+    return WaterWaveNoise((xz - dir * offset) * scale);
+}
 
 // One ping-pong half. `offset` is how far UPSTREAM the sampling position is pulled, in metres.
 float WaterFlowLayer(float2 xz, float2 dir, float scale, float offset)
@@ -179,9 +194,28 @@ float WaterFlowWaveHeight(float2 xz, WaterFlowWaveParams p)
         // pattern wobbles in place instead of advancing; and `travel` has to span several
         // ripple widths, or a feature dies before the eye can follow it.
         const float w  = abs(1.0 - 2.0 * f0);
-        const float l0 = WaterFlowLayer(xz,                              p.dir, p.scale, f0 * travel);
-        const float l1 = WaterFlowLayer(xz + WATER_FLOW_LAYER1_DOMAIN,   p.dir, p.scale, f1 * travel);
-        h += lerp(l0, l1, w) * p.amplitude * p.amount;
+        [branch]
+        if (p.nearWeight > 0.001)
+        {
+            const float l0 = WaterFlowLayer(xz,                            p.dir, p.scale, f0 * travel);
+            const float l1 = WaterFlowLayer(xz + WATER_FLOW_LAYER1_DOMAIN, p.dir, p.scale, f1 * travel);
+            h += lerp(l0, l1, w) * p.amplitude * p.amount * p.nearWeight;
+        }
+
+        // MID tier. Same cycle, same weights, same UNIFORM travel rule (note 3) — only the
+        // feature size differs, and travel is re-derived from it so the mid field crawls the
+        // same number of its OWN features per cycle. Amplitude is scaled by scale/midScale so
+        // the SLOPE (what the normal and the sun glitter actually see) matches the near field:
+        // the hand-over changes the feature size, not how rough the water reads.
+        [branch]
+        if (p.midWeight > 0.001 && p.midScale > 1e-4)
+        {
+            const float travelMid = min(p.travelFeatures, WATER_FLOW_MAX_TRAVEL_FEATURES) / p.midScale;
+            const float m0 = WaterFlowLayerCoarse(xz,                            p.dir, p.midScale, f0 * travelMid);
+            const float m1 = WaterFlowLayerCoarse(xz + WATER_FLOW_LAYER1_DOMAIN, p.dir, p.midScale, f1 * travelMid);
+            const float slopeMatch = p.scale / p.midScale;
+            h += lerp(m0, m1, w) * p.amplitude * p.amount * slopeMatch * p.midWeight;
+        }
     }
 
     return h;
@@ -210,6 +244,50 @@ float WaterFlowWaveDetailLOD(float pixelWorld, float scale)
 {
     const float featureWorld = 1.0 / max(scale, 1e-3);
     return 1.0 - smoothstep(featureWorld / 6.0, featureWorld / 3.0, pixelWorld);
+}
+
+// Three-tier flow LOD (same model as WaterWaveTierWeights, waterWavesHF note 6):
+//   NEAR   the full ripple field, until its own features stop being representable;
+//   MID    coarse ripples at scale*midScaleMul, until THEIR features stop being representable
+//          or midFootprint (m/px) is reached, whichever is first;
+//   MIRROR the flat grid normal.
+// Unlike the ocean (one chain, tail octaves faded) near and mid here are two DIFFERENT fields,
+// so the band between them cross-fades with an energy-preserving pair of weights — a plain
+// w / (1-w) mix of two independent noises loses ~30 % of its slope in the middle, which would
+// read as a calm ring exactly where the tiers meet. Only that band evaluates both.
+// midFootprint <= 0 or midScaleMul <= 0 disables the mid tier (legacy single-tier behaviour).
+// `alive` is the blend weight toward the wave normal; legacy: alive == the near LOD.
+struct WaterFlowWaveTiers
+{
+    float nearWeight;
+    float midWeight;
+    float midScale;
+    float alive;
+};
+
+WaterFlowWaveTiers WaterFlowWaveTierWeights(float pixelWorld, float scale, float midScaleMul,
+                                            float midFootprint)
+{
+    WaterFlowWaveTiers t;
+    const float nearLod = WaterFlowWaveDetailLOD(pixelWorld, scale);
+    t.nearWeight = 1.0;
+    t.midWeight  = 0.0;
+    t.midScale   = 0.0;
+    t.alive      = nearLod;
+    [branch]
+    if (midFootprint > 0.0 && midScaleMul > 0.0 && midScaleMul < 1.0)
+    {
+        t.midScale = scale * midScaleMul;
+        const float midLod  = WaterFlowWaveDetailLOD(pixelWorld, t.midScale)
+                            * (1.0 - smoothstep(midFootprint, midFootprint * 2.0, pixelWorld));
+        const float wn   = nearLod;
+        const float wm   = 1.0 - nearLod;
+        const float norm = rsqrt(max(wn * wn + wm * wm, 1e-4));
+        t.nearWeight = wn * norm;
+        t.midWeight  = wm * norm * midLod;
+        t.alive      = saturate(nearLod + wm * midLod);
+    }
+    return t;
 }
 
 #endif // WI_WATER_FLOW_WAVES_HF

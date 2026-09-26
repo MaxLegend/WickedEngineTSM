@@ -22,6 +22,12 @@ struct OceanPixelInput
     // to, flat per node, so the PS can colour the grid by LOD. One uint, never interpolated —
     // costs nothing measurable and is ignored by the normal shading path.
     nointerpolation uint lodLevel : TEXCOORD2;
+    // Shading-rate edge in pixels of the draw this node is in (1 = fine draw, 2 = the RATE_2X2
+    // VRS draw), flat per node, from CDLODNodeData::_pad.x. Under coarse shading ddx/ddy span a
+    // whole coarse pixel, so WaterWavePixelFootprint reads TWICE the real footprint there — the
+    // PS divides it back out, or every footprint-driven wave LOD (per-octave, near/mid/mirror
+    // tiers) would jump at the VRS partition boundary and draw a seam across the sea.
+    nointerpolation float shadingRateScale : TEXCOORD3;
 };
 
 #endif // OCEAN_CDLOD_COMMON_HLSLI

@@ -260,6 +260,24 @@ namespace wi::renderer
 	void SetGlobalSnowParams(const GlobalSnowParams& params);
 	const GlobalSnowParams& GetGlobalSnowParams();
 
+	// GAME WIND (socrep): published to ShaderScene::weather.wind. The game integrates the clock
+	// from GAME time (pause freezes the foliage, fast-forward speeds it up) instead of the
+	// renderer's real-time clock, and drives the per-instance sway model (globals.hlsli
+	// sway_wind). Every field at 0 (the default) reproduces the stock engine.
+	struct GameWindParams
+	{
+		float time = 0.0f;			// seconds, must stay > 0 while published
+		float time_prev = 0.0f;		// previous frame's value (motion vectors)
+		float gust_wavelength = 0.0f;// metres between travelling gust fronts (0 = stock wind model)
+		float lean = 0.0f;			// steady downwind bend, units of |direction|
+		float crosswind = 0.0f;		// crosswind sway amplitude, units of |direction|
+		float variation = 0.0f;		// per-tree strength spread (0..1)
+		float flutter = 0.0f;		// leaf shimmer, units of |direction|
+		float gust_front = 0.0f;	// depth of the travelling gust modulation (0..1)
+	};
+	void SetGameWindParams(const GameWindParams& params);
+	const GameWindParams& GetGameWindParams();
+
 	// CELESTIAL BODIES (socrep): the naked-eye planets, painted onto the sky dome by DrawMoon.
 	// Purely COSMETIC — they are not LightComponents, take no part in shading, shadows, AO or the
 	// atmosphere LUTs, and cost one already-existing fullscreen pass. The game computes the

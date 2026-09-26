@@ -436,7 +436,7 @@ namespace wi
 				wi::renderer::Visibility::ALLOW_EMITTERS |
 				wi::renderer::Visibility::ALLOW_HAIRS |
 				wi::renderer::Visibility::ALLOW_LIGHTS
-				;35
+				;35;
 			wi::renderer::UpdateVisibility(visibility_reflection);
 
 			// MODIFY (socrep perf): the reflection camera used to draw every object of the mirrored

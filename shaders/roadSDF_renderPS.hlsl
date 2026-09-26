@@ -468,6 +468,12 @@ float4 main(PixelInput input) : SV_TARGET
     float  dEndS  = ROAD_END_ENC_RANGE_M - 2.0f * ROAD_END_ENC_RANGE_M * endEnc.x;
     float  dEndE  = ROAD_END_ENC_RANGE_M - 2.0f * ROAD_END_ENC_RANGE_M * endEnc.y;
     float  dEnd   = (onRibbon && !ribbonDeck) ? max(dEndS, dEndE) : -ROAD_END_ENC_RANGE_M;
+    // CONTINUATION JOINT (socrep 2026-09-26): B = 1 - wSeam, 1 on an end-to-end seam, 0 past
+    // ROAD_JOINT_ZONE_M. White (no stream) = 0 = no joint. See ROAD_JOINT_ZONE_M.
+    // (NOT `wJoint` — that name is the coverage-type joint weight of section 3d.)
+    float  wSeam    = onRibbon ? saturate(1.0f - input.color.b) : 0.0f;
+    // Fillet suppression: fully off within 2 m of the seam, back to normal at ROAD_JOINT_ZONE_M.
+    float  jointSup = smoothstep(0.0f, 0.5f, wSeam);
 
     // uvset_1.x is the SDF array slice on the grid mesh and on the legacy BridgeSystem deck; on a
     // ribbon that slot holds the lateral instead, and the slice travels in the packed atlas code
@@ -657,15 +663,19 @@ float4 main(PixelInput input) : SV_TARGET
     // "the other road" went through the canonical type pair, and that pair is an ARGMIN and
     // therefore discontinuous inside every junction. Away from junctions roadGap is
     // ROAD_JUNCTION_FAR, h is 0, and dSmooth is bit-for-bit d1.
-    float hSmooth = saturate((ROAD_JUNCTION_FILLET_M - roadGap) / ROAD_JUNCTION_FILLET_M);
+    // NOT AT A CONTINUATION JOINT (socrep 2026-09-26): two roads meeting end to end are not a
+    // corner, and the smooth-min there only swelled both kerbs around the seam (jointSup above).
+    float hSmooth = saturate((ROAD_JUNCTION_FILLET_M - roadGap) / ROAD_JUNCTION_FILLET_M) * (1.0f - jointSup);
     float dSmooth = d1 - hSmooth * hSmooth * ROAD_JUNCTION_FILLET_M * 0.25f;
 
     // A PAVEMENT GETS NO FILLET (socrep 2026-09-10). The fillet rounds the corner where two
     // CARRIAGEWAYS meet; a pedestrian path runs beside a road rather than into it, so the same rule
     // would paint its concrete opaquely up to 1.5 m into the carriageway along its whole length.
     // See ROAD_RIBBON_CODE_SCALE for why the pavement is a band of its own and not a rank.
+    // Nor at a continuation joint: there the clamp only let the other road's flat end-cap corner
+    // poke past my kerb (the second half of the swelling).
     float kFillet = (onRibbon && ribbonPed) ? 0.0f
-                                            : min(ROAD_CORNER_FILLET_M, ROAD_RIBBON_MARGIN_M);
+                                            : min(ROAD_CORNER_FILLET_M, ROAD_RIBBON_MARGIN_M) * (1.0f - jointSup);
     float dCov    = min(dOwn, max(dSmooth, dOwn - kFillet));
 
     // EDGE BREAK-UP (socrep 2026-09-10) — wobble the FIELD, not the alpha.
@@ -829,6 +839,10 @@ float4 main(PixelInput input) : SV_TARGET
         else if (ribbonPed)           cc = float3(0.0f, 0.85f, 0.95f);                     // CYAN: footpath
         else if (ribbonApron)         cc = float3(0.95f, 0.85f, 0.10f);                    // YELLOW: apron
         else                          cc = float3(0.05f, 0.35f + 0.09f * ribbonType, 0.05f); // GREEN by type
+        // ORANGE overlay = continuation-joint zone (fillet switched off), strongest at the seam
+        // (socrep 2026-09-26, ROAD_JOINT_ZONE_M). Must appear around every end-to-end seam and
+        // NOWHERE near a crossing / T-junction.
+        if (codeMix <= 0.02f && onRibbon) cc = lerp(cc, float3(1.0f, 0.45f, 0.0f), jointSup);
         return saturateMediump(float4(RoadDebugDisplay(cc, dbgExposure, dbgTonemap), 1.0f));
     }
 

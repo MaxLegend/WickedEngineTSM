@@ -6503,6 +6503,18 @@ void UpdateRenderData(
 		return s_globalSnowParams;
 	}
 
+	// MODIFY (socrep): game-time wind clock / world scale / lean (ShaderScene::weather.wind).
+	static GameWindParams s_gameWindParams;
+
+	void SetGameWindParams(const GameWindParams& params)
+	{
+		s_gameWindParams = params;
+	}
+	const GameWindParams& GetGameWindParams()
+	{
+		return s_gameWindParams;
+	}
+
 	// MODIFY (socrep): cosmetic celestial bodies (planets) painted onto the sky dome by DrawMoon.
 	// Kept in a plain static array rather than in ShaderScene because exactly ONE shader consumes
 	// them — pushing them through the scene constant buffer would make every other shader in the
@@ -15495,7 +15507,25 @@ void Postprocess_MSAO(
 	SampleThickness[10] = sqrt(1.0f - 0.4f * 0.4f - 0.8f * 0.8f);
 	SampleThickness[11] = sqrt(1.0f - 0.6f * 0.6f - 0.6f * 0.6f);
 	const float RejectionFalloff = 2.0f * power;
-	const float Accentuation = 0.1f;
+	// MODIFY (socrep): Accentuation 0.1 -> 0. It comes from MiniEngine, where a sample pair sums to
+	// 0..2 (flat plane = 1, convex = 2) and 1/(1+accentuation) let convex areas reach 1 after the
+	// UNORM clamp. Here TestSamplePair is saturate()d to 0..1 (flat/unoccluded = 1), so the factor can
+	// only DARKEN, and msao_blurupsampleCS multiplies the 4 levels together (HiAO * lowAO): open flat
+	// ground came out at (1/1.1)^4 = 0.683 — a hard ceiling for the whole frame (RenderDoc capture
+	// 2026-09-26: rtAO <= 0.69 on 99.94 % of pixels), i.e. -31 % ambient and -16 % sun everywhere.
+	const float Accentuation = 0.0f;
+	{
+		static bool s_loggedCeiling = false;
+		if (!s_loggedCeiling)
+		{
+			s_loggedCeiling = true;
+			const float perLevel = 1.0f / (1.0f + Accentuation);
+			wi::backlog::post("[AO][MSAO] accentuation=" + std::to_string(Accentuation) + " -> per-level ceiling=" +
+				std::to_string(perLevel) + ", 4 levels multiplied -> unoccluded rtAO=" +
+				std::to_string(perLevel * perLevel * perLevel * perLevel) + " (was 0.683 with 0.1)",
+				wi::backlog::LogLevel::Success);
+		}
+	}
 
 	// The msao_compute will be called repeatedly, so create a local lambda for it:
 	auto msao_compute = [&](const Texture& write_result, const Texture& read_depth)

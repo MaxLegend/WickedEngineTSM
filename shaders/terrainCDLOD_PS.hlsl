@@ -15,6 +15,7 @@
 #include "ShaderInterop_TerrainDecal.h"
 #include "ShaderInterop_CDLODOre.h"
 #include "texelChecker.hlsli"   // shared texel-density checker (CB terrainCheckerTexels)
+#include "terrainBlendmapFilter.hlsli"   // B-spline blendmap weights (shared with the VT bake)
 
 // PRODUCTION PERMUTATION (socrep perf 2026-09-24). The ~20 diagnostic modes of this shader sit
 // behind a CB value, so the compiler allocated registers for the heaviest debug path in EVERY
@@ -751,20 +752,24 @@ float4 main(PixelInput input) : SV_TARGET
             // Layout matches VT CS: sw[sj] → material_lookup_index = biome*8 + sj
             // 0=base, 1=base_var, 2=slope, 3=slope_var,
             // 4=low,  5=low_var,  6=high,  7=high_var
+            // Same B-spline reconstruction as the VT bake — with bilinear here the near field
+            // would show the 8 m staircase edge the far field no longer has, and the edge would
+            // visibly change shape across the detail→VT crossfade.
+            const BlendmapBSpline bms = BlendmapBSplineSetup(bmap, uv);
             float sw[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-            sw[0] = bmap.SampleLevel(sampler_linear_clamp, float3(uv, 0), 0).r; // base
-            sw[2] = bmap.SampleLevel(sampler_linear_clamp, float3(uv, 1), 0).r; // slope
-            sw[4] = bmap.SampleLevel(sampler_linear_clamp, float3(uv, 2), 0).r; // low
-            sw[6] = bmap.SampleLevel(sampler_linear_clamp, float3(uv, 3), 0).r; // high
+            sw[0] = BlendmapSampleBSpline(bmap, bms, 0); // base
+            sw[2] = BlendmapSampleBSpline(bmap, bms, 1); // slope
+            sw[4] = BlendmapSampleBSpline(bmap, bms, 2); // low
+            sw[6] = BlendmapSampleBSpline(bmap, bms, 3); // high
 
             // Variant weights (layers 4-7 in blendmap → sw slots 1,3,5,7)
             [branch]
             if (vtDetailBlendmapLayerCount >= 8)
             {
-                sw[1] = bmap.SampleLevel(sampler_linear_clamp, float3(uv, 4), 0).r; // base_var
-                sw[3] = bmap.SampleLevel(sampler_linear_clamp, float3(uv, 5), 0).r; // slope_var
-                sw[5] = bmap.SampleLevel(sampler_linear_clamp, float3(uv, 6), 0).r; // low_var
-                sw[7] = bmap.SampleLevel(sampler_linear_clamp, float3(uv, 7), 0).r; // high_var
+                sw[1] = BlendmapSampleBSpline(bmap, bms, 4); // base_var
+                sw[3] = BlendmapSampleBSpline(bmap, bms, 5); // slope_var
+                sw[5] = BlendmapSampleBSpline(bmap, bms, 6); // low_var
+                sw[7] = BlendmapSampleBSpline(bmap, bms, 7); // high_var
             }
 
             // Normalize all 8 weights together — mirrors VT CS normalization
@@ -776,10 +781,10 @@ float4 main(PixelInput input) : SV_TARGET
             [branch]
             if (vtDetailBlendmapLayerCount >= 12)
             {
-                wb0 = bmap.SampleLevel(sampler_linear_clamp, float3(uv,  8), 0).r;
-                wb1 = bmap.SampleLevel(sampler_linear_clamp, float3(uv,  9), 0).r;
-                wb2 = bmap.SampleLevel(sampler_linear_clamp, float3(uv, 10), 0).r;
-                wb3 = bmap.SampleLevel(sampler_linear_clamp, float3(uv, 11), 0).r;
+                wb0 = BlendmapSampleBSpline(bmap, bms,  8);
+                wb1 = BlendmapSampleBSpline(bmap, bms,  9);
+                wb2 = BlendmapSampleBSpline(bmap, bms, 10);
+                wb3 = BlendmapSampleBSpline(bmap, bms, 11);
                 float bt = wb0 + wb1 + wb2 + wb3 + 1e-4f;
                 wb0 /= bt; wb1 /= bt; wb2 /= bt; wb3 /= bt;
             }
@@ -794,9 +799,9 @@ float4 main(PixelInput input) : SV_TARGET
             [branch]
             if (vtDetailBlendmapLayerCount >= 15)
             {
-                specW[0] = bmap.SampleLevel(sampler_linear_clamp, float3(uv, 12), 0).r; // gravel
-                specW[1] = bmap.SampleLevel(sampler_linear_clamp, float3(uv, 13), 0).r; // dirt
-                specW[2] = bmap.SampleLevel(sampler_linear_clamp, float3(uv, 14), 0).r; // sand
+                specW[0] = BlendmapSampleBSpline(bmap, bms, 12); // gravel
+                specW[1] = BlendmapSampleBSpline(bmap, bms, 13); // dirt
+                specW[2] = BlendmapSampleBSpline(bmap, bms, 14); // sand
             }
             float specTotal = saturate(specW[0] + specW[1] + specW[2]);
             float gridScale = 1.0f - specTotal;

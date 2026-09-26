@@ -294,7 +294,10 @@ struct VertexSurface
 		[branch]
 		if (material.IsUsingWind())
 		{
-			position.xyz += sample_wind(position.xyz, pos_wind.w);
+			// MODIFY (socrep): anchor = instance origin → per-instance sway (globals.hlsli).
+			const ShaderTransform windXform = input.GetInstance().transform;
+			const float3 windAnchor = float3(windXform.mat0.w, windXform.mat1.w, windXform.mat2.w);
+			position.xyz += sample_wind(position.xyz, windAnchor, pos_wind.w);
 		}
 #endif // DISABLE_WIND
 	}

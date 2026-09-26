@@ -568,6 +568,27 @@ static const float ROAD_PATH_END_EXT_M   = 1.5f;   // strip geometry past a foot
 // along the strip, so the face (d = 0) is exact at its station.
 static const float ROAD_END_ENC_RANGE_M  = 8.0f;
 
+// CONTINUATION JOINT ZONE (socrep 2026-09-26) — no junction fillet where two roads simply continue.
+//
+// THE DEFECT. The corner fillet (ROAD_JUNCTION_FILLET_M smooth union + ROAD_CORNER_FILLET_M clamp)
+// grows the coverage wherever ANOTHER road is within k — which is right at a crossing (rounded
+// corners) and wrong at an END-TO-END joint: two roads meeting face to face (a PANEL road drawn on
+// from an ASPHALT one, a ground road leaving a bridge ramp, a merged same-type pair) have
+// roadGap < k along both kerbs for ~2.5 m either side of the seam, so the smooth-min pushed the edge
+// out by up to k/4 = 0.625 m and the union clamp let the other road's flat end-cap corner poke up to
+// 0.8 m past the kerb — the "swelling" at every joint.
+//
+// THE FIX. BuildRibbonMeshes marks every station within ROAD_JOINT_ZONE_M of a CONTINUATION seam
+// (exactly two road ends meeting, directions within 45 degrees of a straight run, no third road's
+// body across the point; or the seam inside a merged ribbon) in the vertex colour's BLUE channel:
+//     B = 1 - wSeam,   wSeam = saturate(1 - |arc distance to the seam| / ROAD_JOINT_ZONE_M)
+// (PS name `wSeam` — `wJoint` is already the coverage-type joint weight in section 3d.)
+// WHITE (no colour stream: legacy grid, BridgeSystem deck) decodes to wSeam = 0 = "no joint", so
+// nothing else changes. The PS scales BOTH the smooth-union depth and the fillet clamp by
+// (1 - smoothstep(0, 0.5, wSeam)): fully off within 2 m of the seam, back to normal at 4 m, i.e.
+// past the k = 2.5 m where the fillet could act at all — so the transition itself is invisible.
+static const float ROAD_JOINT_ZONE_M     = 4.0f;
+
 // Band period, in metres ACROSS the carriageway, of the black/white test pattern drawn by road
 // debug mode 15 (UV_V1). It was the surface itself for one iteration, before the real material set
 // replaced it; it survives as the fastest visual check on the LATERAL axis, because a coordinate
@@ -691,6 +712,8 @@ static const int ROAD_DEBUG_WIREFRAME    = 11; // Polygon mesh of the road ribbo
 //           clamped types) — which is the stripe of garbage at every deck/road joint. NORM: no
 //           magenta and no red anywhere; BuildRibbonMeshes splits a chain at every code change
 //           into two coincident stations (DECK SEAMS log) precisely so no quad can straddle two.
+//   ORANGE  overlay (socrep 2026-09-26): continuation-joint zone, where the junction fillet is
+//           switched off (ROAD_JOINT_ZONE_M). NORM: around every end-to-end seam, never at a crossing.
 static const int ROAD_DEBUG_RIBBON_CODE  = 12; // Decoded ribbon code / slice per pixel, mixed = magenta
 // PLANNING SKETCH (socrep 2026-09-15). Not a diagnostic: the road painted as a flat, display-exact
 // CATEGORY colour (socrepSketchHF.hlsli SKETCH_CAT_ROAD_RGB) with a hard AA kerb, no lighting, no

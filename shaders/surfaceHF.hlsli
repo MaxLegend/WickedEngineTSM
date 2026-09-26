@@ -1070,9 +1070,11 @@ struct Surface
 		[branch]
 		if (material.IsUsingWind())
 		{
-			pre0 += sample_wind_prev(pre0, data0.w);
-			pre1 += sample_wind_prev(pre1, data1.w);
-			pre2 += sample_wind_prev(pre2, data2.w);
+			// MODIFY (socrep): per-instance sway anchored at the previous instance origin.
+			const float3 windAnchorPrev = float3(inst.transformPrev.mat0.w, inst.transformPrev.mat1.w, inst.transformPrev.mat2.w);
+			pre0 += sample_wind_prev(pre0, windAnchorPrev, data0.w);
+			pre1 += sample_wind_prev(pre1, windAnchorPrev, data1.w);
+			pre2 += sample_wind_prev(pre2, windAnchorPrev, data2.w);
 		}
 		pre = attribute_at_bary(pre0, pre1, pre2, bary);
 #else
@@ -1144,9 +1146,11 @@ struct Surface
 		[branch]
 		if (material.IsUsingWind())
 		{
-			P0 += sample_wind(P0, data0.w);
-			P1 += sample_wind(P1, data1.w);
-			P2 += sample_wind(P2, data2.w);
+			// MODIFY (socrep): per-instance sway anchored at the instance origin.
+			const float3 windAnchor = float3(inst.transform.mat0.w, inst.transform.mat1.w, inst.transform.mat2.w);
+			P0 += sample_wind(P0, windAnchor, data0.w);
+			P1 += sample_wind(P1, windAnchor, data1.w);
+			P2 += sample_wind(P2, windAnchor, data2.w);
 		}
 #endif // SURFACE_LOAD_ENABLE_WIND
 
@@ -1180,9 +1184,11 @@ struct Surface
 		[branch]
 		if (material.IsUsingWind())
 		{
-			P0 += sample_wind(P0, data0.w);
-			P1 += sample_wind(P1, data1.w);
-			P2 += sample_wind(P2, data2.w);
+			// MODIFY (socrep): per-instance sway anchored at the instance origin.
+			const float3 windAnchor = float3(inst.transform.mat0.w, inst.transform.mat1.w, inst.transform.mat2.w);
+			P0 += sample_wind(P0, windAnchor, data0.w);
+			P1 += sample_wind(P1, windAnchor, data1.w);
+			P2 += sample_wind(P2, windAnchor, data2.w);
 		}
 #endif // SURFACE_LOAD_ENABLE_WIND
 

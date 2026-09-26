@@ -38,6 +38,11 @@ namespace wi::scene
 
 		wi::jobsystem::context ctx;
 
+		// MODIFY (socrep perf): per-phase CPU ranges — phases are the spans between the Wait()
+		// barriers below, so each range = wall time of that phase on the main thread (its own
+		// serial work + waiting for its parallel jobs). Lets the game's hitch recorder name them.
+		auto rangePhase = wi::profiler::BeginRangeCPU("Scene::Pre");
+
 		UpdateHumanoidFacings();
 
 		// Script system runs first, because it could create new entities and components
@@ -325,6 +330,9 @@ namespace wi::scene
 			queryAllocator.store(0);
 		}
 
+		wi::profiler::EndRange(rangePhase);                       // MODIFY (socrep perf)
+		rangePhase = wi::profiler::BeginRangeCPU("Scene::Transforms");
+
 		if (dt > 0)
 		{
 			// Scan objects to check if lightmap rendering is requested:
@@ -388,6 +396,9 @@ namespace wi::scene
 		RunTransformUpdateSystem(ctx);
 
 		wi::jobsystem::Wait(ctx); // dependencies
+
+		wi::profiler::EndRange(rangePhase);                       // MODIFY (socrep perf)
+		rangePhase = wi::profiler::BeginRangeCPU("Scene::Hierarchy+Mesh+Material");
 
 		RunHierarchyUpdateSystem(ctx);
 
@@ -502,6 +513,9 @@ namespace wi::scene
 
 		wi::jobsystem::Wait(ctx); // dependencies
 
+		wi::profiler::EndRange(rangePhase);                       // MODIFY (socrep perf)
+		rangePhase = wi::profiler::BeginRangeCPU("Scene::TopDown+Armature+Weather");
+
 		WaitBuildTopDownHierarchy();
 
 		RunProceduralAnimationUpdateSystem(ctx);
@@ -513,6 +527,9 @@ namespace wi::scene
 		RunWeatherUpdateSystem(ctx);
 
 		wi::jobsystem::Wait(ctx); // dependencies
+
+		wi::profiler::EndRange(rangePhase);                       // MODIFY (socrep perf)
+		rangePhase = wi::profiler::BeginRangeCPU("Scene::Objects+Lights+Impostors");
 
 		RunObjectUpdateSystem(ctx);
 
@@ -537,6 +554,9 @@ namespace wi::scene
 		RunFontUpdateSystem(ctx);
 
 		wi::jobsystem::Wait(ctx); // dependencies
+
+		wi::profiler::EndRange(rangePhase);                       // MODIFY (socrep perf)
+		rangePhase = wi::profiler::BeginRangeCPU("Scene::Post");
 
 		// MODIFY (socrep perf): rebuild the stable object meshlet layout when any object's meshlet
 		// count changed this frame (those objects allocated past the reserved region). From the next
@@ -1042,6 +1062,21 @@ namespace wi::scene
 		shaderscene.weather.wind.randomness = weather.windRandomness;
 		shaderscene.weather.wind.wavesize = weather.windWaveSize;
 		shaderscene.weather.wind.direction = weather.windDirection;
+		// GAME WIND (socrep): game-time clock for windCS (0 = not published → engine GetTime()),
+		// world footprint of the wind texture and steady lean; all 0 = stock engine behaviour.
+		{
+			const wi::renderer::GameWindParams& gw = wi::renderer::GetGameWindParams();
+			shaderscene.weather.wind.clock = std::max(0.0f, gw.time);
+			shaderscene.weather.wind.clock_prev = std::max(0.0f, gw.time_prev);
+			shaderscene.weather.wind.gust_wavelength_rcp = gw.gust_wavelength > 0.0f ? 1.0f / gw.gust_wavelength : 0.0f;
+			shaderscene.weather.wind.lean = gw.lean;
+			shaderscene.weather.wind.crosswind = gw.crosswind;
+			shaderscene.weather.wind.variation = std::clamp(gw.variation, 0.0f, 1.0f);
+			shaderscene.weather.wind.flutter = gw.flutter;
+			shaderscene.weather.wind.gust_front = std::clamp(gw.gust_front, 0.0f, 1.0f);
+			shaderscene.weather.wind.padding2 = 0.0f;
+			shaderscene.weather.wind.padding3 = 0.0f;
+		}
 		shaderscene.weather.atmosphere = weather.atmosphereParameters;
 		shaderscene.weather.volumetric_clouds = weather.volumetricCloudParameters;
 		shaderscene.weather.ocean.water_color = weather.oceanParameters.waterColor;
@@ -1204,6 +1239,8 @@ namespace wi::scene
 			shaderscene.voxelgrid.voxelSize = voxelgrid.voxelSize;
 			shaderscene.voxelgrid.voxelSize_rcp = voxelgrid.voxelSize_rcp;
 		}
+
+		wi::profiler::EndRange(rangePhase);                       // MODIFY (socrep perf)
 	}
 	void Scene::Clear()
 	{
@@ -4596,7 +4633,12 @@ namespace wi::scene
 		parallel_bounds.clear();
 		parallel_bounds.resize((size_t)wi::jobsystem::DispatchGroupCount((uint32_t)objects.GetCount(), small_subtask_groupsize));
 
-		wi::jobsystem::Dispatch(ctx, (uint32_t)objects.GetCount(), small_subtask_groupsize, [&](wi::jobsystem::JobArgs args) {
+		// MODIFY (socrep perf): per-frame constants hoisted out of the per-object job (30k+ objects).
+		// Captured BY VALUE — the jobs run after this function returns (see writeObjectInstance note).
+		const XMMATRIX lodViewProjection = camera.GetViewProjection();
+		const bool freezeCulling = wi::renderer::GetFreezeCullingCameraEnabled();
+
+		wi::jobsystem::Dispatch(ctx, (uint32_t)objects.GetCount(), small_subtask_groupsize, [this, lodViewProjection, freezeCulling](wi::jobsystem::JobArgs args) {
 
 			// MODIFY (socrep perf): write an object's instance only when it differs from what the GPU
 			// instanceBuffer already holds (instanceShadow), and flag the slot for the ranged copy.
@@ -4624,7 +4666,7 @@ namespace wi::scene
 
 			// Update occlusion culling status:
 			OcclusionResult& occlusion_result = occlusion_results_objects[args.jobIndex];
-			if (!wi::renderer::GetFreezeCullingCameraEnabled())
+			if (!freezeCulling)
 			{
 				occlusion_result.occlusionHistory <<= 1u; // advance history by 1 frame
 				int query_id = occlusion_result.occlusionQueries[queryheap_idx];
@@ -4662,10 +4704,14 @@ namespace wi::scene
 			object.fadeDistance = object.draw_distance;
 			object.mesh_blend_required = false;
 
-			if (object.meshID != INVALID_ENTITY && meshes.Contains(object.meshID) && transforms.Contains(entity))
+			// MODIFY (socrep perf): ONE hash probe per table instead of Contains() + GetIndex() /
+			// Contains() + GetComponent() (the transforms table is the size of the scene: a cache miss).
+			const size_t meshIndex = (object.meshID != INVALID_ENTITY) ? meshes.GetIndex(object.meshID) : ~0ull;
+			const TransformComponent* transformPtr = (meshIndex != ~0ull) ? transforms.GetComponent(entity) : nullptr;
+			if (transformPtr != nullptr)
 			{
 				// These will only be valid for a single frame:
-				object.mesh_index = (uint32_t)meshes.GetIndex(object.meshID);
+				object.mesh_index = (uint32_t)meshIndex;
 				const MeshComponent& mesh = meshes[object.mesh_index];
 
 				if (object.IsWetmapEnabled() && !object.wetmap.IsValid())
@@ -4683,7 +4729,7 @@ namespace wi::scene
 					object.wetmap = {};
 				}
 
-				const TransformComponent& transform = *transforms.GetComponent(entity);
+				const TransformComponent& transform = *transformPtr;
 
 				XMMATRIX W = XMLoadFloat4x4(&transform.world);
 				aabb = mesh.aabb.transform(W);
@@ -4732,7 +4778,7 @@ namespace wi::scene
 				// LOD select:
 				if (mesh.subsets_per_lod > 0)
 				{
-					object.lod = ComputeObjectLODForView(object, aabb, mesh, camera.GetViewProjection());
+					object.lod = ComputeObjectLODForView(object, aabb, mesh, lodViewProjection);
 				}
 
 				union SortBits
@@ -4817,9 +4863,12 @@ namespace wi::scene
 				inst.transform.Create(worldMatrix);
 				inst.transformPrev.Create(worldMatrixPrev);
 
-				XMVECTOR S, R, T;
-				XMMatrixDecompose(&S, &R, &T, W);
-				float size = std::max(XMVectorGetX(S), std::max(XMVectorGetY(S), XMVectorGetZ(S)));
+				// MODIFY (socrep perf): only the largest scale is needed — the length of the longest
+				// basis row. XMMatrixDecompose also builds the rotation quaternion (the most expensive
+				// math in this loop) and returns exactly these lengths for a T·R·S matrix.
+				const float size = std::sqrt(std::max(XMVectorGetX(XMVector3LengthSq(W.r[0])),
+				                             std::max(XMVectorGetX(XMVector3LengthSq(W.r[1])),
+				                                      XMVectorGetX(XMVector3LengthSq(W.r[2])))));
 
 				if (object.lightmap.IsValid())
 				{

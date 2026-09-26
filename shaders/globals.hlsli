@@ -2077,6 +2077,7 @@ RayCone pixel_ray_cone_from_image_height(float image_height)
 }
 
 
+// Stock engine wind: one scalar noise field (1 m footprint, mirrored) along one axis.
 float3 sample_wind(float3 position, float weight)
 {
 	[branch]
@@ -2100,6 +2101,62 @@ float3 sample_wind_prev(float3 position, float weight)
 	{
 		return 0;
 	}
+}
+
+// MODIFY (socrep): per-INSTANCE sway (Vertex stage, also surfaceHF for RT / previous positions).
+// The stock field gives every tree nearly the same phase along ONE axis (the whole forest bends
+// like seaweed). Here each instance hashes its own origin into a phase, a frequency detune and a
+// strength, sways on BOTH the downwind and the crosswind axis (an ellipse, not a line), rides a
+// gust front travelling downwind through the forest, and gets a small leaf shimmer from the stock
+// field. anchor = instance world origin → the crown moves as one piece.
+// gust_wavelength_rcp == 0 (nothing published) falls back to the stock behaviour.
+float3 wind_instance_hash(float3 p)
+{
+	p = frac(p * float3(0.1031, 0.1030, 0.0973));
+	p += dot(p, p.yxz + 33.33);
+	return frac((p.xxy + p.yxx) * p.zyx);
+}
+float3 sway_wind(float3 anchor, float weight, float time, float shimmer)
+{
+	const ShaderWind wind = GetWeather().wind;
+	const float3 h = wind_instance_hash(anchor);
+	const float w = time * wind.speed * (0.85 + 0.3 * h.x);				// ±15 % natural frequency
+	const float along = wind.lean + sin(w + h.z * 6.2831853);
+	const float across = wind.crosswind * sin(w * 1.31 + h.y * 6.2831853 + 1.7);
+
+	// Gust front: a wave travelling downwind (~0.35·speed rad/s), so strong puffs roll across
+	// the forest instead of hitting every tree at the same instant.
+	const float3 dirN = normalize(wind.direction + float3(1e-5, 0, 0));
+	const float front = dot(anchor.xz, dirN.xz) * wind.gust_wavelength_rcp * 6.2831853 - time * wind.speed * 0.35;
+	const float gust = 1 + wind.gust_front * sin(front);
+	const float strength = (1 + (h.y * 2 - 1) * wind.variation) * gust;
+
+	const float3 crossDir = float3(-wind.direction.z, 0, wind.direction.x);	// same length as direction
+	return ((along + wind.flutter * shimmer) * wind.direction + across * crossDir) * (strength * weight);
+}
+float3 sample_wind(float3 position, float3 anchor, float weight)
+{
+	[branch]
+	if (weight <= 0)
+		return 0;
+	const ShaderWind wind = GetWeather().wind;
+	[branch]
+	if (wind.gust_wavelength_rcp <= 0)
+		return sample_wind(position, weight);
+	const float shimmer = wind.flutter > 0 ? texture_wind.SampleLevel(sampler_linear_mirror, position, 0).r : 0;
+	return sway_wind(anchor, weight, wind.clock > 0 ? wind.clock : GetTime(), shimmer);
+}
+float3 sample_wind_prev(float3 position, float3 anchor, float weight)
+{
+	[branch]
+	if (weight <= 0)
+		return 0;
+	const ShaderWind wind = GetWeather().wind;
+	[branch]
+	if (wind.gust_wavelength_rcp <= 0)
+		return sample_wind_prev(position, weight);
+	const float shimmer = wind.flutter > 0 ? texture_wind_prev.SampleLevel(sampler_linear_mirror, position, 0).r : 0;
+	return sway_wind(anchor, weight, wind.clock > 0 ? wind.clock_prev : GetTimePrev(), shimmer);
 }
 
 

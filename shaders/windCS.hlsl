@@ -27,6 +27,13 @@ void main(uint3 DTid : SV_DispatchThreadID)
 {
 	float3 position = (float3)DTid;
 
-	output[DTid] = compute_wind(position, GetTime());
-	output_prev[DTid] = compute_wind(position, GetTimePrev());
+	// MODIFY (socrep): the game publishes its own wind clock (game time, see
+	// wi::renderer::SetGameWindParams); 0 = not published → engine real time.
+	const ShaderWind wind = GetWeather().wind;
+	const bool gameClock = wind.clock > 0;
+	const float time = gameClock ? wind.clock : GetTime();
+	const float timePrev = gameClock ? wind.clock_prev : GetTimePrev();
+
+	output[DTid] = compute_wind(position, time);
+	output_prev[DTid] = compute_wind(position, timePrev);
 }

@@ -3,6 +3,7 @@
 #include "ColorSpaceUtility.hlsli"
 #include "ShaderInterop_CDLODTerrain.h"
 #include "terrainFBM.hlsli"   // anti-tiling C: kTerrainDualFreqRatio + TerrainDualFreqMix (shared with the PS)
+#include "terrainBlendmapFilter.hlsli"   // B-spline blendmap weights (shared with the PS detail layer)
 // Overlay bake (CB vtOverlaysBaked, socrep perf 2026-09-24): SurfaceTerrain binds its own copies
 // of these two CBs (b9 decals, b10 ore) on the bake command list; read only when the flag is set.
 #include "ShaderInterop_TerrainDecal.h"
@@ -493,11 +494,15 @@ void main(uint3 DTid : SV_DispatchThreadID)
 		half4 total_color = 0;
 
 		// ===== ЧИТАЕМ ВСЕ 8 ВЕСОВ ПОВЕРХНОСТИ =====
+		// C2 (B-spline) reconstruction instead of bilinear: 8 m blendmap texels no longer show
+		// as a staircase along painted/procedural material edges. Taps computed once per texel.
+		const BlendmapBSpline bms = BlendmapBSplineSetup(blendmap, uv);
+
 		// Базовые слои (0-3)
-		float weight_base = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, 0), 0).r;
-		float weight_slope = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, 1), 0).r;
-		float weight_low = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, 2), 0).r;
-		float weight_high = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, 3), 0).r;
+		float weight_base = BlendmapSampleBSpline(blendmap, bms, 0);
+		float weight_slope = BlendmapSampleBSpline(blendmap, bms, 1);
+		float weight_low = BlendmapSampleBSpline(blendmap, bms, 2);
+		float weight_high = BlendmapSampleBSpline(blendmap, bms, 3);
 
 		// Слои вариантов (4-7)
 		float weight_base_var = 0;
@@ -507,10 +512,10 @@ void main(uint3 DTid : SV_DispatchThreadID)
 
 		if (push.blendmap_layers >= 8)
 		{
-			weight_base_var = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, 4), 0).r;
-			weight_slope_var = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, 5), 0).r;
-			weight_low_var = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, 6), 0).r;
-			weight_high_var = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, 7), 0).r;
+			weight_base_var = BlendmapSampleBSpline(blendmap, bms, 4);
+			weight_slope_var = BlendmapSampleBSpline(blendmap, bms, 5);
+			weight_low_var = BlendmapSampleBSpline(blendmap, bms, 6);
+			weight_high_var = BlendmapSampleBSpline(blendmap, bms, 7);
 		}
 
 		// Биомные слои (8-11)
@@ -521,10 +526,10 @@ void main(uint3 DTid : SV_DispatchThreadID)
 
 		if (push.blendmap_layers >= 12)
 		{
-			weight_equatorial = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, 8), 0).r;
-			weight_tropical = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, 9), 0).r;
-			weight_temperate = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, 10), 0).r;
-			weight_polar = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, 11), 0).r;
+			weight_equatorial = BlendmapSampleBSpline(blendmap, bms, 8);
+			weight_tropical = BlendmapSampleBSpline(blendmap, bms, 9);
+			weight_temperate = BlendmapSampleBSpline(blendmap, bms, 10);
+			weight_polar = BlendmapSampleBSpline(blendmap, bms, 11);
 		}
 		else
 		{
@@ -585,9 +590,9 @@ void main(uint3 DTid : SV_DispatchThreadID)
 		float special_weight_sum = 0.0f;
 		if (push.blendmap_layers >= 15)
 		{
-			float w_gravel = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, 12), 0).r;
-			float w_dirt   = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, 13), 0).r;
-			float w_sand   = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, 14), 0).r;
+			float w_gravel = BlendmapSampleBSpline(blendmap, bms, 12);
+			float w_dirt   = BlendmapSampleBSpline(blendmap, bms, 13);
+			float w_sand   = BlendmapSampleBSpline(blendmap, bms, 14);
 			special_weight_sum = saturate(w_gravel + w_dirt + w_sand);
 		}
 		const float grid_scale = 1.0f - special_weight_sum;
@@ -693,7 +698,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 		// ===== СПЛАЙН-МАТЕРИАЛЫ / СПЕЦ-МАТЕРИАЛЫ (слои 12+, здесь ровно 12-14) =====
 		for (int spline_index = 12; spline_index < push.blendmap_layers; ++spline_index)
 		{
-			float weight = blendmap.SampleLevel(sampler_linear_clamp, float3(uv, spline_index), 0).r;
+			float weight = BlendmapSampleBSpline(blendmap, bms, spline_index);   // must match special_weight_sum above
 			if (weight < 0.001f)
 				continue;
 

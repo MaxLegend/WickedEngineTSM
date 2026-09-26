@@ -53,10 +53,12 @@ static const float  SEA_CHOPPY = 4.0;
 static const float  SEA_SPEED  = 0.8;
 static const float  SEA_FREQ   = 0.16;
 static const float  SEA_PI     = 3.141592653;
+static const int    SEA_MID_ITER = 2; // fallback mid-tier octave count for a zeroed CB
 
 // Build the shared wave parameter block (waterWavesHF.hlsli). pixelWorld and warpOffset are
 // per-pixel and must be computed by the caller in uniform flow — see WaterWaveParams.
-WaterWaveParams OceanWaveParams(float pixelWorld, float2 warpOffset)
+// nearWeight comes from WaterWaveTierWeights (note 6 there): 1 = full chain, 0 = mid chain.
+WaterWaveParams OceanWaveParams(float pixelWorld, float2 warpOffset, float nearWeight)
 {
     WaterWaveParams p;
     // Octave count is CB-driven now (SEA_ITER is only the fallback for a zeroed CB). Clamped so a
@@ -70,6 +72,9 @@ WaterWaveParams OceanWaveParams(float pixelWorld, float2 warpOffset)
     p.dualAmount = oceanWaveDualAmount;
     p.pixelWorld = pixelWorld;
     p.lodScale   = oceanWaveLodScale;
+    p.midIterations = clamp((oceanWaveMidIterations > 0) ? oceanWaveMidIterations : SEA_MID_ITER,
+                            1, p.iterations);
+    p.nearWeight = nearWeight;
     return p;
 }
 
@@ -347,7 +352,10 @@ float4 main(OceanPixelInput input) : SV_TARGET
     // ── Normal ────────────────────────────────────────────────────────────────
     // Screen-space footprint + domain warp: both are per-pixel, both MUST be evaluated here in
     // uniform control flow (ddx/ddy) and then handed to every wave evaluation of this pixel.
-    const float  pixelWorld = WaterWavePixelFootprint(input.worldPos);
+    // Divided by the VRS rate of this node's draw: under RATE_2X2 the derivatives span two pixels,
+    // and an uncorrected footprint would shift every wave LOD at the VRS partition line (a seam
+    // that only became visible once the mid wave tier kept waves alive past ~1 km).
+    const float  pixelWorld = WaterWavePixelFootprint(input.worldPos) / max(input.shadingRateScale, 1.0);
     const float  waveTime   = 1.0 + oceanTime * SEA_SPEED;
 
     // The old distance term (exp(-dist*0.002), later floored at 0.30) scaled the FINISHED normal,
@@ -364,21 +372,27 @@ float4 main(OceanPixelInput input) : SV_TARGET
     // evaluations, each a 5-octave loop — to draw a periodic lattice nobody can read as waves.
     // Past the footprint the surface converges to flat and the whole chain is skipped; the
     // reflection blur (probe mip + planar mip above) stands in for the lost roughness.
-    const float  waveDetail = WaterWaveDetailLOD(pixelWorld, oceanWaveFadeFootprint);
+    //
+    // THREE TIERS (waterWavesHF note 6): oceanWaveFadeFootprint now ends the NEAR tier only; up
+    // to oceanWaveMidFootprint the sea keeps a coarse mid chain (first oceanWaveMidIterations
+    // octaves, no dual chain) so the glitter does not stop at a ring ~110 m out, and only past
+    // it does the surface go to the flat mirror.
+    const WaterWaveTiers waveTiers = WaterWaveTierWeights(pixelWorld, oceanWaveFadeFootprint,
+                                                          oceanWaveMidFootprint);
     float  waveH0 = 0.0; // centre wave height, reused by the foam block (see WaterWaveNormal)
     float3 N      = float3(0.0, 1.0, 0.0);
     [branch]
-    if (waveDetail > 0.001)
+    if (waveTiers.alive > 0.001)
     {
         // Warp is per-pixel but takes no derivatives, so it lives inside the gate — skipping the
         // chain must skip its inputs too, or the "cheap" tier still pays two noise taps.
         const float2 waveWarp = WaterWaveWarp(input.worldPos.xz, oceanWaveWarpAmount,
                                               oceanWaveWarpFrequency, pixelWorld);
-        const WaterWaveParams waveParams = OceanWaveParams(pixelWorld, waveWarp);
+        const WaterWaveParams waveParams = OceanWaveParams(pixelWorld, waveWarp, waveTiers.nearWeight);
         const float  seaEps = max(0.1, pixelWorld * 1.5);
         const float3 waveN  = WaterWaveNormal(input.worldPos.xz, waveTime, seaEps, waveParams, waveH0);
-        N       = normalize(lerp(float3(0.0, 1.0, 0.0), waveN, waveDetail));
-        waveH0 *= waveDetail; // foam crest pulse must fade with the waves that drive it
+        N       = normalize(lerp(float3(0.0, 1.0, 0.0), waveN, waveTiers.alive));
+        waveH0 *= waveTiers.alive; // foam crest pulse must fade with the waves that drive it
     }
 
     // ── Shadow ────────────────────────────────────────────────────────────────

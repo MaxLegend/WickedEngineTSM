@@ -115,6 +115,9 @@ OceanPixelInput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceI
     output.worldPos = worldPos;
     output.uv       = uv;
     output.lodLevel = node.lodLevel;   // debug wireframe colour key (see oceanCDLOD_Common.hlsli)
+    // VRS footprint correction (see OceanPixelInput::shadingRateScale). 0 from an old/zeroed
+    // node record means "fine draw".
+    output.shadingRateScale = max(node._pad.x, 1.0);
 
     return output;
 }

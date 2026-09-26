@@ -59,6 +59,18 @@
 //     converge to flat — the reflection blur (probe mip / planar mip) stands in for the lost
 //     roughness. This is the ocean's real shading LOD: at a city-builder camera the far sea is
 //     most of the frame and it used to pay the full wave cost per pixel.
+//
+//  6. THREE TIERS instead of "waves -> mirror" (socrep 2026-09-26). Note 5 alone switched the
+//     surface from the full chain straight to a flat mirror at ~110 m, which read as a visible
+//     ring where the sun glitter and the ripples simply stopped. Now:
+//       NEAR   (pixelWorld <  nearFootprint)          full chain + dual chain;
+//       MID    (nearFootprint .. midFootprint)        the SAME chain cut to its first
+//              midIterations octaves, no dual chain (envelope + warp boost still fight the
+//              lattice) — same wave shape and amplitude, so the hand-over is a loss of fine
+//              octaves, not a change of material; ~1/4 of the near cost;
+//       MIRROR (past midFootprint, flat at 2x)        chain skipped, reflection blur takes over.
+//     The near->mid transition is NOT a cross-fade of two fields: the tail octaves and the dual
+//     chain are weighted by nearWeight inside ONE evaluation, so the band never pays twice.
 // ============================================================================
 
 struct WaterWaveParams
@@ -72,6 +84,12 @@ struct WaterWaveParams
     float dualAmount;    // blend weight toward the second scale [0..1]
     float pixelWorld;    // world metres covered by one screen pixel at this point — see note 1
     float lodScale;      // multiplier on the LOD cutoff; >1 = softer/safer, <1 = crisper/noisier
+    // THREE-TIER LOD (note 6). Octaves [0, midIterations) are the MID tier's coarse chain and are
+    // always evaluated; octaves >= midIterations AND the dual chain belong to the NEAR tier only
+    // and are weighted by nearWeight (1 = full near chain, 0 = mid chain only, loop exits early).
+    // nearWeight = 1 with midIterations = iterations is exactly the old single-tier chain.
+    int   midIterations;
+    float nearWeight;
 };
 
 static const float2x2 WATER_WAVE_OCT_M = float2x2(1.6, 1.2, -1.2, 1.6);
@@ -194,7 +212,10 @@ float WaterWaveHeightAtScale(float2 xz, float t, WaterWaveParams p, float scale,
         // Period of this octave in world metres, and how many screen pixels it spans.
         const float periodPx = (6.2831853 / max(effFreq, 1e-6)) / max(p.pixelWorld, 1e-6);
         const float cutoff   = WATER_WAVE_LOD_PIXELS * max(p.lodScale, 0.05);
-        const float atten    = saturate(periodPx / max(cutoff, 1e-4) - 0.5);
+        // Tier weight (note 6): the octaves past the mid chain fade out with the NEAR tier. Every
+        // later octave is also past it, so a zero here ends the loop exactly like atten does.
+        const float tier     = (i < p.midIterations) ? 1.0 : p.nearWeight;
+        const float atten    = saturate(periodPx / max(cutoff, 1e-4) - 0.5) * tier;
 
         // Every later octave is strictly finer, so once this one is gone the rest are too.
         [branch]
@@ -228,7 +249,9 @@ float WaterWaveHeight(float2 xz, float t, WaterWaveParams p)
     const float dualNear = smoothstep(WATER_WAVE_DUAL_PIXEL_MIN,
                                       WATER_WAVE_DUAL_PIXEL_MIN * 2.5, p.pixelWorld);
     const float dualFade = dualFar * dualNear;
-    const float dualAmount = p.dualAmount * dualFade;
+    // The dual chain is a NEAR-tier luxury (note 6): the mid tier drops it and keeps only the
+    // envelope below, which is keyed on the configured amount and therefore stays on.
+    const float dualAmount = p.dualAmount * dualFade * p.nearWeight;
 
     // Anti-tiling: dissolve the surviving period against a second, non-harmonic scale.
     [branch]
@@ -317,6 +340,33 @@ float WaterWaveDetailLOD(float pixelWorld, float fadeFootprint)
     if (fadeFootprint <= 0.0)
         return 1.0;
     return 1.0 - smoothstep(fadeFootprint, fadeFootprint * 2.0, pixelWorld);
+}
+
+// Three-tier wave LOD (note 6).
+//   nearWeight: 1 = full near chain, 0 = mid chain only (feeds WaterWaveParams::nearWeight);
+//   alive:      1 = waves, 0 = flat mirror — the caller skips the chain at 0 and lerps its
+//               normal toward flat in between (the job WaterWaveDetailLOD used to do alone).
+// midFootprint <= 0 disables the mid tier (legacy: alive == nearWeight, mirror right after the
+// near tier). The mid tier may not start before the near one has fully faded (2x nearFootprint),
+// otherwise alive would drop while tail octaves are still being faded — a double fade.
+struct WaterWaveTiers
+{
+    float nearWeight;
+    float alive;
+};
+
+WaterWaveTiers WaterWaveTierWeights(float pixelWorld, float nearFootprint, float midFootprint)
+{
+    WaterWaveTiers t;
+    t.nearWeight = WaterWaveDetailLOD(pixelWorld, nearFootprint);
+    t.alive      = t.nearWeight;
+    [branch]
+    if (nearFootprint > 0.0 && midFootprint > 0.0)
+    {
+        const float m = max(midFootprint, nearFootprint * 2.0);
+        t.alive = 1.0 - smoothstep(m, m * 2.0, pixelWorld);
+    }
+    return t;
 }
 
 #endif // WI_WATER_WAVES_HF
