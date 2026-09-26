@@ -334,9 +334,20 @@ inline uint GetFlatTileIndex(min16uint2 pixel)
 	return flatten2D(tileIndex, GetCamera().entity_culling_tilecount.xy) * SHADER_ENTITY_TILE_BUCKET_COUNT;
 }
 
+// socrep (2026-09-26): per-block skip hook for the terrain-PS cost sweep (terrainCDLOD_PS defines it
+// from its CB before including this file). Default = never skip, so every other shader compiles
+// exactly as before. Bits: 32 = environment maps, 64 = GI (VXGI/RT/RSIV/RC3D/DDGI), 256 = local
+// lights (spot/point/rect). The sun's shadow is priced separately via Surface::SetReceiveShadow.
+#ifndef TILEDLIGHTING_SKIP
+#define TILEDLIGHTING_SKIP(bit) false
+#endif
+
 inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint flatTileIndex)
 {
 #ifndef DISABLE_ENVMAPS
+	[branch]
+	if (!TILEDLIGHTING_SKIP(32))
+	{
 	// Apply environment maps:
 	half4 envmapAccumulation = 0;
 
@@ -395,8 +406,12 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 		envmapAccumulation.rgb = lerp(EnvironmentReflection_Global(surface), envmapAccumulation.rgb, envmapAccumulation.a);
 	}
 	lighting.indirect.specular += envmapAccumulation.rgb;
+	} // TILEDLIGHTING_SKIP(32)
 #endif // DISABLE_ENVMAPS
 
+	[branch]
+	if (!TILEDLIGHTING_SKIP(64))
+	{
 #ifndef DISABLE_VOXELGI
 #ifdef TRANSPARENT // opaque tiled forward: voxel GI was rendered in separate pass
 	VoxelGI(surface, lighting);
@@ -463,7 +478,8 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 		surface_to_light.create(surface, surface.dominant_lightdir);
 		lighting.indirect.specular += max(0, BRDF_GetSpecular(surface, surface_to_light) * (float3)surface.dominant_lightcolor); // casting dominant_lightcolor to float3 fixes DDGI color overblown in DX12 when sky is black, I don't know why!
 	}
-	
+	} // TILEDLIGHTING_SKIP(64)
+
 	[branch]
 	if (!directional_lights().empty())
 	{
@@ -491,6 +507,9 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 		}
 	}
 
+	[branch]
+	if (!TILEDLIGHTING_SKIP(256))
+	{
 	[branch]
 	if (!spotlights().empty())
 	{
@@ -610,6 +629,7 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 			}
 		}
 	}
+	} // TILEDLIGHTING_SKIP(256)
 
 	// Capsule shadows and capsule reflection blockers:
 	[branch]

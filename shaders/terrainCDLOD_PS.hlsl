@@ -9,6 +9,11 @@
 // (GraphicsConfig::contact_shadows -> OPTION_BIT_SHADOW_MASK); with it off the mask stays 1 here.
 #define SHADOW_MASK_ENABLED
 #include "globals.hlsli"
+// Terrain-PS cost sweep: lets the sweep switch individual TiledLighting blocks off (see the hook in
+// shadingHF.hlsli). A static global because the CB that carries the bits is declared further down;
+// main() copies terrainProfileFlags into it right before the TiledLighting call.
+static uint g_terrainTiledLightingSkip = 0u;
+#define TILEDLIGHTING_SKIP(bit) ((g_terrainTiledLightingSkip & (bit)) != 0u)
 #include "shadingHF.hlsli"   // provides TiledLighting, GetFlatTileIndex, ApplyFog (includes lightingHF)
 #include "ShaderInterop_Renderer.h"
 #include "ShaderInterop_CDLODTerrain.h"
@@ -1888,6 +1893,12 @@ float4 main(PixelInput input) : SV_TARGET
     // terrainProfileFlags bit 2: skipped by the sweep to price direct lighting + shadow cascades.
     // (With it skipped, lighting.shadow_directional stays 1, so the cast-shadow lift below is a
     // no-op too — that is fine, the lift is measured as its own step.)
+    // Finer sweep bits INSIDE TiledLighting: 32 env maps, 64 GI, 256 local lights (shadingHF hook),
+    // 128 = the sun's cascade/VSM/cloud shadow (receiver flag off → light_directional skips it).
+    g_terrainTiledLightingSkip = terrainProfileFlags;
+    [branch]
+    if ((terrainProfileFlags & 128u) != 0u)
+        surf.SetReceiveShadow(false);
     [branch]
     if ((terrainProfileFlags & 4u) == 0u)
         TiledLighting(surf, lighting, GetFlatTileIndex(surf.pixel));
