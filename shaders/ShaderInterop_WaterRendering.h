@@ -49,10 +49,7 @@ CBUFFER(WaterSurfaceParams, CBSLOT_RENDERER_WATER_SURFACE)
     int waterHeightTextureIndex;    // Bindless texture index for water height
     int waterFlowTextureIndex;      // Bindless texture index for water flow
     int terrainDepthTextureIndex;   // Bindless texture index for terrain depth
-    // MID wave tier (waterWavesHF.hlsli / waterFlowWavesHF.hlsli): footprint (world m/px) at
-    // which the coarse mid-range waves give way to the flat MIRROR (fully flat at 2x).
-    // <= 0 = no mid tier (legacy: mirror right after the near tier). Takes a former pad slot.
-    float waterWaveMidFootprint;
+    float surfacePadding0;
 
     // --- Per-pixel shoreline (see waterSurfacePS) ---------------------------------
     // The CDLOD heightfield itself, so the PS can compute the REAL depth at every pixel
@@ -208,9 +205,7 @@ CBUFFER(WaterSurfaceParams, CBSLOT_RENDERER_WATER_SURFACE)
     int   waterSketchMode;
     float waterSketchExposure;
     uint  waterSketchTonemap;
-    // Feature-scale multiplier of the MID-tier flow ripples (< 1 = coarser features, so they
-    // stay representable further out; 0.35 = ~3x the near ripple size). Takes a former pad slot.
-    float waterFlowMidScale;
+    float waterSketchPad;
 };
 // Push constants for water surface rendering
 // struct WaterSurfacePushConstants

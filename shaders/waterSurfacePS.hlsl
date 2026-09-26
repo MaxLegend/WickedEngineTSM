@@ -27,9 +27,6 @@ static const float    WTR_CHOPPY = 3.0;
 static const float    WTR_SPEED  = 0.7;
 static const float    WTR_FREQ   = 0.35;
 static const float    WTR_PI     = 3.141592653;
-// Octaves of the legacy chain kept in the MID tier (waterWavesHF note 6). Not CB-driven: the
-// legacy Seascape path is an A/B reference only, the default is the flow-driven field.
-static const int      WTR_MID_ITER = 2;
 
 // Base ripple amplitude the CB's waterFlowWaveStrength multiplies, in metres of wave height.
 // Kept as a constant rather than exposed directly so the slider reads as a 0..2 "intensity"
@@ -41,7 +38,7 @@ static const float    WTR_FLOW_BASE_AMPLITUDE = 0.45;
 // can be blended harder without turning a still lake into chop.
 static const float    WTR_FLOW_NORMAL_BLEND   = 0.60;
 
-WaterWaveParams FreshWaveParams(float pixelWorld, float2 warpOffset, float nearWeight)
+WaterWaveParams FreshWaveParams(float pixelWorld, float2 warpOffset)
 {
     WaterWaveParams p;
     // CB-driven octave count (WTR_ITER is the fallback for a zeroed CB) — see the ocean PS.
@@ -54,8 +51,10 @@ WaterWaveParams FreshWaveParams(float pixelWorld, float2 warpOffset, float nearW
     p.dualAmount = waterWaveDualAmount;
     p.pixelWorld = pixelWorld;
     p.lodScale   = waterWaveLodScale;
-    p.midIterations = clamp(WTR_MID_ITER, 1, p.iterations);
-    p.nearWeight = nearWeight;
+    // Single-tier chain: the ocean's mid-tier fields (waterWavesHF note 6) set to "full near
+    // chain", which is exactly the old evaluation. Dynamic water has no mid tier.
+    p.midIterations = p.iterations;
+    p.nearWeight = 1.0;
     return p;
 }
 
@@ -138,14 +137,8 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth, float2 flowVel)
 
         // LOD from the RIPPLE's own feature size, not the ocean's swell footprint — the
         // ripples are the only readable evidence that the water is moving.
-        // THREE TIERS (WaterFlowWaveTierWeights): past the near ripples' own limit a coarser,
-        // cheaper ripple field (waterFlowMidScale x the feature frequency) carries the motion
-        // out to waterWaveMidFootprint; only past that is the surface the flat grid normal.
         const float rippleScale = max(waterFlowWaveScale, 0.01);
-        const WaterFlowWaveTiers flowTiers = WaterFlowWaveTierWeights(pixelWorld, rippleScale,
-                                                                      waterFlowMidScale,
-                                                                      waterWaveMidFootprint);
-        const float flowLod = flowTiers.alive;
+        const float flowLod     = WaterFlowWaveDetailLOD(pixelWorld, rippleScale);
 
         const float amp = WTR_FLOW_BASE_AMPLITUDE * max(waterFlowWaveStrength, 0.0);
         waveCrestH = max(amp * 0.6, 0.01);
@@ -158,9 +151,6 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth, float2 flowVel)
             fp.amount         = flowAmount;
             fp.scale          = rippleScale;
             fp.amplitude      = amp;
-            fp.nearWeight     = flowTiers.nearWeight;
-            fp.midWeight      = flowTiers.midWeight;
-            fp.midScale       = flowTiers.midScale;
             fp.stillAmp       = amp * saturate(waterFlowStillAmount);
             // Ripple FEATURES travelled per cycle, uniform for the whole draw. Deliberately not
             // a function of flowSpeed — see note 3 in waterFlowWavesHF.hlsli for the fold that
@@ -173,9 +163,7 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth, float2 flowVel)
             N       = normalize(lerp(gridN, flowN, WTR_FLOW_NORMAL_BLEND * edgeBlend * flowLod));
             // Crest foam must fade with the waves that drive it AND must not appear on still
             // water at all — waveH0 already carries flowAmount through fp.amplitude.
-            // Keyed on the NEAR tier only: the mid field is slope-matched, so its HEIGHT is
-            // 1/midScale times larger and would light the crest pulse on every distant river.
-            waveH0 *= flowLod * flowTiers.nearWeight;
+            waveH0 *= flowLod;
         }
     }
     else
@@ -185,19 +173,17 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth, float2 flowVel)
         // oceanCDLOD_PS. Past waterWaveFadeFootprint metres per pixel no octave of the chain
         // is representable, so the surface falls back to the interpolated grid normal and the
         // three WaterWaveHeight evaluations are skipped outright.
-        // Three tiers as on the ocean (waterWavesHF note 6): near -> coarse mid chain -> mirror.
-        const WaterWaveTiers waveTiers = WaterWaveTierWeights(pixelWorld, waterWaveFadeFootprint,
-                                                              waterWaveMidFootprint);
+        const float waveLod = WaterWaveDetailLOD(pixelWorld, waterWaveFadeFootprint);
         [branch]
-        if (waveTiers.alive > 0.001)
+        if (waveLod > 0.001)
         {
             const float2 waveWarp = WaterWaveWarp(input.worldPos.xz, waterWaveWarpAmount,
                                                   waterWaveWarpFrequency, pixelWorld);
-            const WaterWaveParams waveParams = FreshWaveParams(pixelWorld, waveWarp, waveTiers.nearWeight);
+            const WaterWaveParams waveParams = FreshWaveParams(pixelWorld, waveWarp);
             const float  seaEps = max(0.05, pixelWorld * 1.5);
             const float3 waveN  = WaterWaveNormal(input.worldPos.xz, waveTime, seaEps, waveParams, waveH0);
-            N       = normalize(lerp(gridN, waveN, 0.5 * edgeBlend * waveTiers.alive));
-            waveH0 *= waveTiers.alive; // foam crest pulse must fade with the waves that drive it
+            N       = normalize(lerp(gridN, waveN, 0.5 * edgeBlend * waveLod));
+            waveH0 *= waveLod; // foam crest pulse must fade with the waves that drive it
         }
     }
 
