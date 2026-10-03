@@ -13,6 +13,9 @@ struct CDLODNodeData
     float  morphStart;
     float  morphEnd;
     uint   lodLevel;
+    // .x = ocean VRS rate tag (SurfaceTerrain ocean draw list; unused by the terrain).
+    // .y = 1 -> FALLBACK QUADRANT: a quarter of a level-L parent drawn at the parent's resolution
+    //      with the parent's morph range (two-stage morph, see cdlodMorphHF.hlsli). 0 = normal node.
     float2 _pad;
 };
 

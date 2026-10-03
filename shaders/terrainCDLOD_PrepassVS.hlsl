@@ -1,5 +1,6 @@
 #include "globals.hlsli"
 #include "shaderInterop_CDLODTerrain.h"
+#include "cdlodMorphHF.hlsli"
 
 // Depth-only Z-prepass VS for the CDLOD terrain. This is a stripped copy of terrainCDLOD_VS:
 // it reproduces the MAIN VS position math EXACTLY (same morph, same bounds-clip, same
@@ -22,13 +23,6 @@ float SampleHeight(float2 worldXZ)
     return lerp(heightMin, heightMax, h);
 }
 
-float2 MorphVertex(float2 gridUV, float2 worldXZ, float nodeSize, float morphK)
-{
-    float2 gridDim  = float2(CDLOD_GRID_DIM, CDLOD_GRID_DIM);
-    float2 fracPart = frac(gridUV * gridDim * 0.5) * 2.0 / gridDim;
-    return worldXZ - fracPart * nodeSize * morphK;
-}
-
 // SV_ClipDistance mirrors terrainCDLOD_VS (see the long note on PixelInput::clip there): the
 // PLANAR REFLECTION Z-prepass runs this shader, and without the clip the submerged terrain would
 // still write depth into depthBuffer_Reflection. The colour pass would then be clipped away over
@@ -48,16 +42,13 @@ PrepassOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
     uint col = vertexID % (CDLOD_GRID_DIM + 1);
     uint row = vertexID / (CDLOD_GRID_DIM + 1);
 
-    float2 gridUV  = float2(col, row) / float2(CDLOD_GRID_DIM, CDLOD_GRID_DIM);
-    float2 worldXZ = node.worldOffset + gridUV * node.nodeSize;
+    CDLODGridVertex gv = CDLODBaseVertex(node, col, row);
 
-    float  approxY = SampleHeight(worldXZ);
-    float  dist    = distance(GetCamera().position, float3(worldXZ.x, approxY, worldXZ.y));
-    float  morphK  = smoothstep(0.0, 1.0,
-                     saturate((dist - node.morphStart) /
-                     max(node.morphEnd - node.morphStart, 0.001)));
+    float  approxY = SampleHeight(gv.worldXZ);
+    float  dist    = distance(GetCamera().position, float3(gv.worldXZ.x, approxY, gv.worldXZ.y));
+    float  morphK  = CDLODMorphK(node, dist);
 
-    float2 morphedXZ  = MorphVertex(gridUV, worldXZ, node.nodeSize, morphK);
+    float2 morphedXZ  = CDLODMorphedXZ(gv, morphK);
     float2 terrainMax = terrainWorldMin + float2(terrainWorldSizeX, terrainWorldSizeZ);
     if (any(morphedXZ < terrainWorldMin) || any(morphedXZ > terrainMax))
     {

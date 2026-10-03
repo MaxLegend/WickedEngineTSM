@@ -282,6 +282,12 @@ Texture texture_detailNoise;
 Texture texture_curlNoise;
 Texture texture_weatherMap;
 
+// MODIFY (socrep 2026-10-04): RenderBatch::lod_override values for the engine-LOD crossfade.
+// Real LOD overrides (shadow LOD selection) are small indices, so the top bit is free for markers.
+static constexpr uint8_t LOD_OVERRIDE_NONE = 0xFF;
+static constexpr uint8_t LOD_OVERRIDE_CROSSFADE_OUT = 0xFE;   // draw object.lod as the OUTGOING half
+static constexpr uint8_t LOD_OVERRIDE_CROSSFADE_IN_BIT = 0x80; // 0x80 | (lod+1): the INCOMING half
+
 // Direct reference to a renderable instance:
 struct alignas(16) RenderBatch
 {
@@ -3170,6 +3176,17 @@ uint32_t GetShadowUpdateInterval()
 {
 	return s_shadowUpdateInterval;
 }
+
+// MODIFY (socrep): see SetMSAOHierarchyDepth in wiRenderer.h. 4 = stock behaviour.
+static uint32_t s_msaoHierarchyDepth = 4;
+void SetMSAOHierarchyDepth(uint32_t levels)
+{
+	s_msaoHierarchyDepth = std::clamp<uint32_t>(levels, 1u, 4u);
+}
+uint32_t GetMSAOHierarchyDepth()
+{
+	return s_msaoHierarchyDepth;
+}
 void RequestShadowUpdate()
 {
 	if (device == nullptr)
@@ -3632,6 +3649,14 @@ void RenderMeshes(
 
 	const bool shadowRendering = renderPass == RENDERPASS_SHADOW;
 
+	// MODIFY (socrep): LOD dissolve only exists in the passes whose pixel shader carries the
+	// dither (OBJECTSHADER_USE_DITHERING = the alpha-tested prepass). Elsewhere (shadows, envmaps,
+	// voxelizer) both halves of a pair are simply drawn whole — a union, never a hole.
+	const bool lodDissolvePass =
+		renderPass == RENDERPASS_PREPASS ||
+		renderPass == RENDERPASS_PREPASS_DEPTHONLY ||
+		renderPass == RENDERPASS_MAIN;
+
 	const bool mesh_shader = IsMeshShaderAllowed() &&
 		(renderPass == RENDERPASS_PREPASS || renderPass == RENDERPASS_PREPASS_DEPTHONLY || renderPass == RENDERPASS_MAIN || renderPass == RENDERPASS_SHADOW || renderPass == RENDERPASS_RAINBLOCKER);
 
@@ -3650,6 +3675,7 @@ void RenderMeshes(
 		uint8_t userStencilRefOverride = 0;
 		bool forceAlphatestForDithering = false;
 		uint8_t lod = 0;
+		uint32_t dissolveBits = 0; // MODIFY (socrep): ObjectComponent::SORTBIT_LOD_DISSOLVE_* of the batch
 		AABB aabb;
 	} instancedBatch = {};
 
@@ -3922,12 +3948,18 @@ void RenderMeshes(
 		const ObjectComponent& instance = vis.scene->objects[instanceIndex];
 		const AABB& instanceAABB = vis.scene->aabb_objects[instanceIndex];
 		const uint8_t userStencilRefOverride = instance.userStencilRef;
-		const uint8_t lod = batch.lod_override == 0xFF ? (uint8_t)instance.lod : batch.lod_override;
+		// MODIFY (socrep): lod_override also carries the engine-LOD crossfade markers (see DrawScene).
+		const uint8_t lodOverride = batch.lod_override;
+		const bool crossfadeOut = lodOverride == LOD_OVERRIDE_CROSSFADE_OUT;
+		const bool crossfadeIn = lodOverride != LOD_OVERRIDE_NONE && !crossfadeOut && (lodOverride & LOD_OVERRIDE_CROSSFADE_IN_BIT) != 0;
+		const uint8_t lod = (lodOverride == LOD_OVERRIDE_NONE || crossfadeOut) ? (uint8_t)instance.lod : (uint8_t)(lodOverride & ~LOD_OVERRIDE_CROSSFADE_IN_BIT);
+		const uint32_t dissolveBits = batch.sort_bits & ObjectComponent::SORTBIT_LOD_DISSOLVE_MASK;
 
 		// When we encounter a new mesh inside the global instance array, we begin a new RenderBatch:
 		if (meshIndex != instancedBatch.meshIndex ||
 			userStencilRefOverride != instancedBatch.userStencilRefOverride ||
-			lod != instancedBatch.lod
+			lod != instancedBatch.lod ||
+			dissolveBits != instancedBatch.dissolveBits
 			)
 		{
 			batch_flush();
@@ -3940,6 +3972,7 @@ void RenderMeshes(
 			instancedBatch.forceAlphatestForDithering = 0;
 			instancedBatch.aabb = AABB();
 			instancedBatch.lod = lod;
+			instancedBatch.dissolveBits = dissolveBits;
 		}
 
 		const float dither = std::max(instance.GetTransparency(), std::max(0.0f, batch.GetDistance() - instance.fadeDistance) / instance.radius);
@@ -3950,6 +3983,29 @@ void RenderMeshes(
 		else if (dither > 0)
 		{
 			instancedBatch.forceAlphatestForDithering = 1;
+		}
+
+		// MODIFY (socrep): LOD dissolve step 1..15 (= progress*16), shared by both halves of a pair.
+		uint32_t dissolveStep = 0;
+		bool dissolveIncoming = false;
+		if (lodDissolvePass)
+		{
+			float progress = 0;
+			if (crossfadeOut || crossfadeIn)
+			{
+				progress = instance.lod_crossfade;
+				dissolveIncoming = crossfadeIn;
+			}
+			else if (instance.lod_dissolve_latched > 0)
+			{
+				progress = instance.lod_dissolve_latched;
+				dissolveIncoming = instance.lod_dissolve_incoming_latched;
+			}
+			if (progress > 0)
+			{
+				dissolveStep = (uint32_t)std::clamp(int(progress * 16.0f + 0.5f), 1, 15);
+				instancedBatch.forceAlphatestForDithering = 1;
+			}
 		}
 		if (instance.alphaRef < 1)
 		{
@@ -3968,7 +4024,14 @@ void RenderMeshes(
 				continue;
 
 			ShaderMeshInstancePointer poi;
-			poi.Create(instanceIndex, camera_index, dither);
+			if (dissolveStep > 0)
+			{
+				poi.CreateLODDissolve(instanceIndex, camera_index, dissolveStep, dissolveIncoming);
+			}
+			else
+			{
+				poi.Create(instanceIndex, camera_index, dither);
+			}
 
 			// Write into actual GPU-buffer:
 			std::memcpy((ShaderMeshInstancePointer*)instances.data + instanceCount, &poi, sizeof(poi)); // memcpy whole structure into mapped pointer to avoid read from uncached memory
@@ -9333,6 +9396,9 @@ void DrawScene(
 	{
 		// AO debug: per-filter skip counters for the DrawScene log below.
 		uint32_t aoSkOccl = 0, aoSkRend = 0, aoSkFg = 0, aoSkCam = 0, aoSkPlanar = 0, aoSkFilter = 0, aoSkFade = 0;
+		// MODIFY (socrep): passes that can show a LOD dissolve (see RenderMeshes::lodDissolvePass)
+		const bool crossfadePass = !transparent &&
+			(renderPass == RENDERPASS_PREPASS || renderPass == RENDERPASS_PREPASS_DEPTHONLY || renderPass == RENDERPASS_MAIN);
 		renderQueue.init();
 		for (uint32_t instanceIndex : vis.visibleObjects)
 		{
@@ -9376,6 +9442,28 @@ void DrawScene(
 			const float distance = wi::math::Distance(vis.camera->Eye, object.center);
 			if (distance > object.fadeDistance + object.radius)
 				{ aoSkFade++; continue; }
+
+			// MODIFY (socrep 2026-10-04): engine-LOD crossfade. Inside the window the object is queued
+			// TWICE — its current LOD as the outgoing half and LOD+1 as the incoming half, both reading
+			// the same object.lod_crossfade in RenderMeshes. The sort bits put each half into its own
+			// instanced batches (otherwise the two LODs would alternate along the distance sort and
+			// break instancing into one draw per tree). Step 0 = not started yet (one batch, current
+			// LOD); step 16 = finished (one batch, LOD+1) — exactly the levels a dissolve cannot show.
+			if (crossfadePass && object.lod_crossfade > 0)
+			{
+				const int step = int(object.lod_crossfade * 16.0f + 0.5f);
+				if (step >= 16)
+				{
+					renderQueue.add(object.mesh_index, instanceIndex, distance, object.sort_bits, 0xFF, uint8_t(object.lod + 1));
+					continue;
+				}
+				if (step >= 1)
+				{
+					renderQueue.add(object.mesh_index, instanceIndex, distance, object.sort_bits | ObjectComponent::SORTBIT_LOD_DISSOLVE_OUT, 0xFF, LOD_OVERRIDE_CROSSFADE_OUT);
+					renderQueue.add(object.mesh_index, instanceIndex, distance, object.sort_bits | ObjectComponent::SORTBIT_LOD_DISSOLVE_IN, 0xFF, uint8_t(LOD_OVERRIDE_CROSSFADE_IN_BIT | (object.lod + 1)));
+					continue;
+				}
+			}
 
 			renderQueue.add(object.mesh_index, instanceIndex, distance, object.sort_bits);
 		}
@@ -15673,17 +15761,35 @@ void Postprocess_MSAO(
 
 	}; // end of lambda: msao_compute
 
-	msao_compute(res.texture_ao_merged4, res.texture_lineardepth_tiled4);
-	msao_compute(res.texture_ao_hq4, res.texture_lineardepth_downsize4);
+	// MODIFY (socrep): hierarchy depth. Level L (1..4) works at 1/2^L of the screen and samples a
+	// 5-texel radius there, so the COARSEST computed level sets the screen-space reach of the AO.
+	// Stock MSAO always ran all four (~80 px halo: on a building facade filling the screen that is
+	// half the wall darkened). Levels above `depth` are neither computed nor merged — the chain
+	// below simply starts at `depth` (its interleaved "merged" result takes the place of the
+	// smoothed result of the level above it, exactly what the stock first step does for level 4).
+	const uint32_t depth = s_msaoHierarchyDepth;
+	const Texture* lvMerged[4] = { &res.texture_ao_merged1, &res.texture_ao_merged2, &res.texture_ao_merged3, &res.texture_ao_merged4 };
+	const Texture* lvHQ[4] = { &res.texture_ao_hq1, &res.texture_ao_hq2, &res.texture_ao_hq3, &res.texture_ao_hq4 };
+	const Texture* lvSmooth[3] = { &res.texture_ao_smooth1, &res.texture_ao_smooth2, &res.texture_ao_smooth3 };
+	const Texture* lvDownsize[4] = { &res.texture_lineardepth_downsize1, &res.texture_lineardepth_downsize2, &res.texture_lineardepth_downsize3, &res.texture_lineardepth_downsize4 };
+	const Texture* lvTiled[4] = { &res.texture_lineardepth_tiled1, &res.texture_lineardepth_tiled2, &res.texture_lineardepth_tiled3, &res.texture_lineardepth_tiled4 };
+	{
+		static uint32_t s_loggedDepth = 0;
+		if (s_loggedDepth != depth)
+		{
+			s_loggedDepth = depth;
+			const uint32_t coarseDiv = 1u << depth;
+			wi::backlog::post("[AO][MSAO] hierarchy depth=" + std::to_string(depth) + " (levels 1.." + std::to_string(depth) +
+				" computed, coarsest at 1/" + std::to_string(coarseDiv) + " res -> sample radius ~" + std::to_string(5u * coarseDiv) +
+				" px on screen; stock 4 = ~80 px)", wi::backlog::LogLevel::Success);
+		}
+	}
 
-	msao_compute(res.texture_ao_merged3, res.texture_lineardepth_tiled3);
-	msao_compute(res.texture_ao_hq3, res.texture_lineardepth_downsize3);
-
-	msao_compute(res.texture_ao_merged2, res.texture_lineardepth_tiled2);
-	msao_compute(res.texture_ao_hq2, res.texture_lineardepth_downsize2);
-
-	msao_compute(res.texture_ao_merged1, res.texture_lineardepth_tiled1);
-	msao_compute(res.texture_ao_hq1, res.texture_lineardepth_downsize1);
+	for (uint32_t lv = depth; lv >= 1; --lv)
+	{
+		msao_compute(*lvMerged[lv - 1], *lvTiled[lv - 1]);
+		msao_compute(*lvHQ[lv - 1], *lvDownsize[lv - 1]);
+	}
 
 	auto blur_and_upsample = [&](const Texture& Destination, const Texture& HiResDepth, const Texture& LoResDepth,
 		const Texture* InterleavedAO, const Texture* HighQualityAO, const Texture* HiResAO)
@@ -15763,38 +15869,26 @@ void Postprocess_MSAO(
 		}
 	};
 
-	blur_and_upsample(
-		res.texture_ao_smooth3,
-		res.texture_lineardepth_downsize3,
-		res.texture_lineardepth_downsize4,
-		&res.texture_ao_merged4,
-		&res.texture_ao_hq4,
-		&res.texture_ao_merged3
-	);
-
-	blur_and_upsample(
-		res.texture_ao_smooth2,
-		res.texture_lineardepth_downsize2,
-		res.texture_lineardepth_downsize3,
-		&res.texture_ao_smooth3,
-		&res.texture_ao_hq3,
-		&res.texture_ao_merged2
-	);
-
-	blur_and_upsample(
-		res.texture_ao_smooth1,
-		res.texture_lineardepth_downsize1,
-		res.texture_lineardepth_downsize2,
-		&res.texture_ao_smooth2,
-		&res.texture_ao_hq2,
-		&res.texture_ao_merged1
-	);
+	// Upsample chain from the coarsest computed level down. With depth = 4 this issues exactly the
+	// stock four calls (smooth3 <- merged4/hq4, smooth2 <- smooth3/hq3, smooth1 <- smooth2/hq2,
+	// output <- smooth1/hq1); a shallower depth starts on that level's own interleaved result.
+	for (uint32_t lv = depth; lv >= 2; --lv)
+	{
+		blur_and_upsample(
+			*lvSmooth[lv - 2],
+			*lvDownsize[lv - 2],
+			*lvDownsize[lv - 1],
+			lv == depth ? lvMerged[lv - 1] : lvSmooth[lv - 1],
+			lvHQ[lv - 1],
+			lvMerged[lv - 2]
+		);
+	}
 
 	blur_and_upsample(
 		output,
 		lineardepth,
 		res.texture_lineardepth_downsize1,
-		&res.texture_ao_smooth1,
+		depth == 1 ? &res.texture_ao_merged1 : &res.texture_ao_smooth1,
 		&res.texture_ao_hq1,
 		nullptr
 	);

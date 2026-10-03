@@ -1216,6 +1216,28 @@ namespace wi::scene
 		mutable bool wetmap_cleared = false;
 		bool mesh_blend_required = false;
 
+		// MODIFY (socrep 2026-10-04): LOD DISSOLVE — complementary screen-door crossfade.
+		// Two objects that are two LOD levels of the same thing carry the SAME lod_dissolve value
+		// in (0,1): the OUTGOING one keeps the pixels where the dither pattern >= value, the
+		// INCOMING one (lod_dissolve_incoming = true) keeps exactly the rest, so no pixel is ever
+		// empty and none is drawn twice. 0 = off. Written by the game; Scene::Update latches it
+		// into lod_dissolve_latched together with the renderable flags the visibility pass reads,
+		// so the pair always switches on the same frame. Non-serialized.
+		float lod_dissolve = 0;
+		bool lod_dissolve_incoming = false;
+		float lod_dissolve_latched = 0;
+		bool lod_dissolve_incoming_latched = false;
+		// Same idea for the mesh's OWN LOD subsets (MeshComponent::subsets_per_lod > 0): progress
+		// [0,1) of the switch from `lod` to `lod+1` inside Scene::lod_crossfade_window. Written by
+		// Scene::Update; DrawScene adds the lod+1 batch itself. Non-serialized.
+		float lod_crossfade = 0;
+
+		// Sort-key bits (unused top byte of sort_bits) that keep dissolving instances in their own
+		// instanced batches — a dithered instance forces the alpha-tested PSO on its whole batch.
+		static constexpr uint32_t SORTBIT_LOD_DISSOLVE_OUT = 1u << 30;
+		static constexpr uint32_t SORTBIT_LOD_DISSOLVE_IN = 1u << 31;
+		static constexpr uint32_t SORTBIT_LOD_DISSOLVE_MASK = SORTBIT_LOD_DISSOLVE_OUT | SORTBIT_LOD_DISSOLVE_IN;
+
 		// these will only be valid for a single frame:
 		uint32_t mesh_index = ~0u;
 		uint32_t sort_bits = 0;

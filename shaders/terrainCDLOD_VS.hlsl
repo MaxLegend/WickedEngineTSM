@@ -1,5 +1,6 @@
 #include "globals.hlsli"
 #include "shaderInterop_CDLODTerrain.h"
+#include "cdlodMorphHF.hlsli"
 
 // Explicit bindings — this is a fully custom VS, not going through objectHF
 StructuredBuffer<CDLODNodeData> g_nodeBuffer : register(t0);
@@ -32,14 +33,6 @@ float SampleHeight(float2 worldXZ)
     return lerp(heightMin, heightMax, h);
 }
 
-// CDLOD morph: snap odd-index grid vertices toward even neighbours
-float2 MorphVertex(float2 gridUV, float2 worldXZ, float nodeSize, float morphK)
-{
-    float2 gridDim  = float2(CDLOD_GRID_DIM, CDLOD_GRID_DIM);
-    float2 fracPart = frac(gridUV * gridDim * 0.5) * 2.0 / gridDim;
-    return worldXZ - fracPart * nodeSize * morphK;
-}
-
 // Get LOD range for a given level from packed float4s
 float GetLodRange(uint lod)
 {
@@ -63,21 +56,17 @@ PixelInput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
   uint col = vertexID % (CDLOD_GRID_DIM + 1);
     uint row = vertexID / (CDLOD_GRID_DIM + 1);
 
-    float2 gridUV = float2(col, row) / float2(CDLOD_GRID_DIM, CDLOD_GRID_DIM);
-
-    // World XZ before morph
-    float2 worldXZ = node.worldOffset + gridUV * node.nodeSize;
+    // Grid vertex before morph (a fallback quadrant is already collapsed onto its parent's grid)
+    CDLODGridVertex gv = CDLODBaseVertex(node, col, row);
 
     // Compute morph factor from 3D distance
-    float approxY = SampleHeight(worldXZ);
+    float approxY = SampleHeight(gv.worldXZ);
     float3 camPos = GetCamera().position;
-    float  dist   = distance(camPos, float3(worldXZ.x, approxY, worldXZ.y));
-    float  morphK = smoothstep(0.0, 1.0,
-                    saturate((dist - node.morphStart) /
-                    max(node.morphEnd - node.morphStart, 0.001)));
+    float  dist   = distance(camPos, float3(gv.worldXZ.x, approxY, gv.worldXZ.y));
+    float  morphK = CDLODMorphK(node, dist);
 
     // Apply morph to XZ
-    float2 morphedXZ = MorphVertex(gridUV, worldXZ, node.nodeSize, morphK);
+    float2 morphedXZ = CDLODMorphedXZ(gv, morphK);
    float2 terrainMax = terrainWorldMin + float2(terrainWorldSizeX, terrainWorldSizeZ);
     if (any(morphedXZ < terrainWorldMin) || any(morphedXZ > terrainMax))
     {
@@ -97,7 +86,8 @@ float worldY = SampleHeight(morphedXZ);
     // xzScale (1 hmap px in world units) is too fine for coarse LOD nodes →
     // adjacent vertices get near-identical normals → triangular terminator facets.
     // Clamp to xzScale min so fine LODs don't oversample.
-    float s = max(xzScale, node.nodeSize / float(CDLOD_GRID_DIM));
+    // gv.size, not node.nodeSize: a fallback quadrant's triangles are its PARENT's cells.
+    float s = max(xzScale, gv.size / float(CDLOD_GRID_DIM));
     float hL = SampleHeight(morphedXZ + float2(-s, 0));
     float hR = SampleHeight(morphedXZ + float2( s, 0));
     float hD = SampleHeight(morphedXZ + float2(0, -s));

@@ -339,6 +339,13 @@ namespace wi::scene
 		float wetmap_fadeout_time = 0;
 		bool IsWetmapProcessingRequired() const;
 
+		// MODIFY (socrep 2026-10-04): smooth switch between the mesh's own LOD subsets.
+		// Fraction (0..1) of one LOD step, in log2(screen size) units, over which LOD N dissolves
+		// into LOD N+1 instead of popping: ObjectComponent::lod_crossfade is the progress inside
+		// that window, and DrawScene then draws both levels with complementary dither patterns.
+		// 0 = off (stock behaviour). Runtime only, not serialized.
+		float lod_crossfade_window = 0;
+
 		void StartBuildTopDownHierarchy();
 		void WaitBuildTopDownHierarchy() const;
 		void RefreshHierarchyTopdownFromParent(wi::ecs::Entity entity);
@@ -620,7 +627,9 @@ namespace wi::scene
 		XMFLOAT3 GetOceanPosAt(const XMFLOAT3& worldPosition) const;
 
 		// Computes the LOD for an object AABB for a given view projection matrix
-		uint32_t ComputeObjectLODForView(const ObjectComponent& object, const wi::primitive::AABB& aabb, const MeshComponent& mesh, const XMMATRIX& ViewProjection) const;
+		//	MODIFY (socrep): out_crossfade (optional) receives the progress [0,1) of the switch to lod+1
+		//	inside lod_crossfade_window (0 when the window is off or lod is already the last level)
+		uint32_t ComputeObjectLODForView(const ObjectComponent& object, const wi::primitive::AABB& aabb, const MeshComponent& mesh, const XMMATRIX& ViewProjection, float* out_crossfade = nullptr) const;
 
 		// If somehow NANs happened in TransformComponents, this will clear them up and rename them with _nanfix postfix to help filtering them
 		void FixupNans();

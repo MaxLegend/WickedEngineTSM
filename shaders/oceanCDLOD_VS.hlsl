@@ -11,13 +11,7 @@
 // Explicit bindings
 StructuredBuffer<CDLODNodeData> g_nodeBuffer : register(t0);
 
-// CDLOD morph: snap odd-index grid vertices toward even neighbours
-float2 MorphVertex(float2 gridUV, float2 worldXZ, float nodeSize, float morphK)
-{
-    float2 gridDim  = float2(CDLOD_GRID_DIM, CDLOD_GRID_DIM);
-    float2 fracPart = frac(gridUV * gridDim * 0.5) * 2.0 / gridDim;
-    return worldXZ - fracPart * nodeSize * morphK;
-}
+#include "cdlodMorphHF.hlsli" // shared morph incl. fallback-quadrant two-stage morph
 
 // Get LOD range for a given level from packed float4s
 float GetLodRange(uint lod)
@@ -42,10 +36,9 @@ OceanPixelInput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceI
     uint col = vertexID % (CDLOD_GRID_DIM + 1);
     uint row = vertexID / (CDLOD_GRID_DIM + 1);
 
-    float2 gridUV = float2(col, row) / float2(CDLOD_GRID_DIM, CDLOD_GRID_DIM);
-
-    // World XZ before morph
-    float2 worldXZ = node.worldOffset + gridUV * node.nodeSize;
+    // World XZ before morph (a fallback quadrant is already collapsed onto its parent's grid)
+    CDLODGridVertex gv = CDLODBaseVertex(node, col, row);
+    float2 worldXZ = gv.worldXZ;
 
     // Compute morph factor from 3D distance (Y = oceanLevelY for flat ocean)
     float3 camPos = GetCamera().position;
@@ -70,12 +63,10 @@ OceanPixelInput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceI
         dist = max(dist, shoreM * oceanShoreLodScale);
     }
 
-    float  morphK = smoothstep(0.0, 1.0,
-                    saturate((dist - node.morphStart) /
-                    max(node.morphEnd - node.morphStart, 0.001)));
+    float  morphK = CDLODMorphK(node, dist);
 
     // Apply morph to XZ
-    float2 morphedXZ = MorphVertex(gridUV, worldXZ, node.nodeSize, morphK);
+    float2 morphedXZ = CDLODMorphedXZ(gv, morphK);
 
     // Clamp to ocean coverage bounds
     float2 oceanMax = oceanWorldMin + float2(oceanWorldSizeX, oceanWorldSizeZ);

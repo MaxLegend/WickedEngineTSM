@@ -1514,6 +1514,12 @@ namespace wi::renderer
 	// cascade cameras/matrices in between. See DrawShadowmaps() / UpdatePerFrameData() in wiRenderer.cpp.
 	void SetShadowUpdateInterval(uint32_t frames);
 	uint32_t GetShadowUpdateInterval();
+	// MODIFY (socrep): MSAO hierarchy depth = how many of its 4 resolution levels are computed and
+	// merged (MiniEngine's "HierarchyDepth"). Every level samples a 5-texel radius at its OWN
+	// resolution (1/2, 1/4, 1/8, 1/16 of the screen), so the coarsest level decides the screen-space
+	// reach of the darkening: 4 (stock) ~ 80 px on screen, 2 ~ 20 px. Clamped to 1..4.
+	void SetMSAOHierarchyDepth(uint32_t levels);
+	uint32_t GetMSAOHierarchyDepth();
 	// MODIFY (socrep): force the NEXT frame to be a shadow update frame regardless of the interval
 	// above. Needed when the shadow-casting directional light itself changes identity — the game
 	// hands the cascades from the sun to the moon at dusk and back at dawn (GameState::UpdateKeyLight).

@@ -921,6 +921,15 @@ struct alignas(16) ShaderMeshInstance
 	inline half4 GetRimHighlight() { return unpack_half4(rimHighlight); }
 #endif // __cplusplus
 };
+// MODIFY (socrep 2026-10-04): bit layout
+//	[0..21]  instance index (4M instances; was 24 bits)
+//	[22]     LOD DISSOLVE mode: bits 28..31 hold the dissolve step instead of the plain dither
+//	[23]     dissolve side: 1 = incoming level (keeps the complement of the outgoing pattern)
+//	[24..27] camera index
+//	[28..31] plain dither 0..15 (/15), or dissolve step 1..15 (/16) when bit 22 is set
+static const uint MESH_INSTANCE_POINTER_INDEX_MASK = 0x3FFFFF;
+static const uint MESH_INSTANCE_POINTER_LOD_DISSOLVE = 1u << 22u;
+static const uint MESH_INSTANCE_POINTER_LOD_INCOMING = 1u << 23u;
 struct ShaderMeshInstancePointer
 {
 	uint data;
@@ -932,15 +941,25 @@ struct ShaderMeshInstancePointer
 	void Create(uint _instanceIndex, uint camera_index = 0, float dither = 0)
 	{
 		data = 0;
-		data |= _instanceIndex & 0xFFFFFF;
+		data |= _instanceIndex & MESH_INSTANCE_POINTER_INDEX_MASK;
 		data |= (camera_index & 0xF) << 24u;
 		data |= (uint(dither * 15.0f) & 0xF) << 28u;
+	}
+	// step: 1..15 = dissolve progress step/16 (0 and 16 are not dissolves: the caller draws one level only)
+	void CreateLODDissolve(uint _instanceIndex, uint camera_index, uint step, bool incoming)
+	{
+		data = 0;
+		data |= _instanceIndex & MESH_INSTANCE_POINTER_INDEX_MASK;
+		data |= MESH_INSTANCE_POINTER_LOD_DISSOLVE;
+		data |= incoming ? MESH_INSTANCE_POINTER_LOD_INCOMING : 0u;
+		data |= (camera_index & 0xF) << 24u;
+		data |= (step & 0xF) << 28u;
 	}
 
 #ifndef __cplusplus
 	uint GetInstanceIndex()
 	{
-		return data & 0xFFFFFF;
+		return data & MESH_INSTANCE_POINTER_INDEX_MASK;
 	}
 	uint GetCameraIndex()
 	{
@@ -948,7 +967,17 @@ struct ShaderMeshInstancePointer
 	}
 	half GetDither()
 	{
+		if (data & MESH_INSTANCE_POINTER_LOD_DISSOLVE)
+			return 0;
 		return half((data >> 28u) & 0xF) / 15.0;
+	}
+	// > 0: outgoing level, keep pixels whose dither >= value; < 0: incoming level, keep dither < -value; 0: none
+	half GetLODDissolve()
+	{
+		if ((data & MESH_INSTANCE_POINTER_LOD_DISSOLVE) == 0)
+			return 0;
+		const half value = half((data >> 28u) & 0xF) / 16.0;
+		return (data & MESH_INSTANCE_POINTER_LOD_INCOMING) ? -value : value;
 	}
 #endif // __cplusplus
 };

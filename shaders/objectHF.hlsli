@@ -365,6 +365,13 @@ struct PixelInput
 		pointer.data = poi;
 		return pointer.GetDither();
 	}
+	// MODIFY (socrep): signed LOD dissolve value, see ShaderMeshInstancePointer::GetLODDissolve
+	inline half GetLODDissolve()
+	{
+		ShaderMeshInstancePointer pointer;
+		pointer.data = poi;
+		return pointer.GetLODDissolve();
+	}
 #endif // OBJECTSHADER_USE_DITHERING
 
 #ifdef OBJECTSHADER_USE_CAMERAINDEX
@@ -1234,6 +1241,31 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 #ifndef ENVMAPRENDERING
 #ifdef OBJECTSHADER_USE_DITHERING
 	dithering = input.GetDither();
+
+	// MODIFY (socrep 2026-10-04): LOD DISSOLVE. Both levels of a dissolving pair evaluate the SAME
+	// screen-space pattern (Bayer 8x8, shifted per frame under TAA so the accumulation reads as a
+	// smooth blend): the outgoing level keeps pattern >= v, the incoming one keeps pattern < v.
+	// The two sets are exact complements, so the switch never opens a hole and never draws a pixel
+	// twice (no z-fighting between the coplanar walls of two LODs). Independent of the TAA/MSAA
+	// branch inside AlphaToCoverage, which is why it is resolved here rather than via `dithering`.
+	{
+		const half lodDissolve = input.GetLODDissolve();
+		[branch]
+		if (lodDissolve != 0)
+		{
+			min16uint2 lodDissolvePixel = (min16uint2)input.pos.xy;
+			if (GetFrame().options & OPTION_BIT_TEMPORALAA_ENABLED)
+			{
+				lodDissolvePixel += GetTemporalAASampleRotation();
+			}
+			const half lodDissolvePattern = dither(lodDissolvePixel);
+			const bool lodDissolveKeep = lodDissolve > 0 ? (lodDissolvePattern >= lodDissolve) : (lodDissolvePattern < -lodDissolve);
+			if (!lodDissolveKeep)
+			{
+				color.a = 0; // AlphaToCoverage then returns an empty coverage mask in every branch
+			}
+		}
+	}
 #endif // OBJECTSHADER_USE_DITHERING
 #endif // DISABLE_ALPHATEST
 #endif // TRANSPARENT

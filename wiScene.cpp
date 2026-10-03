@@ -4703,6 +4703,11 @@ namespace wi::scene
 			object.SetRequestPlanarReflection(false);
 			object.fadeDistance = object.draw_distance;
 			object.mesh_blend_required = false;
+			// MODIFY (socrep): latch the game's LOD dissolve here, next to the renderable flag the
+			// visibility pass reads, so both halves of a dissolving pair change on the same frame.
+			object.lod_dissolve_latched = object.lod_dissolve;
+			object.lod_dissolve_incoming_latched = object.lod_dissolve_incoming;
+			object.lod_crossfade = 0;
 
 			// MODIFY (socrep perf): ONE hash probe per table instead of Contains() + GetIndex() /
 			// Contains() + GetComponent() (the transforms table is the size of the scene: a cache miss).
@@ -4778,7 +4783,7 @@ namespace wi::scene
 				// LOD select:
 				if (mesh.subsets_per_lod > 0)
 				{
-					object.lod = ComputeObjectLODForView(object, aabb, mesh, lodViewProjection);
+					object.lod = ComputeObjectLODForView(object, aabb, mesh, lodViewProjection, &object.lod_crossfade);
 				}
 
 				union SortBits
@@ -4838,6 +4843,11 @@ namespace wi::scene
 				}
 
 				object.sort_bits = sort_bits.value;
+				// MODIFY (socrep): a dissolving instance gets its own instanced batch (see SORTBIT_*).
+				if (object.lod_dissolve_latched > 0)
+				{
+					object.sort_bits |= object.lod_dissolve_incoming_latched ? ObjectComponent::SORTBIT_LOD_DISSOLVE_IN : ObjectComponent::SORTBIT_LOD_DISSOLVE_OUT;
+				}
 
 				//// Correction matrix for mesh normals with non-uniform object scaling:
 				//XMMATRIX worldMatrixInverseTranspose = XMMatrixTranspose(XMMatrixInverse(nullptr, W));
@@ -9057,7 +9067,7 @@ namespace wi::scene
 		return ocean.GetDisplacedPosition(worldPosition);
 	}
 
-	uint32_t Scene::ComputeObjectLODForView(const ObjectComponent& object, const AABB& aabb, const MeshComponent& mesh, const XMMATRIX& ViewProjection) const
+	uint32_t Scene::ComputeObjectLODForView(const ObjectComponent& object, const AABB& aabb, const MeshComponent& mesh, const XMMATRIX& ViewProjection, float* out_crossfade) const
 	{
 		XMFLOAT4 rect = aabb.ProjectToScreen(ViewProjection);
 		float width = rect.z - rect.x;
@@ -9065,7 +9075,22 @@ namespace wi::scene
 		float maxdim = std::max(width, height);
 		float lod_max = float(mesh.GetLODCount() - 1);
 		float lod = clamp(std::log2(1.0f / maxdim) + object.lod_bias, 0.0f, lod_max);
-		return uint32_t(lod);
+		const uint32_t lod_index = uint32_t(lod);
+		if (out_crossfade != nullptr)
+		{
+			// MODIFY (socrep): the integer LOD is floor(lod); its fractional part is how far the object
+			// already is towards the next one. The last `window` of every step becomes the crossfade,
+			// so at frac -> 1 the outgoing level is fully dissolved exactly when floor() ticks over.
+			float crossfade = 0;
+			const float window = lod_crossfade_window;
+			if (window > 0 && float(lod_index) < lod_max)
+			{
+				const float frac = lod - float(lod_index);
+				crossfade = saturate((frac - (1.0f - window)) / window);
+			}
+			*out_crossfade = crossfade;
+		}
+		return lod_index;
 	}
 
 	bool Scene::IsWetmapProcessingRequired() const

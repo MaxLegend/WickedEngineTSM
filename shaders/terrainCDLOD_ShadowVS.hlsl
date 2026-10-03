@@ -1,5 +1,6 @@
 #include "globals.hlsli"
 #include "shaderInterop_CDLODTerrain.h"
+#include "cdlodMorphHF.hlsli"
 
 // Depth-only VS for casting the CDLOD terrain into the directional shadow cascades.
 // The terrain is rendered fully outside the ECS, so the engine's RenderMeshes never
@@ -29,13 +30,6 @@ float SampleHeight(float2 worldXZ)
     return lerp(heightMin, heightMax, g_heightmap.SampleLevel(sampler_linear_clamp, uv, 0));
 }
 
-float2 MorphVertex(float2 gridUV, float2 worldXZ, float nodeSize, float morphK)
-{
-    float2 gridDim  = float2(CDLOD_GRID_DIM, CDLOD_GRID_DIM);
-    float2 fracPart = frac(gridUV * gridDim * 0.5) * 2.0 / gridDim;
-    return worldXZ - fracPart * nodeSize * morphK;
-}
-
 float4 main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) : SV_POSITION
 {
     CDLODNodeData node = g_nodeBuffer[instanceID];
@@ -43,18 +37,15 @@ float4 main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) : SV_P
     uint col = vertexID % (CDLOD_GRID_DIM + 1);
     uint row = vertexID / (CDLOD_GRID_DIM + 1);
 
-    float2 gridUV  = float2(col, row) / float2(CDLOD_GRID_DIM, CDLOD_GRID_DIM);
-    float2 worldXZ = node.worldOffset + gridUV * node.nodeSize;
+    CDLODGridVertex gv = CDLODBaseVertex(node, col, row);
 
     // Morph by MAIN-camera distance (GetCamera().position is the main eye here) so the
     // shadow caster LOD matches the rendered terrain exactly.
-    float  approxY = SampleHeight(worldXZ);
-    float  dist    = distance(GetCamera().position, float3(worldXZ.x, approxY, worldXZ.y));
-    float  morphK  = smoothstep(0.0, 1.0,
-                     saturate((dist - node.morphStart) /
-                     max(node.morphEnd - node.morphStart, 0.001)));
+    float  approxY = SampleHeight(gv.worldXZ);
+    float  dist    = distance(GetCamera().position, float3(gv.worldXZ.x, approxY, gv.worldXZ.y));
+    float  morphK  = CDLODMorphK(node, dist);
 
-    float2 morphedXZ = MorphVertex(gridUV, worldXZ, node.nodeSize, morphK);
+    float2 morphedXZ = CDLODMorphedXZ(gv, morphK);
     float  worldY    = SampleHeight(morphedXZ);
     float3 finalPos = float3(morphedXZ.x, worldY, morphedXZ.y);
 

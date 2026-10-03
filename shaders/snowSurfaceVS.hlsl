@@ -17,6 +17,7 @@
 
 #include "globals.hlsli"
 #include "snowSurfaceHF.hlsli"
+#include "cdlodMorphHF.hlsli"
 
 // Explicit bindings — fully custom pass, does NOT go through objectHF. Same slots the terrain
 // VS uses, filled by SurfaceTerrain::BindSnowLayerResources.
@@ -32,14 +33,6 @@ float SnowSampleHeight(float2 worldXZ)
     return lerp(heightMin, heightMax, h);
 }
 
-// CDLOD morph: snap odd-index grid vertices toward even neighbours (copy of terrainCDLOD_VS)
-float2 SnowMorphVertex(float2 gridUV, float2 worldXZ, float nodeSize, float morphK)
-{
-    float2 gridDim  = float2(CDLOD_GRID_DIM, CDLOD_GRID_DIM);
-    float2 fracPart = frac(gridUV * gridDim * 0.5) * 2.0 / gridDim;
-    return worldXZ - fracPart * nodeSize * morphK;
-}
-
 SnowPSInput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 {
     SnowPSInput output = (SnowPSInput)0;
@@ -49,19 +42,17 @@ SnowPSInput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
     uint col = vertexID % (CDLOD_GRID_DIM + 1);
     uint row = vertexID / (CDLOD_GRID_DIM + 1);
 
-    float2 gridUV  = float2(col, row) / float2(CDLOD_GRID_DIM, CDLOD_GRID_DIM);
-    float2 worldXZ = node.worldOffset + gridUV * node.nodeSize;
+    // Shared with terrainCDLOD_VS (cdlodMorphHF.hlsli), incl. the fallback-quadrant two-stage morph.
+    CDLODGridVertex gv = CDLODBaseVertex(node, col, row);
 
     // Morph factor from 3D distance — same formula as the terrain, so the two meshes morph
     // together and the snow offset stays constant instead of breathing.
-    float  approxY = SnowSampleHeight(worldXZ);
+    float  approxY = SnowSampleHeight(gv.worldXZ);
     float3 camPos  = GetCamera().position;
-    float  dist    = distance(camPos, float3(worldXZ.x, approxY, worldXZ.y));
-    float  morphK  = smoothstep(0.0, 1.0,
-                     saturate((dist - node.morphStart) /
-                     max(node.morphEnd - node.morphStart, 0.001)));
+    float  dist    = distance(camPos, float3(gv.worldXZ.x, approxY, gv.worldXZ.y));
+    float  morphK  = CDLODMorphK(node, dist);
 
-    float2 morphedXZ  = SnowMorphVertex(gridUV, worldXZ, node.nodeSize, morphK);
+    float2 morphedXZ  = CDLODMorphedXZ(gv, morphK);
     float2 terrainMax = terrainWorldMin + float2(terrainWorldSizeX, terrainWorldSizeZ);
     if (any(morphedXZ < terrainWorldMin) || any(morphedXZ > terrainMax))
     {
@@ -75,7 +66,7 @@ SnowPSInput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 
     // Normal via finite differences — fixed step tied to the node's cell size, exactly as the
     // terrain does it, so lighting matches across LOD seams.
-    float s  = max(xzScale, node.nodeSize / float(CDLOD_GRID_DIM));
+    float s  = max(xzScale, gv.size / float(CDLOD_GRID_DIM));
     float hL = SnowSampleHeight(morphedXZ + float2(-s, 0));
     float hR = SnowSampleHeight(morphedXZ + float2( s, 0));
     float hD = SnowSampleHeight(morphedXZ + float2(0, -s));
