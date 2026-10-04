@@ -29,7 +29,11 @@ CBUFFER(CDLODOceanCB, CBSLOT_RENDERER_OCEAN_SURFACE)
     // MID wave tier (WaterWaveTiers, waterWavesHF.hlsli): octave count of the coarse chain that
     // runs between oceanWaveFadeFootprint and oceanWaveMidFootprint. Takes a former pad slot.
     int    oceanWaveMidIterations;
-    float  _terrainPad1;
+    // NEAR-FIELD ANTI-TILING (socrep 2026-10-04, former _terrainPad1): how much of the DISTORTING
+    // anti-tiling (domain warp + dual chain) the near wave tier keeps. 0 = none — the detailed
+    // close-up waves keep their real shape; the warp ramps in only as the near tier fades out.
+    // 1 = legacy (warp + dual chain everywhere).
+    float  oceanNearAntiTiling;
 
     // --- Visual params ---
     float4 oceanWaterColor;
@@ -127,7 +131,11 @@ CBUFFER(CDLODOceanCB, CBSLOT_RENDERER_OCEAN_SURFACE)
     int    oceanSketchMode;
     float  oceanSketchExposure;
     uint   oceanSketchTonemap;
-    float  oceanSketchPad;
+    // FAR SHORE SOFTENING (socrep 2026-10-04, former oceanSketchPad — not a sketch field): the
+    // final waterline alpha ramp widens to this many SCREEN PIXELS once the wave detail is no
+    // longer resolved (footprint-driven), so a coast seen from afar is a soft shelf gradient
+    // instead of a 2-3 px cut line. 0 = off (legacy fixed ~2.5 px band).
+    float  oceanShoreFarSoftPx;
 
     // --- SHORE-AWARE GEOMETRY LOD (socrep 2026-09-19, SurfaceTerrain::RebuildOceanShoreField) --
     // The sea plane only has geometric CONTRAST where it meets land: the shore wave train, the
@@ -171,7 +179,7 @@ struct CDLODOceanCB_Data
     float     terrainYMin;
     float     terrainYRange;
     int32_t   oceanWaveMidIterations;
-    float     _terrainPad1;
+    float     oceanNearAntiTiling;
 
     XMFLOAT4 oceanWaterColor;
     XMFLOAT4 oceanDeepWaterColor;
@@ -238,7 +246,7 @@ struct CDLODOceanCB_Data
     int32_t   oceanSketchMode;
     float     oceanSketchExposure;
     uint32_t  oceanSketchTonemap;
-    float     oceanSketchPad;
+    float     oceanShoreFarSoftPx;
 
     int32_t   oceanShoreDistTexIndex;
     float     oceanShoreLodScale;

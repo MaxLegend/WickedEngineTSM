@@ -75,7 +75,39 @@ WaterWaveParams OceanWaveParams(float pixelWorld, float2 warpOffset, float nearW
     p.midIterations = clamp((oceanWaveMidIterations > 0) ? oceanWaveMidIterations : SEA_MID_ITER,
                             1, p.iterations);
     p.nearWeight = nearWeight;
+    // Dual chain is near-tier only, so this one factor decides whether it exists at all.
+    p.nearDistort = saturate(oceanNearAntiTiling);
     return p;
+}
+
+// ─── Specular anti-aliasing (socrep 2026-10-04) ───────────────────────────────
+// The sun glint is pow(dot(R, L), sPow >= 256): an R-lobe ~3.6 deg wide. A wave normal that changes
+// faster than that between two pixels makes each pixel either hit the lobe or miss it, every frame
+// anew as the waves scroll — single-pixel flashes all over the sea. And where the wave LOD flattens
+// the normal the slopes are simply gone, so the far sea had one sharp mirror spot of the sun.
+// Both are fixed the same way: the slope variance the pixel cannot show is moved INTO the lobe
+// (Toksvig / Kaplanyan-Hoffman). For a Phong R-lobe, pow(cos 2θ, n) ≈ exp(-2nθ²), i.e. a Gaussian
+// in normal tilt with variance 1/(4n), so  n_eff = 1 / (1/n + 4·σ²).
+// Variance from screen derivatives of N — clamped so a silhouette spike cannot blank the glint.
+// Scale 1.0 = Kaplanyan's 0.25·(|dN/dx|²+|dN/dy|²) per axis (pass 1 had 2.0: double-counted,
+// every near sparkle was smeared 2x wider and 2x dimmer than needed).
+static const float OCEAN_SPEC_AA_SCALE = 1.0;
+static const float OCEAN_SPEC_AA_MAX   = 0.03;
+// Slope variance of the octaves the wave LOD has dropped, reached at the flat-mirror footprint
+// (σ ≈ 0.1). This is what turns the far sun into a glitter PATH instead of a pin-point that
+// jumps between pixels. Pass 1 had 0.02 (far exponent ~12) — a patch so wide it read as no glint.
+static const float OCEAN_UNRESOLVED_SLOPE_VAR = 0.01;
+// Fresnel floor of the glint. The averaged normal gives F ≈ 0.02 looking down, but the glint is
+// made by sub-pixel facets tilted toward the sun; this stands in for them (and is the knob that
+// keeps a noon glint seen from above readable).
+static const float OCEAN_GLINT_FRESNEL_FLOOR = 0.05;
+// Footprint (m/px) where the finest octave is still fully resolved — the log ramp of lost
+// variance starts here.
+static const float OCEAN_RESOLVED_FOOTPRINT = 0.01;
+
+float OceanEffectiveSpecPower(float basePow, float slopeVar)
+{
+    return 1.0 / (1.0 / max(basePow, 1.0) + 4.0 * slopeVar);
 }
 
 // ─── Underwater terrain ripple (adapted from Ajarus water shader) ─────────────
@@ -141,7 +173,9 @@ float3 seaGetColor(
     float2 pixelPos,
     float  dist,
     float3 ambient,     // OceanAmbientFactor(N) * sceneAO, computed by the caller
-    float  sceneAO)     // camera AO buffer at this pixel (1 = unoccluded)
+    float  sceneAO,     // camera AO buffer at this pixel (1 = unoccluded)
+    float  specSlopeVar, // unresolved + sub-pixel slope variance (specular AA), from main
+    out float glintLum)  // luminance of the sun+moon glint, for the alpha floor in main
 {
     // PHYSICAL Schlick Fresnel for an air/water interface (F0 = 0.02).
     //
@@ -158,7 +192,10 @@ float3 seaGetColor(
     float3 R = reflect(-V, N);
 
     // --- Sky / probe: the fallback, and the only source for rays that leave the screen ---
-    float3 reflected = GetDynamicSkyColor(R, true, false, false);
+    // Sun disc OFF (socrep 2026-10-04): the sun is the analytic, anti-aliased specular lobe at the
+    // end of this function. The disc is a ~0.5 deg HDR spot and on a wavy normal a pixel either
+    // hits it or not — the per-pixel flashes that read as the glint "flickering by itself".
+    float3 reflected = GetDynamicSkyColor(R, false, false, false);
     [branch]
     if (GetScene().globalprobe >= 0)
     {
@@ -249,20 +286,40 @@ float3 seaGetColor(
     float atten = max(1.0 - dist * dist * 0.000004, 0.0);
     color += seaWater * (worldPos.y - oceanLevelY) * 0.05 * atten;
 
-    // Specular — tight Blinn-Phong, fades at distance to prevent aliased shimmer.
+    // Specular — tight Phong R-lobe, ANTI-ALIASED (socrep 2026-10-04): the exponent is widened by
+    // the slope variance the pixel cannot resolve (OceanEffectiveSpecPower), and the normalisation
+    // follows the widened exponent, so the glint keeps its energy and spreads into a stable patch
+    // instead of flashing pixels. That is also why the old distance fade
+    // exp(-(dist-300)*0.0008) is gone: it existed only to hide the aliasing, and it erased the
+    // far glitter path along with it.
     // Scaled by oceanSpecularStrength, NOT oceanReflectionStrength: the latter is now the
     // physical Fresnel multiplier and sits at 1.0, which would have made the sun glitter 40 %
     // brighter as a side effect of fixing the reflections.
-    float sPow = max(oceanSpecularPower * 8.0, 256.0);
-    float sNrm = (sPow + 8.0) / (SEA_PI * 8.0);
-    float specDistFade = exp(-max(dist - 300.0, 0.0) * 0.0008);
-    color += saturate(sunColor)  * pow(max(dot(R, sunDir),  0.0), sPow) * sNrm * 0.22
-             * shadowTerm * oceanSpecularStrength * specDistFade;
+    //
+    // HDR GLINT (socrep 2026-10-04, pass 2 — "the glint vanished"). The term used to be
+    // saturate(sunColor) * (n+8)/(8π) * 0.22: the sun's colour CLAMPED to 1 although
+    // GetSunColor() carries the light intensity (~3 at noon), times a Blinn-Phong normalisation on
+    // an R-lobe (4x too small). That was tolerable only because the sky's own sun disc (HDR,
+    // thousands) sat on top of it — and pass 1 removed that disc, so what was left was a dim
+    // smudge. Now it is radiance-consistent: sun irradiance (HDR) x Phong R-lobe normalisation
+    // (n+2)/(2π) x Fresnel, with a floor standing in for the sub-pixel facets that face the
+    // sun more steeply than the averaged normal (OCEAN_GLINT_FRESNEL_FLOOR).
+    const float sPowBase = max(oceanSpecularPower * 8.0, 256.0);
+    const float glintF   = fresnel + OCEAN_GLINT_FRESNEL_FLOOR;
+    float sPow = OceanEffectiveSpecPower(sPowBase, specSlopeVar);
+    float sNrm = (sPow + 2.0) / (2.0 * SEA_PI);
+    const float3 sunGlint = sunColor * pow(max(dot(R, sunDir), 0.0), sPow) * sNrm * glintF
+                          * shadowTerm * oceanSpecularStrength;
 
-    float mPow = max(sPow * 0.15, 32.0);
-    float mNrm = (mPow + 8.0) / (SEA_PI * 8.0);
-    color += saturate(moonColor) * pow(max(dot(R, moonDir), 0.0), mPow) * mNrm * 0.05
-             * oceanSpecularStrength * 0.25 * specDistFade;
+    float mPow = OceanEffectiveSpecPower(max(sPowBase * 0.15, 32.0), specSlopeVar);
+    float mNrm = (mPow + 2.0) / (2.0 * SEA_PI);
+    const float3 moonGlint = moonColor * pow(max(dot(R, moonDir), 0.0), mPow) * mNrm * glintF
+                           * oceanSpecularStrength;
+
+    color += sunGlint + moonGlint;
+    // Glint is reflected at the INTERFACE — the caller floors the alpha with it so shallow,
+    // nearly transparent water still shows the sun.
+    glintLum = dot(sunGlint + moonGlint, float3(0.2126, 0.7152, 0.0722));
 
     return color;
 }
@@ -326,6 +383,7 @@ float4 main(OceanPixelInput input) : SV_TARGET
     // ── PLANNING SKETCH — same contract as waterSurfacePS ─────────────────────
     // Flat display-exact category colour, alpha = a screen-width shore ramp (the filter draws
     // the shoreline where this colour stops). Derivative in uniform flow, before the branch.
+    // Also reused by the far shore softening at the end of main (depth spanned by one pixel).
     const float sketchDepthPx = fwidth(pixelDepth);
     [branch]
     if (oceanSketchMode != 0)
@@ -386,7 +444,12 @@ float4 main(OceanPixelInput input) : SV_TARGET
     {
         // Warp is per-pixel but takes no derivatives, so it lives inside the gate — skipping the
         // chain must skip its inputs too, or the "cheap" tier still pays two noise taps.
-        const float2 waveWarp = WaterWaveWarp(input.worldPos.xz, oceanWaveWarpAmount,
+        // NEAR-FIELD: no distorting anti-tiling where the detailed waves are (socrep 2026-10-04).
+        // The warp bends and stretches the crests by up to oceanWaveWarpAmount metres; up close
+        // there is no repeat on screen to hide, only that distortion. It ramps in exactly as the
+        // near tier fades (nearWeight 1 -> 0), i.e. where the lattice starts to be readable.
+        const float warpGate = lerp(1.0 - waveTiers.nearWeight, 1.0, saturate(oceanNearAntiTiling));
+        const float2 waveWarp = WaterWaveWarp(input.worldPos.xz, oceanWaveWarpAmount * warpGate,
                                               oceanWaveWarpFrequency, pixelWorld);
         const WaterWaveParams waveParams = OceanWaveParams(pixelWorld, waveWarp, waveTiers.nearWeight);
         const float  seaEps = max(0.1, pixelWorld * 1.5);
@@ -394,6 +457,23 @@ float4 main(OceanPixelInput input) : SV_TARGET
         N       = normalize(lerp(float3(0.0, 1.0, 0.0), waveN, waveTiers.alive));
         waveH0 *= waveTiers.alive; // foam crest pulse must fade with the waves that drive it
     }
+
+    // ── Specular AA input (see OceanEffectiveSpecPower) ──────────────────────
+    // Uniform flow (derivatives): N is defined on every lane after the branch above.
+    // 1) sub-pixel: how much N changes across this pixel's quad;
+    // 2) unresolved: the slope variance of the octaves the LOD has already dropped — a log ramp
+    //    from OCEAN_RESOLVED_FOOTPRINT to the flat-mirror footprint (one octave dies per ~x3.8).
+    const float3 dNdx = ddx(N);
+    const float3 dNdy = ddy(N);
+    const float  nVarScreen = min(OCEAN_SPEC_AA_SCALE * 0.25 * (dot(dNdx, dNdx) + dot(dNdy, dNdy)),
+                                  OCEAN_SPEC_AA_MAX);
+    const float  flatFootprint = (oceanWaveFadeFootprint > 0.0)
+        ? 2.0 * max(oceanWaveMidFootprint, oceanWaveFadeFootprint) : 4.0;
+    const float  lostFrac = saturate(log2(pixelWorld / OCEAN_RESOLVED_FOOTPRINT)
+                                   / max(log2(flatFootprint / OCEAN_RESOLVED_FOOTPRINT), 0.5));
+    // Squared: the octaves that die first are the finest and carry the least slope variance
+    // (~0.84x the previous octave each), so the loss is back-loaded toward the mirror tier.
+    const float  specSlopeVar = nVarScreen + OCEAN_UNRESOLVED_SLOPE_VAR * lostFrac * lostFrac;
 
     // ── Shadow ────────────────────────────────────────────────────────────────
     float shadowTerm = 1.0;
@@ -498,12 +578,13 @@ float4 main(OceanPixelInput input) : SV_TARGET
     const float3 ambient = OceanAmbientFactor(N) * sceneAO;
 
     // ── Seascape shading everywhere ───────────────────────────────────────────
+    float  glintLum   = 0.0;
     float3 finalColor = seaGetColor(
         input.worldPos, N, V,
         sunDir, sunColor, moonDir, moonColor,
         shadowTerm, underwaterColor,
         input.pos.xy, dist,
-        ambient, sceneAO);
+        ambient, sceneAO, specSlopeVar, glintLum);
 
     // ── Alpha — Beer-Lambert extinction ───────────────────────────────────────
     // 1 - exp(-k*x): at x=0 → fully transparent; at x=maxDepth → ~0.97 opaque.
@@ -516,6 +597,8 @@ float4 main(OceanPixelInput input) : SV_TARGET
     // strongest — over shallow shelves and out toward the horizon, where opticalDepth is small
     // — and the Fresnel fix above would have stayed invisible there.
     alpha  = max(alpha, saturate(fresnelSchlick(saturate(dot(N, V)), 0.02) * oceanReflectionStrength));
+    // Same reasoning for the sun glint: it is interface reflection, so it is opaque too.
+    alpha  = max(alpha, saturate(glintLum));
 
     // Every FADE multiplies AFTER the floors above. They used to sit before the
     // max(pixelDepth*0.3) line, which meant the floor re-opened the very edges those fades
@@ -525,8 +608,33 @@ float4 main(OceanPixelInput input) : SV_TARGET
     alpha *= saturate(1.0 - (dist - GetCamera().z_far * 0.7) / (GetCamera().z_far * 0.3));
     alpha *= smoothstep(0.0, 0.05, input.uv.x) * smoothstep(1.0, 0.95, input.uv.x)
            * smoothstep(0.0, 0.05, input.uv.y) * smoothstep(1.0, 0.95, input.uv.y);
+    // ── TRUE SHORE DEPTH from the scene depth buffer (socrep 2026-10-04, pass 2) ─────────────
+    // pixelDepth comes from a 512x512 POINT-downsampled copy of the heightmap for the whole map, so
+    // near the coast it is off by metres, while the visible waterline is cut by the DEPTH TEST
+    // against the real terrain mesh. The fades below were therefore still at alpha 0.3..1 where
+    // the terrain actually pokes through — a hard edge no matter how wide the ramp. Here the
+    // opaque surface behind this pixel is reconstructed from texture_lineardepth (terrain
+    // included, see waterReflectionHF): along the same view ray, by similar triangles, it lies
+    // dist·sceneZ/waterZ from the camera, and its vertical distance below this (wave-displaced)
+    // water point is (that - dist)·V.y. It reaches exactly 0 at the rendered intersection, so a
+    // fade on min(pixelDepth, this) cannot leave a cut. Objects standing in the water (piers,
+    // pillars) get the same soft contact edge.
+    float shoreDepth = pixelDepth;
+    [branch]
+    if (GetCamera().texture_lineardepth_index >= 0 && V.y > 0.001)
+    {
+        const float sceneZ = texture_lineardepth.SampleLevel(sampler_point_clamp, screenUV, 0) * GetCamera().z_far;
+        const float waterZ = mul(GetCamera().view, float4(input.worldPos, 1.0)).z;
+        [branch]
+        if (sceneZ < GetCamera().z_far * 0.99 && waterZ > 1e-3)
+        {
+            const float sceneRay = dist * sceneZ / waterZ;
+            shoreDepth = min(shoreDepth, max(sceneRay - dist, 0.0) * V.y);
+        }
+    }
+
     // Smooth shore edge: fades alpha from 0 to 1 over SHORE_FADE_WIDTH metres
-    alpha *= smoothstep(0.0, SHORE_FADE_WIDTH, pixelDepth);
+    alpha *= smoothstep(0.0, SHORE_FADE_WIDTH, shoreDepth);
 
     // ── Shore foam — random patches at the ocean-terrain boundary ─────────────
     // PERF: distance-gated (oceanFoamFadeDistance) and the crest pulse reuses waveH0 from
@@ -541,7 +649,9 @@ float4 main(OceanPixelInput input) : SV_TARGET
     const float kFoamMinPixels = 2.5;
     const float foamThr = clamp(fwidth(pixelDepth) * kFoamMinPixels,
                                 oceanFoamThreshold, oceanFoamThreshold * 6.0);
-    float foamDepthFade = saturate(1.0 - pixelDepth / max(foamThr, 0.001));
+    // shoreDepth (scene depth buffer), not pixelDepth: the surf hugs the waterline that is
+    // actually rendered instead of the coarse depth map's idea of it.
+    float foamDepthFade = saturate(1.0 - shoreDepth / max(foamThr, 0.001));
     // Distance gate drops only the FBM detail now, not the foam: far shorelines keep a clean rim.
     const float foamDistFade = (oceanFoamFadeDistance > 0.0)
         ? 1.0 - smoothstep(oceanFoamFadeDistance * 0.75, oceanFoamFadeDistance, dist)
@@ -622,9 +732,34 @@ float4 main(OceanPixelInput input) : SV_TARGET
     // the foam band itself (foamThr carries the screen-width floor, so the fade stays a few
     // pixels wide on a steep coast or far away): the surf thins to nothing as the water does,
     // like a road's gravel shoulder dissolving into the ground.
+    //
+    // FAR SHORE SOFTENING (socrep 2026-10-04). The band above is ~2.5 px wide by construction, so a
+    // coast seen from afar is a cut line between sand and sea — real shelves fade over a visible
+    // stretch of shallow water. Once the wave detail is no longer resolved (from the end of the
+    // near wave tier to the flat-mirror footprint) the ramp widens to oceanShoreFarSoftPx SCREEN
+    // pixels: fwidth(pixelDepth) is the depth one pixel spans (VRS-corrected like pixelWorld), so
+    // N pixels of it is an N-pixel gradient at any distance and slope. Capped in DEPTH so a cliff
+    // stays a cliff, and broken by a ~70 m noise so the softened edge is ragged, not a blur.
+    // Pass 2: the ramp runs on shoreDepth (scene depth buffer) — on pixelDepth it never reached 0
+    // where the terrain mesh really cuts the water, which is why pass 1 changed nothing visible.
+    float shoreBand = (oceanShoreFadeScale > 0.0) ? foamThr * oceanShoreFadeScale : 0.0;
     [branch]
-    if (oceanShoreFadeScale > 0.0)
-        alpha *= smoothstep(0.0, max(foamThr * oceanShoreFadeScale, 0.01), pixelDepth);
+    if (oceanShoreFarSoftPx > 0.0)
+    {
+        const float kShoreFarMaxBand = 8.0; // metres of water depth
+        const float farRamp = smoothstep(2.0 * oceanWaveFadeFootprint, flatFootprint, pixelWorld);
+        [branch]
+        if (farRamp > 0.001)
+        {
+            const float depthPerPx = sketchDepthPx / max(input.shadingRateScale, 1.0);
+            const float ragged     = 0.65 + 0.70 * saturate(WaterWaveNoise(input.worldPos.xz * 0.015) * 0.5 + 0.5);
+            const float farBand    = min(depthPerPx * oceanShoreFarSoftPx, kShoreFarMaxBand) * ragged * farRamp;
+            shoreBand = max(shoreBand, farBand);
+        }
+    }
+    [branch]
+    if (shoreBand > 0.0)
+        alpha *= smoothstep(0.0, max(shoreBand, 0.01), shoreDepth);
 
     float4 result = float4(finalColor, alpha);
 

@@ -23,6 +23,10 @@ PUSHCONSTANT(push, TreeImpostorShadowPushConstants);
 
 StructuredBuffer<TreeImpostorInstanceGPU> g_instances : register(t10);
 StructuredBuffer<TreeImpostorSpeciesGPU>  g_species   : register(t11);
+// This frame's cull list (treeImpostorCull_cS, socrep 2026-10-04): the draw is indirect over
+// it, so SV_InstanceID indexes this list, not the instance buffer.
+StructuredBuffer<uint>                    g_visible   : register(t14);   // TREE_IMPOSTOR_SLOT_VISIBLE
+StructuredBuffer<uint>                    g_meshResident : register(t15); // TREE_IMPOSTOR_SLOT_RESIDENT
 
 struct VSOutput
 {
@@ -42,8 +46,10 @@ VSOutput main(uint vid : SV_VertexID, uint iid : SV_InstanceID)
 {
 	VSOutput o = (VSOutput)0;
 
-	const TreeImpostorInstanceGPU inst = g_instances[iid];
+	const uint index = g_visible[iid];
+	const TreeImpostorInstanceGPU inst = g_instances[index];
 	const TreeImpostorSpeciesGPU  sp   = g_species[inst.species];
+	const bool meshResident = ((g_meshResident[index >> 5] >> (index & 31u)) & 1u) != 0;
 
 	const float3 base = float3(inst.posX, inst.posY, inst.posZ);
 	const float crownRadius = sp.radius * inst.scale;
@@ -52,7 +58,15 @@ VSOutput main(uint vid : SV_VertexID, uint iid : SV_InstanceID)
 	const float dist = distance(GetCamera().position, base);
 
 	// Same cross-dissolve band as the billboard, so the blob appears with the tree.
-	const float fade = saturate((dist - sp.fadeStart) / max(1.0f, crownRadius));
+	float fade = saturate((dist - sp.fadeStart) / max(1.0f, crownRadius));
+	if (!meshResident) fade = 1.0f;   // no mesh object: the billboard is the plant (treeImpostor_vS)
+	// Per-species far cull — same dissolve-out band as the billboard (treeImpostor_vS).
+	// Size cut (bushes): same per-plant cut as the billboard (treeImpostor_vS) — the blob goes with it.
+	float plantCut = sp.maxDistance > 0.0f ? sp.maxDistance : 3.0e38f;
+	if (sp.sizeCull > 0.0f)
+		plantCut = min(plantCut, sp.sizeCull * 2.0f * crownRadius);
+	if (plantCut < 1.0e38f)
+		fade *= saturate((plantCut - dist) / max(8.0f, 2.0f * crownRadius));
 
 	const float3 sun = (float3)GetSunDirection();   // points TOWARDS the sun
 	// A sun near the horizon would cast a shadow hundreds of metres long, which this

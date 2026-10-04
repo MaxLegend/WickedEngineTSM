@@ -31,6 +31,7 @@ struct PSInput
 	nointerpolation float4 params  : TEXCOORD3;   // x = azimuth t, y = elevation t, z = fade
 	nointerpolation float2 yawSC   : TEXCOORD4;
 	nointerpolation float3 tint    : TEXCOORD5;
+	nointerpolation float3 plantColor : TEXCOORD6;
 };
 
 // Bilinear over (azimuth x elevation) when blending is on, nearest slice otherwise.
@@ -109,7 +110,11 @@ float4 main(PSInput input) : SV_TARGET
 	surf.P         = input.worldPos;
 	surf.N         = N;
 	surf.V         = V;
-	surf.albedo    = (half3)(albedoSample.rgb * push.brightness * input.tint);
+	// FOLIAGE RECOLOR: the per-plant colour (ground colour) paints LEAVES only — normal.a is the
+	// baked foliage mask (1 leaf, 0 bark; 1 for every species without the recolour sentinels, so
+	// those keep the old "tint everything" behaviour). Same split objectHF makes on the mesh tree.
+	const float3 plantColor = lerp(float3(1, 1, 1), input.plantColor, saturate(normalSample.a));
+	surf.albedo    = (half3)(albedoSample.rgb * push.brightness * input.tint * plantColor);
 	surf.f0        = (half3)0.04f;   // foliage is dielectric
 	surf.roughness = (half)0.80f;
 	surf.occlusion = (half)crownAO;

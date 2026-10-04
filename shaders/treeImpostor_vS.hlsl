@@ -13,9 +13,11 @@
 // with the slice index — an unclamped quad under a top-down camera would lay a
 // side-view of the tree flat on the ground.
 //
-// Plants nearer than their species' draw_distance are collapsed to a zero-area
-// triangle here instead of being culled on the CPU: the whole forest is one static
-// buffer and 6 collapsed vertices are far cheaper than re-uploading it every frame.
+// The draw is DrawInstancedIndirect over the list treeImpostorCull_cS compacted this
+// frame (socrep 2026-10-04): SV_InstanceID indexes g_visible, which holds the real
+// instance index — plants behind the camera / nearer than the hand-over never reach this
+// shader. The fade below still dithers the hand-over band, and the degenerate path stays
+// as the exact per-vertex guard (the cull is conservative by one crown radius).
 // =============================================================================
 
 #include "globals.hlsli"
@@ -25,6 +27,8 @@ PUSHCONSTANT(push, TreeImpostorPushConstants);
 
 StructuredBuffer<TreeImpostorInstanceGPU> g_instances : register(t10);
 StructuredBuffer<TreeImpostorSpeciesGPU>  g_species   : register(t11);
+StructuredBuffer<uint>                    g_visible   : register(t14);   // TREE_IMPOSTOR_SLOT_VISIBLE
+StructuredBuffer<uint>                    g_meshResident : register(t15); // TREE_IMPOSTOR_SLOT_RESIDENT
 
 struct VSOutput
 {
@@ -34,11 +38,14 @@ struct VSOutput
 	nointerpolation uint4  slices  : TEXCOORD2;   // (a0r0, a1r0, a0r1, a1r1)
 	nointerpolation float4 params  : TEXCOORD3;   // x = azimuth t, y = elevation t, z = fade, w = unused
 	nointerpolation float2 yawSC   : TEXCOORD4;   // sin/cos of the plant yaw (rotates the baked normal)
-	nointerpolation float3 tint    : TEXCOORD5;   // per-plant albedo multiplier
+	nointerpolation float3 tint    : TEXCOORD5;   // per-plant albedo multiplier (variation x albedoGain)
+	nointerpolation float3 plantColor : TEXCOORD6; // instance colour (ground colour / biome tint), x foliage mask in the PS
 };
 
 // Deterministic per-instance hash. Must be stable frame to frame or the far forest
-// would shimmer; SV_InstanceID is a stable index into a static buffer, so it is.
+// would shimmer — so it is fed the plant's slot in the static instance buffer, NOT
+// SV_InstanceID (that one is the position in this frame's cull list and changes as the
+// camera turns).
 uint TreeImpostorHash(uint x)
 {
 	x = x * 747796405u + 2891336453u;
@@ -59,7 +66,10 @@ VSOutput main(uint vid : SV_VertexID, uint iid : SV_InstanceID)
 {
 	VSOutput o = (VSOutput)0;
 
-	const TreeImpostorInstanceGPU inst = g_instances[iid];
+	// iid walks the frame's VISIBLE list; `index` is the plant's stable slot in the instance
+	// buffer — the per-plant hash below must use it, or the tint would follow the cull order.
+	const uint index = g_visible[iid];
+	const TreeImpostorInstanceGPU inst = g_instances[index];
 	const TreeImpostorSpeciesGPU  sp   = g_species[inst.species];
 
 	const float sy = sin(inst.yaw);
@@ -79,7 +89,20 @@ VSOutput main(uint vid : SV_VertexID, uint iid : SV_InstanceID)
 	// (draw_distance + object radius), so there is never a gap with no tree.
 	const float radiusWorld = sp.radius * inst.scale;
 	const float fadeEnd = sp.fadeStart + max(4.0f, radiusWorld);
-	const float fade = saturate((dist - sp.fadeStart) / max(1.0f, fadeEnd - sp.fadeStart));
+	float fade = saturate((dist - sp.fadeStart) / max(1.0f, fadeEnd - sp.fadeStart));
+	// No mesh object for this plant (TreesSystem mesh residency): nothing to hand over to —
+	// the billboard is the plant, fully, at any distance.
+	if (((g_meshResident[index >> 5] >> (index & 31u)) & 1u) == 0)
+		fade = 1.0f;
+	// Per-species far cull (socrep 2026-10-04): dither-dissolve OUT over the last
+	// max(8 m, 2 crown radii) before sp.maxDistance instead of popping.
+	// Per-plant cut = min(absolute per-species cut, size cut): the size cut (bushes) is proportional
+	// to the plant's bounding-sphere diameter, so a small bush dissolves out sooner than a big one.
+	float plantCut = sp.maxDistance > 0.0f ? sp.maxDistance : 3.0e38f;
+	if (sp.sizeCull > 0.0f)
+		plantCut = min(plantCut, sp.sizeCull * 2.0f * radiusWorld);
+	if (plantCut < 1.0e38f)
+		fade *= saturate((plantCut - dist) / max(8.0f, 2.0f * radiusWorld));
 
 	const bool culled = (fade <= 0.0f) ||
 		(push.maxDistance > 0.0f && dist > push.maxDistance);
@@ -127,7 +150,7 @@ VSOutput main(uint vid : SV_VertexID, uint iid : SV_InstanceID)
 	// without this the far forest is one flat sheet of the same green — which is
 	// exactly what gives the "stickers" impression. Two knobs of the same hash:
 	// overall brightness down from 1, and a warm<->cool swing across the greens.
-	const uint  hash = TreeImpostorHash(iid);
+	const uint  hash = TreeImpostorHash(index);
 	const float rBright = (float)(hash & 0xFFFFu) * (1.0f / 65535.0f);
 	const float rHue    = (float)((hash >> 16) & 0xFFFFu) * (1.0f / 65535.0f);
 	const float3 warmCool = lerp(float3(1.08f, 1.00f, 0.86f), float3(0.90f, 0.99f, 1.06f), rHue);
@@ -136,11 +159,17 @@ VSOutput main(uint vid : SV_VertexID, uint iid : SV_InstanceID)
 	// BIOME TINT — the per-plant multiplier the mesh tree wears in ObjectComponent::color,
 	// carried over so the far forest keeps the biome's colour instead of snapping back to
 	// the untinted atlas at the impostor switch. Packed RGBA8, byte range 0..2 (see interop).
-	const float3 biomeTint = float3(
+	// Kept SEPARATE from o.tint: the PS applies it only where the atlas foliage mask says "leaf"
+	// (normal.a), so the bark of a recoloured species keeps its own colour as on the mesh tree.
+	// With the recolour on this IS the averaged ground colour (TreesSystem::FoliageColorAt).
+	// SQRT-encoded bytes (TreeImpostorSystem::AddInstance): square back, then the 0..2 range.
+	const float3 tintEnc = float3(
 		(float)((inst.tint >>  0) & 0xFFu),
 		(float)((inst.tint >>  8) & 0xFFu),
-		(float)((inst.tint >> 16) & 0xFFu)) * (TREE_IMPOSTOR_TINT_SCALE / 255.0f);
-	o.tint *= biomeTint;
+		(float)((inst.tint >> 16) & 0xFFu)) * (1.0f / 255.0f);
+	o.plantColor = tintEnc * tintEnc * TREE_IMPOSTOR_TINT_SCALE;
+	// FOLIAGE RECOLOR: undo the capture's headroom scale (1 for an ordinary species).
+	o.tint *= sp.albedoGain;
 
 	// --- billboard basis == capture basis at the CLAMPED elevation ----------
 	const float eClamped = clamp(elev, push.elevMinRad, push.elevMaxRad);

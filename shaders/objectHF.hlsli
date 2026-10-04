@@ -618,7 +618,17 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 #endif // !SHADOW layouts
 
 #ifdef OBJECTSHADER_USE_NORMAL
-	if (is_frontface == false)
+	// MODIFY (socrep 2026-10-04): two-sided FOLIAGE keeps its authored normal on the back face.
+	// The engine negates the normal when the card is seen from behind. Leaf cards carry the crown's
+	// spherical (outward-pointing) normals, so the negation turned every back-facing card INWARD:
+	// the sun-facing top of a crown seen "from the inside" went dark, and with SSAO on top the crown
+	// became a light/dark mosaic that did not depend on the light direction at all (it depends on
+	// which SIDE of each card the camera sees). Without the flip a crown shades like one smooth ball,
+	// exactly like its billboard (treeImpostor_capturePS never flips). Trunks are closed solids
+	// (single-sided) and keep the stock behaviour.
+	const bool foliage_keep_normal = material.userdata.x == MATERIAL_USERDATA_FOLIAGE_RECOLOR ||
+	                                 material.userdata.x == MATERIAL_USERDATA_FOLIAGE_PLAIN;
+	if (is_frontface == false && !foliage_keep_normal)
 	{
 		input.nor = -input.nor;
 	}
@@ -689,7 +699,25 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 
 
 #ifdef OBJECTSHADER_USE_COLOR
-	surface.baseColor *= input.color;
+	// MODIFY (socrep 2026-10-04): FOLIAGE RECOLOR — see MATERIAL_USERDATA_FOLIAGE_RECOLOR.
+	// Leaves: desaturate toward luma, renormalise to mean brightness 1, THEN the instance colour
+	// (= averaged ground colour) paints them. Bark: the ground colour is not applied at all.
+	[branch]
+	if (material.userdata.x == MATERIAL_USERDATA_FOLIAGE_RECOLOR)
+	{
+		const float leafLuma = dot(surface.baseColor.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+		surface.baseColor.rgb = lerp(surface.baseColor.rgb, leafLuma.xxx, asfloat(material.userdata.z)) *
+		                        asfloat(material.userdata.y);
+		surface.baseColor *= input.color;
+	}
+	else if (material.userdata.x == MATERIAL_USERDATA_FOLIAGE_TRUNK)
+	{
+		surface.baseColor.a *= input.color.a;
+	}
+	else
+	{
+		surface.baseColor *= input.color;
+	}
 #endif // OBJECTSHADER_USE_COLOR
 
 

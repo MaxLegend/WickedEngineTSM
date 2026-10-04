@@ -90,6 +90,11 @@ struct WaterWaveParams
     // nearWeight = 1 with midIterations = iterations is exactly the old single-tier chain.
     int   midIterations;
     float nearWeight;
+    // NEAR-FIELD DISTORTION GATE (socrep 2026-10-04). The dual chain lives only in the near tier,
+    // and up close it does not dissolve a repeat — it visibly blends two wave shapes into one.
+    // 1 = dual chain allowed in the near tier (legacy), 0 = never evaluated. The caller gates the
+    // domain warp the same way (it is computed outside, see WaterWaveWarp).
+    float nearDistort;
 };
 
 static const float2x2 WATER_WAVE_OCT_M = float2x2(1.6, 1.2, -1.2, 1.6);
@@ -251,7 +256,7 @@ float WaterWaveHeight(float2 xz, float t, WaterWaveParams p)
     const float dualFade = dualFar * dualNear;
     // The dual chain is a NEAR-tier luxury (note 6): the mid tier drops it and keeps only the
     // envelope below, which is keyed on the configured amount and therefore stays on.
-    const float dualAmount = p.dualAmount * dualFade * p.nearWeight;
+    const float dualAmount = p.dualAmount * dualFade * p.nearWeight * p.nearDistort;
 
     // Anti-tiling: dissolve the surviving period against a second, non-harmonic scale.
     [branch]

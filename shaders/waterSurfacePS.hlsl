@@ -55,6 +55,7 @@ WaterWaveParams FreshWaveParams(float pixelWorld, float2 warpOffset)
     // chain", which is exactly the old evaluation. Dynamic water has no mid tier.
     p.midIterations = p.iterations;
     p.nearWeight = 1.0;
+    p.nearDistort = 1.0; // dynamic water keeps its dual chain (the near-field gate is ocean-only)
     return p;
 }
 
@@ -273,7 +274,10 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth, float2 flowVel)
     float fresnel = fresnelSchlick(saturate(dot(N, V)), 0.02);
 
     float3 R = reflect(-V, N);
-    float3 reflected = GetDynamicSkyColor(R, true, false, false);
+    // Sun disc OFF in the sky fallback (socrep 2026-10-04): the sun is already the analytic
+    // specular term below. The disc is a ~0.5 deg HDR spot, so on a wavy normal it lands in a
+    // pixel or misses it — single-pixel flashes that read as the glint "flickering".
+    float3 reflected = GetDynamicSkyColor(R, false, false, false);
     [branch]
     if (GetScene().globalprobe >= 0)
     {

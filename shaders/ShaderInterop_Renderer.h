@@ -194,6 +194,23 @@ static const uint MATERIAL_USERDATA_CLIP_BELOW_TERRAIN = 0xC1B7E44;
 // Consumer: socrep::construction::ConstructionSystem (per-building material clones).
 static const uint MATERIAL_USERDATA_CONSTRUCTION_CUT = 0xC0457A1;
 
+// MODIFY (socrep 2026-10-04): FOLIAGE RECOLOR. A leaf material of a vegetation species takes the
+// colour of the GROUND it stands on instead of its own green: objectHF replaces the albedo texel by
+//     lerp(texel, luma(texel), asfloat(userdata.z)) * asfloat(userdata.y)
+// (userdata.y = 1 / mean luma of the albedo texture, so the result keeps the texture's DETAIL with
+// a mean brightness of 1) and then multiplies by the instance colour as usual — which the placement
+// system sets to the averaged ground colour under the plant (TreesSystem::FoliageColorAt).
+// The bark of the same species is marked FOLIAGE_TRUNK: it IGNORES the instance colour (keeps only
+// its alpha), because a ground-coloured multiplier would only darken the wood.
+// Consumer: TreesLibrary::ApplyJsonTextures. Same slot rules as above (mutually exclusive).
+static const uint MATERIAL_USERDATA_FOLIAGE_RECOLOR = 0xF011A6E;
+static const uint MATERIAL_USERDATA_FOLIAGE_TRUNK   = 0xF011B4C;
+// MODIFY (socrep 2026-10-04): a leaf material that is NOT recoloured (foliageRecolor off / species
+// "recolor": false). Colour-wise it is a plain material (objectHF `else` branch); the marker exists only
+// so that every two-sided leaf — recoloured or not — keeps its authored outward normal on the BACK face
+// (objectHF: the engine would negate it there, which makes the far side of a crown dark).
+static const uint MATERIAL_USERDATA_FOLIAGE_PLAIN   = 0xF011C20;
+
 enum SHADERMATERIAL_OPTIONS
 {
 	SHADERMATERIAL_OPTION_BIT_USE_VERTEXCOLORS = 1 << 0,
