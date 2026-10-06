@@ -42,7 +42,7 @@ CBUFFER(CDLODOceanCB, CBSLOT_RENDERER_OCEAN_SURFACE)
     float  oceanMaxVisibleDepth;
 
     float  oceanTime;
-    float  oceanWaveAmplitude;
+    float  oceanWaveAmplitude;      // global multiplier on ALL geometry displacement (wind.geometryScale)
     float  oceanFresnelPower;
     float  oceanReflectionStrength;
 
@@ -52,7 +52,7 @@ CBUFFER(CDLODOceanCB, CBSLOT_RENDERER_OCEAN_SURFACE)
     float  oceanSpecularPower;
 
     int    oceanFlowTexIndex;
-    float  oceanWaveSpeed;
+    float  oceanWaveSpeed;          // clock rate of the wind-INDEPENDENT base sway only
     float  oceanWaveFrequency;
     // Footprint (world m/px) at which the MID wave tier gives way to the flat MIRROR tier
     // (fully flat at 2x). <= 0 = no mid tier: mirror right after oceanWaveFadeFootprint.
@@ -155,6 +155,35 @@ CBUFFER(CDLODOceanCB, CBSLOT_RENDERER_OCEAN_SURFACE)
     // grid itself is what is on screen. Palette: LOD0 red, 1 orange, 2 yellow, 3 green, 4 cyan,
     // 5 blue, 6 violet, 7 white.
     int    oceanWireframe;
+
+    // --- WIND-DRIVEN WAVES (socrep 2026-10-05, SurfaceTerrain::UpdateOceanTime) -------------------
+    // Every PHASE below is integrated on the CPU (double, game time) from a smoothed wind and only
+    // published here. Never write time * f(wind) in a shader: the moment the wind changed, the
+    // phase of every wave on the sea would jump (a whole-sea "teleport" of the pattern).
+    float2 oceanWindDir;            // unit XZ, downwind (smoothed)
+    float  oceanWind01;             // smoothed wind strength after the response curve [0,1]
+    float  oceanNormalTime;         // phase of the Seascape normal chain (was 1 + oceanTime*SEA_SPEED)
+
+    float2 oceanWindDrift;          // downwind travel of normal octave 0, world metres (finer octaves
+                                    // travel slower: deep-water dispersion, see waterWavesHF note 7)
+    float  oceanNormalHeight;       // Seascape amplitude of octave 0, m (was the const SEA_HEIGHT 0.6)
+    float  oceanNormalChoppy;       // Seascape crest sharpness (was the const SEA_CHOPPY 4.0)
+
+    float  oceanGeomTime;           // phase clock of the wind swell + shore trains (oceanCDLOD_WaveCS)
+    float  oceanSwellAmplitude;     // wind swell amplitude, m (0 in a calm)
+    float  oceanBaseSwayAmplitude;  // wind-INDEPENDENT base breathing of the sea, m
+    float  oceanShoreWaveAmplitude; // shore wave-train amplitude, m
+
+    // --- SHORELINE (socrep 2026-10-05) ---------------------------------------------------------
+    // Full-resolution terrain heightmap (SurfaceTerrain::m_cdlodHeightmapTex, the texture the
+    // terrain VS itself displaces with; same uv frame and the same terrainYMin/terrainYRange
+    // encode as the 512^2 mirror above). The mirror is 32 m/texel on a 16 km map (128 m on a
+    // 65 km one) and was the ONLY shoreline the PS knew — the "gap between water and rock".
+    // The PS refines with this near coasts, the VS fades the displacement with it. -1 = off.
+    int    oceanTerrainFullHeightmapIndex;
+    float  oceanSwellSpread;        // cos^n directional spreading exponent of the swell trains
+    float  oceanDisplaceShoreBand;  // m: |total displacement| ceiling; the VS shore fade uses it
+    float  _oceanWindPad;
 };
 
 #ifdef __cplusplus
@@ -252,8 +281,26 @@ struct CDLODOceanCB_Data
     float     oceanShoreLodScale;
     float     oceanShoreDistNormM;
     int32_t   oceanWireframe;
+
+    XMFLOAT2  oceanWindDir;
+    float     oceanWind01;
+    float     oceanNormalTime;
+
+    XMFLOAT2  oceanWindDrift;
+    float     oceanNormalHeight;
+    float     oceanNormalChoppy;
+
+    float     oceanGeomTime;
+    float     oceanSwellAmplitude;
+    float     oceanBaseSwayAmplitude;
+    float     oceanShoreWaveAmplitude;
+
+    int32_t   oceanTerrainFullHeightmapIndex;
+    float     oceanSwellSpread;
+    float     oceanDisplaceShoreBand;
+    float     _oceanWindPad;
 };
-static_assert(sizeof(CDLODOceanCB_Data) == 416, "CDLODOceanCB_Data size mismatch with HLSL");
+static_assert(sizeof(CDLODOceanCB_Data) == 480, "CDLODOceanCB_Data size mismatch with HLSL");
 #endif
 
 #endif // WI_SHADERINTEROP_CDLOD_OCEAN_H

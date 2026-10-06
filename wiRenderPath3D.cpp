@@ -2670,32 +2670,12 @@ namespace wi
 			device->RenderPassEnd(cmd);
 		}
 
-		// Clouds first: a flat-slab raymarch (PS samples scene depth to self-occlude
-		// against terrain). Drawn before snow/water/particles so all composite over it.
-		if (cloudRenderCallback)
-		{
-			device->EventBegin("Update Cloud Constants", cmd);
-			if (cloudUpdateCallback)
-			{
-				cloudUpdateCallback(cmd);
-			}
-			device->EventEnd(cmd);
-
-			device->RenderPassBegin(rp, rp_count, cmd);
-
-			Viewport vp;
-			vp.width = (float)depthBuffer_Main.GetDesc().width;
-			vp.height = (float)depthBuffer_Main.GetDesc().height;
-			vp.min_depth = 0;
-			vp.max_depth = 1;
-			device->BindViewports(1, &vp, cmd);
-
-			wi::renderer::BindCameraCB(*camera, camera_previous, camera_reflection, cmd);
-
-			cloudRenderCallback(cmd);
-
-			device->RenderPassEnd(cmd);
-		}
+		// (socrep 2026-10-06) The cloud layer used to be drawn HERE, before snow and the custom
+		// water, "so all composite over it". That is only right for things BEHIND the cloud deck.
+		// The cloud pass has no depth test (it clamps its march to the opaque depth copy instead),
+		// so snow and water — drawn after it with plain alpha blending — painted straight over any
+		// cloud lying between them and the camera: from a high strategy camera, lakes and rivers
+		// showed THROUGH the clouds. It now runs after the water block below.
 
 		if (snowRenderCallback)
 		{
@@ -2755,6 +2735,46 @@ namespace wi
 			customWaterRenderCallback(cmd);
 
 
+
+			device->RenderPassEnd(cmd);
+		}
+
+		// Clouds AFTER ocean, snow and water (socrep 2026-10-06): a flat-slab raymarch whose PS
+		// clamps the march to the opaque scene depth (terrain via the Z-prepass). Composited last,
+		// it lies over every surface the deck is in front of — the ocean, the snow shell and the
+		// dynamic water included — while those surfaces still never draw over it. The water's
+		// refraction copy (taken right before the water pass) therefore no longer contains clouds
+		// either, which is correct: nothing under the water surface can show a cloud.
+		if (cloudRenderCallback)
+		{
+			static bool s_cloudOrderLogged = false;
+			if (!s_cloudOrderLogged)
+			{
+				s_cloudOrderLogged = true;
+				wi::backlog::post("[RenderPath3D::Render] composite order: ocean -> snow -> water -> CLOUDS "
+				                  "(clouds last: water/snow no longer draw over the cloud deck)",
+				                  wi::backlog::LogLevel::Default);
+			}
+
+			device->EventBegin("Update Cloud Constants", cmd);
+			if (cloudUpdateCallback)
+			{
+				cloudUpdateCallback(cmd);
+			}
+			device->EventEnd(cmd);
+
+			device->RenderPassBegin(rp, rp_count, cmd);
+
+			Viewport vp;
+			vp.width = (float)depthBuffer_Main.GetDesc().width;
+			vp.height = (float)depthBuffer_Main.GetDesc().height;
+			vp.min_depth = 0;
+			vp.max_depth = 1;
+			device->BindViewports(1, &vp, cmd);
+
+			wi::renderer::BindCameraCB(*camera, camera_previous, camera_reflection, cmd);
+
+			cloudRenderCallback(cmd);
 
 			device->RenderPassEnd(cmd);
 		}

@@ -71,6 +71,17 @@
 //       MIRROR (past midFootprint, flat at 2x)        chain skipped, reflection blur takes over.
 //     The near->mid transition is NOT a cross-fade of two fields: the tail octaves and the dual
 //     chain are weighted by nearWeight inside ONE evaluation, so the band never pays twice.
+//
+//  7. WIND TRAVEL WITH DISPERSION (socrep 2026-10-05, ocean only — fresh water passes 0).
+//     Seascape's own motion is the counter-moving pair (uv + t) / (uv - t): the surface "boils" in
+//     place, it does not GO anywhere. WaterWaveParams::travel is the downwind distance octave 0 has
+//     travelled (world metres, integrated on the CPU from the wind). A wave field translated by the
+//     same distance at every scale reads as a texture sliding over the water, so each finer octave
+//     travels WATER_WAVE_TRAVEL_DISPERSION times less: deep-water phase speed goes as sqrt(lambda)
+//     and the effective wavelength shrinks by 3.8x per octave (note 1), i.e. 1/sqrt(3.8) = 0.513.
+//     In octave-k coordinates a world shift D_k maps to D_k * M^k, so the offset is carried through
+//     the loop as  tv <- (tv * M) * 0.513  — its magnitude grows only by (2 * 0.513)^k ~ 1.03^k, which
+//     keeps the fine octaves numerically quiet however long the wind has been blowing.
 // ============================================================================
 
 struct WaterWaveParams
@@ -95,6 +106,12 @@ struct WaterWaveParams
     // 1 = dual chain allowed in the near tier (legacy), 0 = never evaluated. The caller gates the
     // domain warp the same way (it is computed outside, see WaterWaveWarp).
     float nearDistort;
+    // WIND TRAVEL (note 7): downwind distance octave 0 has moved, world metres (XZ). 0 = still.
+    float2 travel;
+    // VIEW-INDEPENDENT ENVELOPE (socrep 2026-10-06). 0 = legacy: the swell-group envelope (note 4c)
+    // fades in with the screen footprint, so a patch of water gets calmer or rougher as the camera
+    // zooms. 1 = the envelope is a function of the world only (full strength everywhere).
+    float envelopeFixed;
 };
 
 static const float2x2 WATER_WAVE_OCT_M = float2x2(1.6, 1.2, -1.2, 1.6);
@@ -102,6 +119,8 @@ static const float2x2 WATER_WAVE_OCT_M = float2x2(1.6, 1.2, -1.2, 1.6);
 // depends on it: get this wrong and the cutoff lands on the wrong octave.
 static const float WATER_WAVE_OCT_COORD_SCALE = 2.0;
 static const float WATER_WAVE_OCT_FREQ_SCALE  = 1.9;
+// Per-octave travel ratio (note 7): 1 / sqrt(COORD_SCALE * FREQ_SCALE) = 1 / sqrt(3.8).
+static const float WATER_WAVE_TRAVEL_DISPERSION = 0.5130;
 // An octave is fully live once its period spans this many pixels, and fully dead at half of it.
 static const float WATER_WAVE_LOD_PIXELS = 8.0;
 // PERF: screen-space cutoff for the SECOND (anti-tiling) evaluation, in world metres per pixel.
@@ -190,7 +209,9 @@ float2 WaterWaveWarp(float2 xz, float amount, float frequency, float pixelWorld)
 
 // One evaluation of the octave chain at a given scale. `scale` < 1 stretches the waves.
 // `iterations` is passed separately so the anti-tiling pass can run a shorter chain.
-float WaterWaveHeightAtScale(float2 xz, float t, WaterWaveParams p, float scale, int iterations)
+// `travel` = the wind travel of octave 0 (note 7) ALREADY rotated into the same frame as `xz`.
+float WaterWaveHeightAtScale(float2 xz, float t, WaterWaveParams p, float scale, int iterations,
+                             float2 travel)
 {
     float  freq    = p.freq * scale;
     // Amplitude is NOT rescaled with `scale`. The second evaluation exists to change the wave
@@ -203,6 +224,10 @@ float WaterWaveHeightAtScale(float2 xz, float t, WaterWaveParams p, float scale,
     // evaluation would land at a completely different scale than requested.
     float2 uv      = xz + p.warpOffset;
     uv.x          *= 0.75;
+    // Travel offset in the octave frame (note 7): same 0.75 squash as the coordinate, then carried
+    // through the loop with the coordinate's rotation and the dispersion ratio.
+    float2 tv      = travel;
+    tv.x          *= 0.75;
 
     // Effective spatial frequency of the current octave, tracked explicitly: BOTH the frequency
     // multiplier and the coordinate rotation contribute to it (see note 1). Accumulated rather
@@ -227,11 +252,13 @@ float WaterWaveHeightAtScale(float2 xz, float t, WaterWaveParams p, float scale,
         if (atten <= 0.0)
             break;
 
-        float d  = WaterWaveOctave((uv + t) * freq, choppy);
-              d += WaterWaveOctave((uv - t) * freq, choppy);
+        const float2 uvt = uv - tv;   // downwind-travelled octave coordinate (note 7)
+        float d  = WaterWaveOctave((uvt + t) * freq, choppy);
+              d += WaterWaveOctave((uvt - t) * freq, choppy);
         h       += d * amp * atten;
 
         uv         = mul(uv, WATER_WAVE_OCT_M);
+        tv         = mul(tv, WATER_WAVE_OCT_M) * WATER_WAVE_TRAVEL_DISPERSION;
         freq      *= WATER_WAVE_OCT_FREQ_SCALE;
         coordScale = coordScale * WATER_WAVE_OCT_COORD_SCALE;
         effFreq    = freq * coordScale;
@@ -243,8 +270,10 @@ float WaterWaveHeightAtScale(float2 xz, float t, WaterWaveParams p, float scale,
 
 float WaterWaveHeight(float2 xz, float t, WaterWaveParams p)
 {
-    // Rotated base domain (note 4a) — the lattice is no longer aligned with the world axes.
-    float h = WaterWaveHeightAtScale(mul(xz, WATER_WAVE_BASE_ROT), t, p, 1.0, p.iterations);
+    // Rotated base domain (note 4a) — the lattice is no longer aligned with the world axes. The
+    // wind travel is a world vector, so it is rotated with exactly the same matrix as xz.
+    float h = WaterWaveHeightAtScale(mul(xz, WATER_WAVE_BASE_ROT), t, p, 1.0, p.iterations,
+                                     mul(p.travel, WATER_WAVE_BASE_ROT));
 
     // PERF: screen-footprint WINDOW on the anti-tiling chain (see the two cutoff constants).
     // Computed from the same pixelWorld the per-octave LOD uses. Far water drops a whole second
@@ -269,7 +298,10 @@ float WaterWaveHeight(float2 xz, float t, WaterWaveParams p)
         const int dualIters = max(2, p.iterations - 2);
         // Second rotation as well: at the same scale ratio but a parallel lattice the blend only
         // beats between two aligned grids, which is a moire, not a dissolve.
-        const float h2 = WaterWaveHeightAtScale(mul(xz, WATER_WAVE_DUAL_ROT), t, p, p.dualRatio, dualIters);
+        // Its waves are 1/dualRatio longer, so by the same dispersion rule they travel
+        // 1/sqrt(dualRatio) faster than the primary octave 0 (note 7).
+        const float h2 = WaterWaveHeightAtScale(mul(xz, WATER_WAVE_DUAL_ROT), t, p, p.dualRatio, dualIters,
+                                                mul(p.travel, WATER_WAVE_DUAL_ROT) * rsqrt(p.dualRatio));
         // ~180 m mask: large enough that the two fields never swap inside one wave, small enough
         // that no single scale owns a whole bay.
         const float mix = saturate(WaterWaveNoise(xz * 0.0055) * 0.5 + 0.5);
@@ -287,7 +319,8 @@ float WaterWaveHeight(float2 xz, float t, WaterWaveParams p)
     // dualFade would switch the envelope to full strength right under the camera.
     // Scaled by the configured dualAmount as well, because this IS the dual chain's replacement:
     // setting waveDualAmount to 0 means "no anti-tiling", and it has to mean that at every range.
-    const float envAmount = WATER_WAVE_ENVELOPE_AMOUNT * (1.0 - dualFar) * saturate(p.dualAmount * 2.0);
+    const float envAmount = WATER_WAVE_ENVELOPE_AMOUNT * lerp(1.0 - dualFar, 1.0, saturate(p.envelopeFixed))
+                          * saturate(p.dualAmount * 2.0);
     [branch]
     if (envAmount > 0.001)
     {

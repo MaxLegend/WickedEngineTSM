@@ -47,10 +47,12 @@ float SampleOceanTemp(float2 worldXZ)
 }
 
 // ─── Seascape wave constants ──────────────────────────────────────────────────
+// SEA_HEIGHT / SEA_CHOPPY are only the fallback for a zeroed CB now: the live values come from the
+// wind (oceanNormalHeight / oceanNormalChoppy), and so does the clock (oceanNormalTime, integrated
+// on the CPU — the old SEA_SPEED 0.8 lives there as the base rate the wind multiplies).
 static const int    SEA_ITER   = 5;
 static const float  SEA_HEIGHT = 0.6;
 static const float  SEA_CHOPPY = 4.0;
-static const float  SEA_SPEED  = 0.8;
 static const float  SEA_FREQ   = 0.16;
 static const float  SEA_PI     = 3.141592653;
 static const int    SEA_MID_ITER = 2; // fallback mid-tier octave count for a zeroed CB
@@ -64,8 +66,9 @@ WaterWaveParams OceanWaveParams(float pixelWorld, float2 warpOffset, float nearW
     // Octave count is CB-driven now (SEA_ITER is only the fallback for a zeroed CB). Clamped so a
     // bad value cannot either flatten the sea or spin the loop into a per-pixel disaster.
     p.iterations = (oceanWaveIterations > 0) ? clamp(oceanWaveIterations, 1, 6) : SEA_ITER;
-    p.height     = SEA_HEIGHT;
-    p.choppy     = SEA_CHOPPY;
+    // WIND (socrep 2026-10-05): a calm sea keeps only a low ripple, a storm gets tall sharp crests.
+    p.height     = (oceanNormalHeight > 0.0) ? oceanNormalHeight : SEA_HEIGHT;
+    p.choppy     = (oceanNormalChoppy > 0.0) ? oceanNormalChoppy : SEA_CHOPPY;
     p.freq       = SEA_FREQ;
     p.warpOffset = warpOffset;
     p.dualRatio  = oceanWaveDualRatio;
@@ -77,6 +80,11 @@ WaterWaveParams OceanWaveParams(float pixelWorld, float2 warpOffset, float nearW
     p.nearWeight = nearWeight;
     // Dual chain is near-tier only, so this one factor decides whether it exists at all.
     p.nearDistort = saturate(oceanNearAntiTiling);
+    // Downwind travel of the whole chain, finer octaves slower (waterWavesHF note 7).
+    p.travel = oceanWindDrift;
+    // Swell groups are a property of the SEA, not of the camera (2026-10-06): fixed in the world,
+    // so zooming no longer calms or roughens a patch of water.
+    p.envelopeFixed = 1.0;
     return p;
 }
 
@@ -120,6 +128,7 @@ static const int    RIPPLE_STEPS     = 8;
 static const float  RIPPLE_FREQ      = 3.0;
 static const int    RIPPLE_ANGLE     = 7;
 static const float  RIPPLE_DELTA     = 60.0;
+static const float  RIPPLE_WORLD_SCALE = 0.05;   // ripple domain units per world metre (1 unit = 20 m)
 // Beer-Lambert extinction scale: at opticalDepth == oceanMaxVisibleDepth → alpha ≈ 0.97
 static const float  OCEAN_EXTINCTION_SCALE = 3.0;
 // Shore soft-edge: alpha fades to 0 over this many metres of water depth
@@ -360,6 +369,7 @@ float4 main(OceanPixelInput input) : SV_TARGET
     float  pixelDepth     = oceanMaxVisibleDepth;
     float2 tUV            = float2(0.0, 0.0);
     float  terrainEnc     = 0.0;   // the centre heightmap sample, kept for the foam slope below
+    int    terrainEncMap  = oceanTerrainHeightmapIndex; // the map terrainEnc came from (foam taps the same)
     bool   terrainUVValid = false;
     [branch]
     if (oceanTerrainHeightmapIndex >= 0)
@@ -375,9 +385,60 @@ float4 main(OceanPixelInput input) : SV_TARGET
                                  .SampleLevel(sampler_linear_clamp, tUV, 0);
             float terrainY = terrainYMin + terrainEnc * terrainYRange;
             pixelDepth     = clamp(oceanLevelY - terrainY, 0.0, oceanMaxVisibleDepth);
+
+            // ── SHORELINE REFINEMENT (socrep 2026-10-05) ──────────────────────────────────
+            // The 512^2 mirror is 32 m/texel on a 16 km map (128 m on a 65 km one): bilinear across
+            // such texels drew the coast tens of metres off the real one, and it was the depth this
+            // shader DISCARDED by — the gap between the sea and a rock or a beach. Wherever the
+            // mirror does not already say "open sea" (clamped to oceanMaxVisibleDepth), re-read the
+            // depth from the terrain's own full-resolution heightmap (same uv, same encode). Open
+            // sea is skipped, so the extra fetch (and its cache misses on a mip-less 4k map) is paid
+            // only along coasts.
+            [branch]
+            if (oceanTerrainFullHeightmapIndex >= 0 && pixelDepth < oceanMaxVisibleDepth)
+            {
+                terrainEnc    = bindless_textures_float[descriptor_index(oceanTerrainFullHeightmapIndex)]
+                                    .SampleLevel(sampler_linear_clamp, tUV, 0);
+                terrainEncMap = oceanTerrainFullHeightmapIndex;
+                pixelDepth    = clamp(oceanLevelY - (terrainYMin + terrainEnc * terrainYRange),
+                                      0.0, oceanMaxVisibleDepth);
+            }
         }
     }
-    if (pixelDepth < 0.001)
+
+    float3 V        = normalize(GetCamera().position - input.worldPos);
+    float  dist     = length(GetCamera().position - input.worldPos);
+    float2 screenUV = input.pos.xy * GetCamera().internal_resolution_rcp;
+
+    // ── VISIBLE WATER COLUMN from the scene depth buffer (socrep 2026-10-05: hoisted, and it now
+    //    also decides the DISCARD) ───────────────────────────────────────────────────────────────
+    // The opaque surface behind this pixel is reconstructed from texture_lineardepth (terrain
+    // included): along the same view ray, by similar triangles, it lies dist*sceneZ/waterZ from the
+    // camera, and its vertical distance below this (wave-displaced) water point is
+    // (that - dist)*V.y. It is exactly 0 at the rendered intersection.
+    // A sea fragment only reaches this shader if it PASSED the depth test, i.e. it lies in front of
+    // the rendered terrain — so "the heightmap says this point is dry" can only be wrong about what
+    // is on screen (a coarse/morphed far CDLOD level, the mirror's resolution). The old
+    // `pixelDepth < 0.001 -> discard` cut the sea exactly there: a strip of bare seabed between the
+    // water and the coast. With a valid scene sample the rendered geometry is the judge; the
+    // heightmap rule remains only where there is no scene behind the pixel (sky, outside the map,
+    // camera under the surface) — which is also the guard if the terrain ever misses the prepass.
+    bool  sceneValid    = false;
+    float sceneVertical = 0.0;
+    [branch]
+    if (GetCamera().texture_lineardepth_index >= 0 && V.y > 0.001)
+    {
+        const float sceneZ = texture_lineardepth.SampleLevel(sampler_point_clamp, screenUV, 0) * GetCamera().z_far;
+        const float waterZ = mul(GetCamera().view, float4(input.worldPos, 1.0)).z;
+        [branch]
+        if (sceneZ < GetCamera().z_far * 0.99 && waterZ > 1e-3)
+        {
+            const float sceneRay = dist * sceneZ / waterZ;
+            sceneVertical = max(sceneRay - dist, 0.0) * V.y;
+            sceneValid    = true;
+        }
+    }
+    if (sceneValid ? (sceneVertical < 0.001) : (pixelDepth < 0.001))
         discard;
 
     // ── PLANNING SKETCH — same contract as waterSurfacePS ─────────────────────
@@ -394,12 +455,8 @@ float4 main(OceanPixelInput input) : SV_TARGET
                       aSketch);
     }
 
-    float3 V    = normalize(GetCamera().position - input.worldPos);
-    float  dist = length(GetCamera().position - input.worldPos);
-
     float cosViewAngle = max(abs(V.y), 0.15);
     float opticalDepth = pixelDepth / cosViewAngle;
-    float2 screenUV    = input.pos.xy * GetCamera().internal_resolution_rcp;
 
     // ── Lighting ──────────────────────────────────────────────────────────────
     float3 sunDir    = (float3)GetSunDirection();
@@ -414,7 +471,8 @@ float4 main(OceanPixelInput input) : SV_TARGET
     // and an uncorrected footprint would shift every wave LOD at the VRS partition line (a seam
     // that only became visible once the mid wave tier kept waves alive past ~1 km).
     const float  pixelWorld = WaterWavePixelFootprint(input.worldPos) / max(input.shadingRateScale, 1.0);
-    const float  waveTime   = 1.0 + oceanTime * SEA_SPEED;
+    // Wind clock (CPU-integrated, ShaderInterop_CDLODOcean.h): its RATE follows the wind.
+    const float  waveTime   = 1.0 + oceanNormalTime;
 
     // The old distance term (exp(-dist*0.002), later floored at 0.30) scaled the FINISHED normal,
     // which is the wrong place: it cannot tell a 40 m swell from a 20 cm ripple, so it either
@@ -444,13 +502,19 @@ float4 main(OceanPixelInput input) : SV_TARGET
     {
         // Warp is per-pixel but takes no derivatives, so it lives inside the gate — skipping the
         // chain must skip its inputs too, or the "cheap" tier still pays two noise taps.
-        // NEAR-FIELD: no distorting anti-tiling where the detailed waves are (socrep 2026-10-04).
-        // The warp bends and stretches the crests by up to oceanWaveWarpAmount metres; up close
-        // there is no repeat on screen to hide, only that distortion. It ramps in exactly as the
-        // near tier fades (nearWeight 1 -> 0), i.e. where the lattice starts to be readable.
-        const float warpGate = lerp(1.0 - waveTiers.nearWeight, 1.0, saturate(oceanNearAntiTiling));
-        const float2 waveWarp = WaterWaveWarp(input.worldPos.xz, oceanWaveWarpAmount * warpGate,
-                                              oceanWaveWarpFrequency, pixelWorld);
+        //
+        // VIEW-INDEPENDENT WARP (socrep 2026-10-06 — "the wave picture floats when I move the
+        // camera"). The warp is a POSITIONAL displacement of the whole wave field (up to
+        // oceanWaveWarpAmount metres). Its amplitude used to be keyed on the screen footprint twice:
+        // the 2026-10-04 near gate (x (1 - nearWeight), i.e. zero up close, full past SEA WAVE
+        // FLATTEN) and WaterWaveWarp's far boost (up to x3.5 with pixelWorld). A world point's
+        // footprint changes with every camera move or turn, so its warp offset changed with it and
+        // the crests slid across the water as the view moved — the distortion the user traced to the
+        // FLATTEN slider (it sets where the near gate ramps). A displacement may only be a function
+        // of the WORLD: the configured amount, everywhere, no boost (pixelWorld = 0 disables it).
+        // A static gentle bend cannot be seen as a bend; only a moving one could.
+        const float2 waveWarp = WaterWaveWarp(input.worldPos.xz, oceanWaveWarpAmount,
+                                              oceanWaveWarpFrequency, 0.0);
         const WaterWaveParams waveParams = OceanWaveParams(pixelWorld, waveWarp, waveTiers.nearWeight);
         const float  seaEps = max(0.1, pixelWorld * 1.5);
         const float3 waveN  = WaterWaveNormal(input.worldPos.xz, waveTime, seaEps, waveParams, waveH0);
@@ -533,11 +597,16 @@ float4 main(OceanPixelInput input) : SV_TARGET
     [branch]
     if (shallowVis > 0.001)
     {
+        // WORLD-space domain (socrep 2026-10-06). It was screenUV, i.e. the caustic pattern was
+        // painted on the SCREEN: it slid across the seabed with every pan and spun with every turn
+        // of the camera — part of "the water picture floats with the camera". RIPPLE_WORLD_SCALE
+        // keeps the cell size of the old look at a typical coastal framing (~20 m per unit).
         float  rTime = oceanTime * 1.3;
-        float  rcc1  = rippleWave(screenUV, rTime);
-        float2 rUV2  = screenUV + float2(1.0 / RIPPLE_DELTA, 0.0);
+        float2 rc    = input.worldPos.xz * RIPPLE_WORLD_SCALE;
+        float  rcc1  = rippleWave(rc, rTime);
+        float2 rUV2  = rc + float2(1.0 / RIPPLE_DELTA, 0.0);
         float  rdx   = RIPPLE_EMBOSS * (rcc1 - rippleWave(rUV2, rTime)) / RIPPLE_DELTA;
-        rUV2         = screenUV + float2(0.0, 1.0 / RIPPLE_DELTA);
+        rUV2         = rc + float2(0.0, 1.0 / RIPPLE_DELTA);
         float  rdy   = RIPPLE_EMBOSS * (rcc1 - rippleWave(rUV2, rTime)) / RIPPLE_DELTA;
         rippleOffset = float2(rdx, rdy) * 5.0 * shallowVis;
 
@@ -608,30 +677,16 @@ float4 main(OceanPixelInput input) : SV_TARGET
     alpha *= saturate(1.0 - (dist - GetCamera().z_far * 0.7) / (GetCamera().z_far * 0.3));
     alpha *= smoothstep(0.0, 0.05, input.uv.x) * smoothstep(1.0, 0.95, input.uv.x)
            * smoothstep(0.0, 0.05, input.uv.y) * smoothstep(1.0, 0.95, input.uv.y);
-    // ── TRUE SHORE DEPTH from the scene depth buffer (socrep 2026-10-04, pass 2) ─────────────
-    // pixelDepth comes from a 512x512 POINT-downsampled copy of the heightmap for the whole map, so
-    // near the coast it is off by metres, while the visible waterline is cut by the DEPTH TEST
-    // against the real terrain mesh. The fades below were therefore still at alpha 0.3..1 where
-    // the terrain actually pokes through — a hard edge no matter how wide the ramp. Here the
-    // opaque surface behind this pixel is reconstructed from texture_lineardepth (terrain
-    // included, see waterReflectionHF): along the same view ray, by similar triangles, it lies
-    // dist·sceneZ/waterZ from the camera, and its vertical distance below this (wave-displaced)
-    // water point is (that - dist)·V.y. It reaches exactly 0 at the rendered intersection, so a
-    // fade on min(pixelDepth, this) cannot leave a cut. Objects standing in the water (piers,
-    // pillars) get the same soft contact edge.
-    float shoreDepth = pixelDepth;
-    [branch]
-    if (GetCamera().texture_lineardepth_index >= 0 && V.y > 0.001)
-    {
-        const float sceneZ = texture_lineardepth.SampleLevel(sampler_point_clamp, screenUV, 0) * GetCamera().z_far;
-        const float waterZ = mul(GetCamera().view, float4(input.worldPos, 1.0)).z;
-        [branch]
-        if (sceneZ < GetCamera().z_far * 0.99 && waterZ > 1e-3)
-        {
-            const float sceneRay = dist * sceneZ / waterZ;
-            shoreDepth = min(shoreDepth, max(sceneRay - dist, 0.0) * V.y);
-        }
-    }
+    // ── TRUE SHORE DEPTH from the scene depth buffer ──────────────────────────────────────────
+    // The visible waterline is cut by the DEPTH TEST against the real terrain mesh, so every shore
+    // fade below runs on the water column measured against that mesh (sceneVertical, computed at
+    // the top of main): it reaches exactly 0 at the rendered intersection, and objects standing in
+    // the water (piers, pillars) get the same soft contact edge.
+    // 2026-10-05: no longer min(pixelDepth, sceneVertical). With the min, a heightmap that thought
+    // the point dry (coarse far CDLOD level, mirror resolution) zeroed the alpha of water the camera
+    // plainly sees over the seabed — the same gap as the old discard, only transparent instead of
+    // cut. The heightmap is the fallback only where there is no scene sample.
+    const float shoreDepth = sceneValid ? sceneVertical : pixelDepth;
 
     // Smooth shore edge: fades alpha from 0 to 1 over SHORE_FADE_WIDTH metres
     alpha *= smoothstep(0.0, SHORE_FADE_WIDTH, shoreDepth);
@@ -679,7 +734,9 @@ float4 main(OceanPixelInput input) : SV_TARGET
         }
 
         // Sync with wave crests: foam surges when a crest reaches the shore
-        float wavePulse = smoothstep(0.0, SEA_HEIGHT * 0.6, waveH0) * foamDistFade;
+        // Keyed on the LIVE ripple height: a calm sea's ripples barely pulse the surf, a storm's do.
+        const float pulseH = (oceanNormalHeight > 0.0) ? oceanNormalHeight : SEA_HEIGHT;
+        float wavePulse = smoothstep(0.0, pulseH * 0.6, waveH0) * foamDistFade;
 
         // Terrain slope at the waterline. This USED to arrive as an interpolated VS output, which
         // meant three heightmap SampleLevel calls on every vertex of the whole sea to serve a term
@@ -690,10 +747,12 @@ float4 main(OceanPixelInput input) : SV_TARGET
         [branch]
         if (terrainUVValid)
         {
+            // Same map the centre tap terrainEnc came from (the full-res one near coasts since
+            // 2026-10-05) — mixing the two would turn their resolution difference into "slope".
             const float gStep = 0.005;
-            const float hXn = bindless_textures_float[descriptor_index(oceanTerrainHeightmapIndex)]
+            const float hXn = bindless_textures_float[NonUniformResourceIndex(descriptor_index(terrainEncMap))]
                                   .SampleLevel(sampler_linear_clamp, tUV + float2(gStep, 0), 0);
-            const float hZn = bindless_textures_float[descriptor_index(oceanTerrainHeightmapIndex)]
+            const float hZn = bindless_textures_float[NonUniformResourceIndex(descriptor_index(terrainEncMap))]
                                   .SampleLevel(sampler_linear_clamp, tUV + float2(0, gStep), 0);
             const float dX = abs(hXn - terrainEnc) * terrainYRange;
             const float dZ = abs(hZn - terrainEnc) * terrainYRange;

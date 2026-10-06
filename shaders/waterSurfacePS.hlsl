@@ -56,6 +56,8 @@ WaterWaveParams FreshWaveParams(float pixelWorld, float2 warpOffset)
     p.midIterations = p.iterations;
     p.nearWeight = 1.0;
     p.nearDistort = 1.0; // dynamic water keeps its dual chain (the near-field gate is ocean-only)
+    p.travel = float2(0.0, 0.0); // wind travel (waterWavesHF note 7) is ocean-only
+    p.envelopeFixed = 0.0;       // legacy footprint-driven envelope (dynamic water unchanged)
     return p;
 }
 
@@ -178,8 +180,11 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth, float2 flowVel)
         [branch]
         if (waveLod > 0.001)
         {
+            // pixelWorld = 0: no footprint-driven warp boost. The warp DISPLACES the wave field, and a
+            // view-dependent displacement makes the crests slide when the camera moves (2026-10-06,
+            // same fix as oceanCDLOD_PS).
             const float2 waveWarp = WaterWaveWarp(input.worldPos.xz, waterWaveWarpAmount,
-                                                  waterWaveWarpFrequency, pixelWorld);
+                                                  waterWaveWarpFrequency, 0.0);
             const WaterWaveParams waveParams = FreshWaveParams(pixelWorld, waveWarp);
             const float  seaEps = max(0.05, pixelWorld * 1.5);
             const float3 waveN  = WaterWaveNormal(input.worldPos.xz, waveTime, seaEps, waveParams, waveH0);

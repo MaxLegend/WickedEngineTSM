@@ -204,15 +204,13 @@ CBUFFER(CDLODTerrainCB, CBSLOT_CDLOD_TERRAIN)
     // stale 512 here would put the crossfade one whole mip off on a 1024 pack.
     float  vtDetailTexDim;
 
-    // --- OCEAN OCCLUSION (baked, rides in the G channel of the sky-occlusion map) --------------
-    // The sea floor is under water FOREVER (the ocean level never moves), so the shading it
-    // deserves — darker with depth, the way a shelf reads through clear water — is a static
-    // function of the heightfield exactly like the sky occlusion, and it is baked next to it:
-    // terrainSkyOccIndex now points at an R8G8 map, R = sky visibility (unchanged), G = ocean
-    // attenuation (1 on dry land, falling toward OceanOcclusionParams::floor with depth below
-    // the ocean level). This weight multiplies the whole lit colour (ambient AND direct: the
-    // water column attenuates sunlight too), so 0 = off, 1 = the baked attenuation in full.
-    // Not applied to the DYNAMIC water's beds (rivers/lakes move and shrink).
+    // --- OCEAN OCCLUSION — seabed shading under the sea (PER PIXEL since 2026-10-06) ----------
+    // Multiplies the whole lit colour (ambient AND direct: the water column attenuates sunlight
+    // too) by a per-channel Beer-Lambert curve of the pixel's own depth below terrainOceanLevelY:
+    //   att.c = floor + (1 - floor) * exp(-depth * terrainOceanOccInvDepth * absorb.c)
+    // 0 = off, 1 = in full. Was a baked G channel of the 16 m/texel sky-occlusion map, which
+    // box-averaged the shallow shelf away (see SurfaceTerrain::OceanOcclusionParams). The CPU
+    // writes 0 when the map has no ocean. Not applied to the DYNAMIC water's beds.
     float  terrainOceanOccStrength;
 
     // DEBUG WIREFRAME (SurfaceTerrain::SetTerrainWireframe, 2026-09-19). The terrain writes no
@@ -232,6 +230,15 @@ CBUFFER(CDLODTerrainCB, CBSLOT_CDLOD_TERRAIN)
     // distance fades (distFadeEnd) and the ore parallax — both view-dependent — so those survive
     // only in the near field. 0 = legacy per-pixel overlays everywhere.
     int    vtOverlaysBaked;
+
+    // --- SEABED SHADING parameters (see terrainOceanOccStrength). Scalars only: appended to the
+    // end of the buffer, they can never be padded differently by HLSL and C++.
+    float  terrainOceanLevelY;       // world Y of the sea surface
+    float  terrainOceanOccInvDepth;  // 1 / e-folding depth of the reference channel, 1/m
+    float  terrainOceanOccFloor;     // attenuation the deepest floor converges to
+    float  terrainOceanAbsorbR;      // per-channel absorption multipliers (red is absorbed first)
+    float  terrainOceanAbsorbG;
+    float  terrainOceanAbsorbB;
 };
 
 #endif // WI_SHADERINTEROP_CDLOD_TERRAIN_H
