@@ -50,13 +50,30 @@ set(MIN_OpenImageDenoise_VERSION "2.0")
 # Цена: один короткоживущий процесс `cmake -E env` на файл. Отключается через
 # -DWICKED_ASCII_DIAGNOSTICS=OFF. Генератор Visual Studio *_COMPILER_LAUNCHER игнорирует.
 option(WICKED_ASCII_DIAGNOSTICS "Force English (ASCII) MSVC compiler diagnostics" ON)
-if(MSVC AND WICKED_ASCII_DIAGNOSTICS AND NOT CMAKE_GENERATOR MATCHES "Visual Studio")
+
+# Английский префикс /showIncludes имеет смысл только если рядом с cl.exe реально стоит
+# английский языковой пакет (каталог 1033). Иначе VSLANG=1033 игнорируется, cl.exe печатает
+# русский префикс, ninja его не узнаёт и теряет ВСЕ зависимости от заголовков (#deps 0) ->
+# объектники не пересобираются при правке .h. Постмортем 2026-10-04 (см. SocialistRepublic/
+# CMakeLists.txt). Без пакета оставляем автодетект префикса.
+set(_wicked_english_cl_pack TRUE)
+if(MSVC AND WICKED_ASCII_DIAGNOSTICS)
+    get_filename_component(_wicked_cl_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    if(NOT EXISTS "${_wicked_cl_dir}/1033/clui.dll")
+        set(_wicked_english_cl_pack FALSE)
+        message(WARNING "[WickedEngine] English MSVC language pack (1033) is NOT installed next to "
+                        "${CMAKE_CXX_COMPILER} - leaving the /showIncludes prefix on auto-detect so "
+                        "header dependency tracking keeps working.")
+    endif()
+endif()
+
+if(MSVC AND WICKED_ASCII_DIAGNOSTICS AND _wicked_english_cl_pack AND NOT CMAKE_GENERATOR MATCHES "Visual Studio")
     set(CMAKE_C_COMPILER_LAUNCHER   "${CMAKE_COMMAND}" -E env VSLANG=1033)
     set(CMAKE_CXX_COMPILER_LAUNCHER "${CMAKE_COMMAND}" -E env VSLANG=1033)
     set(CMAKE_CL_SHOWINCLUDES_PREFIX "Note: including file: ")
     message(STATUS "[WickedEngine] MSVC diagnostics: English (VSLANG=1033), deps prefix pinned to "
                    "'${CMAKE_CL_SHOWINCLUDES_PREFIX}'")
-elseif(MSVC AND WICKED_ASCII_DIAGNOSTICS)
+elseif(MSVC AND WICKED_ASCII_DIAGNOSTICS AND _wicked_english_cl_pack)
     message(STATUS "[WickedEngine] MSVC diagnostics: compiler launcher unsupported on the "
                    "'${CMAKE_GENERATOR}' generator - set VSLANG=1033 in the environment instead")
 endif()

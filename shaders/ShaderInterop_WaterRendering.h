@@ -206,6 +206,14 @@ CBUFFER(WaterSurfaceParams, CBSLOT_RENDERER_WATER_SURFACE)
     float waterSketchExposure;
     uint  waterSketchTonemap;
     float waterSketchPad;
+
+    // --- NEAR-FIELD REFRACTION (waterNearRefractionHF.hlsli) ----------------------------------
+    // Bindless SRV of RenderPath3D::rtWaterRefraction (full-res opaque scene copy taken right
+    // before this pass). -1 = off this frame (camera far from water / disabled in water.json).
+    int   waterNearRefrIndex;
+    float waterNearRefrDistance;   // m: full effect below 0.5x, gone at 1x
+    float waterNearRefrStrength;   // multiplier on the physical bottom shift
+    float waterNearRefrPad;
 };
 // Push constants for water surface rendering
 // struct WaterSurfacePushConstants

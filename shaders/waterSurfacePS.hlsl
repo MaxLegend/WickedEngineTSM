@@ -5,6 +5,7 @@
 #include "waterWavesHF.hlsli"
 #include "waterFlowWavesHF.hlsli"
 #include "waterReflectionHF.hlsli"
+#include "waterNearRefractionHF.hlsli"
 #include "lightingHF.hlsli"
 #include "iceSurfaceHF.hlsli"
 #include "socrepBiomeTintHF.hlsli"
@@ -64,7 +65,8 @@ WaterWaveParams FreshWaveParams(float pixelWorld, float2 warpOffset)
 // =============================================================================
 // LIQUID WATER SHADING — returns pre-fog (rgb, alpha). Caller applies fog once.
 // =============================================================================
-float4 ComputeWaterSurface(WaterPSInput input, float ppDepth, float2 flowVel)
+float4 ComputeWaterSurface(WaterPSInput input, float ppDepth, float2 flowVel,
+                           out WaterNearRefraction nearRefr)
 {
     float2 pixelUV = input.uv;
     float  edgeBlend = smoothstep(0.0, 1.0, saturate(ppDepth / 0.2));
@@ -270,6 +272,17 @@ float4 ComputeWaterSurface(WaterPSInput input, float ppDepth, float2 flowVel)
                                .SampleLevel(sampler_linear_clamp, refrUV, 2.0).rgb;
         float3 extinction = calculateExtinction(opticalDepth, extinctionColor);
         underwaterC       = refracted * refractTint * extinction + underwaterC * (1.0 - extinction);
+    }
+
+    // ── Near-field refraction (waterNearRefractionHF) ─────────────────────────
+    // Only the WAVE part of the slope distorts: the grid normal is the river's macro tilt, which
+    // is static and would just shift the bed by a constant instead of making it wobble.
+    {
+        const float2 waveSlope = -N.xz / max(N.y, 0.2) + gridN.xz / max(gridN.y, 0.2);
+        nearRefr = SampleWaterNearRefraction(waterNearRefrIndex, input.worldPos, input.pos.z,
+                                             screenUV, waveSlope, ppDepth, dist,
+                                             waterNearRefrDistance, waterNearRefrStrength,
+                                             GetTime()); // real time: the wobble must not speed up with the calendar
     }
 
     // ── Shading ───────────────────────────────────────────────────────────────
@@ -638,6 +651,9 @@ float4 main(WaterPSInput input) : SV_TARGET
     // ── Per-cell freeze STATE (cooled, from flow.y): blend water vs ice locally ──
     float  freeze = saturate((float)flow.y);
     float4 surf;
+    WaterNearRefraction nearRefr;
+    nearRefr.color  = float3(0, 0, 0);
+    nearRefr.weight = 0.0;   // stays 0 on solid ice (ice is not a wavy interface)
     // Screen footprint taken in UNIFORM flow (before the freeze branch): the ice shading needs
     // it for its crack LOD, and derivatives inside a divergent branch are undefined.
     const float icePixelWorld = WaterWavePixelFootprint(input.worldPos);
@@ -671,7 +687,7 @@ float4 main(WaterPSInput input) : SV_TARGET
     }
     else
     {
-        surf = ComputeWaterSurface(input, ppDepth, flowVel);    // liquid
+        surf = ComputeWaterSurface(input, ppDepth, flowVel, nearRefr);    // liquid
         [branch]
         if (freeze > 0.001)
         {
@@ -679,6 +695,7 @@ float4 main(WaterPSInput input) : SV_TARGET
                                            ppDepth, freeze, fresnelPower, ICE_LEGACY_REFL_SCALE, specularPower,
                                            maxVisibleDepth, icePixelWorld);
             surf = lerp(surf, ice, freeze);                     // boundary blend
+            nearRefr.weight *= 1.0 - freeze;                    // ice does not wobble
         }
     }
 
@@ -689,6 +706,9 @@ float4 main(WaterPSInput input) : SV_TARGET
     // is point -> camera, so the un-negated V used to sample the sky/inscattering on the wrong side.
     half4  fogPart = GetFog(dist, GetCamera().position, -V);
     surf.rgb = lerp(surf.rgb, fogPart.rgb, fogPart.a);
+
+    // Near-field distorted see-through — after fog (the scene copy is already fogged).
+    surf = WaterCompositeNearRefraction(surf, nearRefr);
 
     return saturateMediump(surf);
 }

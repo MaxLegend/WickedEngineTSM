@@ -16,6 +16,7 @@
 #include "waterSurfaceHF.hlsli"
 #include "waterWavesHF.hlsli"
 #include "waterReflectionHF.hlsli"
+#include "waterNearRefractionHF.hlsli"
 #include "lightingHF.hlsli"
 #include "oceanCDLOD_Common.hlsli"
 #include "iceSurfaceHF.hlsli"
@@ -822,6 +823,15 @@ float4 main(OceanPixelInput input) : SV_TARGET
 
     float4 result = float4(finalColor, alpha);
 
+    // ── Near-field refraction (waterNearRefractionHF) ─────────────────────────
+    // The sea's base normal is flat up, so the whole tilt of N is wave slope. shoreDepth is the
+    // RENDERED water column (0 at the visible waterline) → no shift there → seamless shoreline.
+    WaterNearRefraction nearRefr = SampleWaterNearRefraction(
+        oceanNearRefrIndex, input.worldPos, input.pos.z, screenUV,
+        -N.xz / max(N.y, 0.2), shoreDepth, dist,
+        oceanNearRefrDistance, oceanNearRefrStrength,
+        GetTime()); // real time: the wobble must not speed up with the calendar
+
     // ── Sea ice — drifting floes (NOT a solid sheet) ──
     // Freeze locally at oceanFreezePoint, then break the cover into FLOES via a slow large-scale
     // noise mask so open-water "leads" remain between ice patches — unlike the dynamic-water ice
@@ -850,6 +860,7 @@ float4 main(OceanPixelInput input) : SV_TARGET
                                                oceanFresnelPower, ICE_LEGACY_REFL_SCALE, oceanSpecularPower,
                                                oceanMaxVisibleDepth, pixelWorld);
                 result = lerp(result, ice, effFreeze);
+                nearRefr.weight *= 1.0 - effFreeze; // floes do not wobble
             }
         }
     }
@@ -858,6 +869,9 @@ float4 main(OceanPixelInput input) : SV_TARGET
     // -V: GetFog takes the RAY direction (camera -> point); V here is point -> camera.
     half4 fogPart = GetFog(dist, GetCamera().position, -V);
     result.rgb    = lerp(result.rgb, fogPart.rgb, fogPart.a);
+
+    // Near-field distorted see-through — after fog (the scene copy is already fogged).
+    result = WaterCompositeNearRefraction(result, nearRefr);
 
     return saturateMediump(result);
 }

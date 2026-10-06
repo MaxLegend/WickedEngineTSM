@@ -30,6 +30,7 @@ namespace wi
 		rtSSR = {};
 		rtSceneCopy = {};
 		rtSceneCopy_tmp = {};
+		rtWaterRefraction = {};
 		rtWaterRipple = {};
 		rtParticleDistortion_render = {};
 		rtParticleDistortion = {};
@@ -2612,6 +2613,52 @@ namespace wi
 		// (which does its own) also ran.
 		bool sceneCopyFresh = false;
 
+		// MODIFY (socrep) - NEAR-FIELD WATER REFRACTION copy (see rtWaterRefraction). Full-res,
+		// plain CopyResource of rtMain; made before the custom ocean and again before the custom
+		// water only if something was drawn into rtMain in between (refrCopyFresh).
+		waterNearRefractionIndex = -1;
+		bool refrCopyFresh = false;
+		auto copyForNearRefraction = [&]() {
+			if (!waterNearRefractionRequested || refrCopyFresh)
+				return;
+			if (!rtWaterRefraction.IsValid() ||
+				rtWaterRefraction.desc.width != rtMain.desc.width ||
+				rtWaterRefraction.desc.height != rtMain.desc.height ||
+				rtWaterRefraction.desc.format != rtMain.desc.format)
+			{
+				TextureDesc d;
+				d.format = rtMain.desc.format;
+				d.width = rtMain.desc.width;
+				d.height = rtMain.desc.height;
+				d.mip_levels = 1;
+				d.bind_flags = BindFlag::SHADER_RESOURCE;
+				if (!device->CreateTexture(&d, nullptr, &rtWaterRefraction))
+				{
+					wi::backlog::post("[RenderPath3D::RenderTransparents] rtWaterRefraction creation failed — near-field water refraction off",
+						wi::backlog::LogLevel::Error);
+					return;
+				}
+				device->SetName(&rtWaterRefraction, "rtWaterRefraction");
+				wi::backlog::post("[RenderPath3D::RenderTransparents] rtWaterRefraction created " +
+					std::to_string(d.width) + "x" + std::to_string(d.height), wi::backlog::LogLevel::Default);
+			}
+			device->EventBegin("Copy scene for near water refraction", cmd);
+			GPUBarrier pre[] = {
+				GPUBarrier::Image(&rtMain, rtMain.desc.layout, ResourceState::COPY_SRC),
+				GPUBarrier::Image(&rtWaterRefraction, rtWaterRefraction.desc.layout, ResourceState::COPY_DST),
+			};
+			device->Barrier(pre, arraysize(pre), cmd);
+			device->CopyResource(&rtWaterRefraction, &rtMain, cmd);
+			GPUBarrier post[] = {
+				GPUBarrier::Image(&rtMain, ResourceState::COPY_SRC, rtMain.desc.layout),
+				GPUBarrier::Image(&rtWaterRefraction, ResourceState::COPY_DST, rtWaterRefraction.desc.layout),
+			};
+			device->Barrier(post, arraysize(post), cmd);
+			device->EventEnd(cmd);
+			waterNearRefractionIndex = device->GetDescriptorIndex(&rtWaterRefraction, SubresourceType::SRV);
+			refrCopyFresh = true;
+		};
+
 		// Draw only the ocean first, fog and lightshafts will be blended on top:
 		if (scene->weather.IsOceanEnabled() && scene->ocean.IsValid() && (!scene->ocean.IsOccluded() || !wi::renderer::GetOcclusionCullingEnabled()))
 		{
@@ -2649,6 +2696,8 @@ namespace wi
 				device->EventEnd(cmd);
 			}
 
+			copyForNearRefraction(); // before the CB update: it publishes waterNearRefractionIndex
+
 			device->EventBegin("Update Ocean Constants", cmd);
 			if (oceanUpdateCallback)
 				oceanUpdateCallback(cmd);
@@ -2668,6 +2717,7 @@ namespace wi
 			oceanRenderCallback(cmd);
 
 			device->RenderPassEnd(cmd);
+			refrCopyFresh = false; // the sea is in rtMain now
 		}
 
 		// (socrep 2026-10-06) The cloud layer used to be drawn HERE, before snow and the custom
@@ -2701,6 +2751,7 @@ namespace wi
 
 
 			device->RenderPassEnd(cmd);
+			refrCopyFresh = false; // snow on a lake bed must show through the water
 
 		}
 
@@ -2711,6 +2762,8 @@ namespace wi
 			device->EventBegin("Copy scene for water refraction", cmd);
 			wi::renderer::Postprocess_Downsample4x(rtMain, rtSceneCopy, cmd);
 			device->EventEnd(cmd);
+
+			copyForNearRefraction(); // no-op when still fresh from the ocean copy
 
 			device->EventBegin("Update Water Constants", cmd);
 			if (customWaterUpdateCallback)

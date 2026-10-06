@@ -184,6 +184,14 @@ CBUFFER(CDLODOceanCB, CBSLOT_RENDERER_OCEAN_SURFACE)
     float  oceanSwellSpread;        // cos^n directional spreading exponent of the swell trains
     float  oceanDisplaceShoreBand;  // m: |total displacement| ceiling; the VS shore fade uses it
     float  _oceanWindPad;
+
+    // --- NEAR-FIELD REFRACTION (waterNearRefractionHF.hlsli) ----------------------------------
+    // Bindless SRV of RenderPath3D::rtWaterRefraction (full-res opaque scene copy taken right
+    // before the ocean pass). -1 = off this frame.
+    int    oceanNearRefrIndex;
+    float  oceanNearRefrDistance;   // m: full effect below 0.5x, gone at 1x
+    float  oceanNearRefrStrength;   // multiplier on the physical bottom shift
+    float  _oceanNearRefrPad;
 };
 
 #ifdef __cplusplus
@@ -299,8 +307,13 @@ struct CDLODOceanCB_Data
     float     oceanSwellSpread;
     float     oceanDisplaceShoreBand;
     float     _oceanWindPad;
+
+    int32_t   oceanNearRefrIndex;
+    float     oceanNearRefrDistance;
+    float     oceanNearRefrStrength;
+    float     _oceanNearRefrPad;
 };
-static_assert(sizeof(CDLODOceanCB_Data) == 480, "CDLODOceanCB_Data size mismatch with HLSL");
+static_assert(sizeof(CDLODOceanCB_Data) == 496, "CDLODOceanCB_Data size mismatch with HLSL");
 #endif
 
 #endif // WI_SHADERINTEROP_CDLOD_OCEAN_H

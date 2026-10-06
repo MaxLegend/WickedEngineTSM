@@ -120,6 +120,12 @@ namespace wi
 		wi::graphics::Texture rtSSGI; // standard screen-space GI results
 		wi::graphics::Texture rtSceneCopy; // contains the rendered scene that can be fed into transparent pass for distortion effect
 		wi::graphics::Texture rtSceneCopy_tmp; // temporary for gaussian mipchain
+		// MODIFY (socrep) - NEAR-FIELD WATER REFRACTION. Full internal-resolution copy of rtMain
+		// (no mips) taken right before the custom ocean and the custom water passes, sampled at a
+		// wave-displaced uv by waterNearRefractionHF.hlsli. rtSceneCopy is 1/4 res and read at mip 2
+		// there, i.e. useless when the camera is a few metres above the water. Created lazily on
+		// the first requested frame, dropped on resize; copies happen only while requested.
+		mutable wi::graphics::Texture rtWaterRefraction; // mutable: (re)created inside the const RenderTransparents
 		wi::graphics::Texture rtWaterRipple; // water ripple sprite normal maps are rendered into this
 		wi::graphics::Texture rtParticleDistortion_render; // contains distortive particles (can be MSAA)
 		wi::graphics::Texture rtParticleDistortion; // contains distortive particles
@@ -370,6 +376,14 @@ namespace wi
 		void setFSREnabled(bool value);
 		void setFSR2Enabled(bool value);
 		void setFSR2Preset(FSR2_Preset preset); // this will modify resolution scaling and sampler lod bias
+
+		// MODIFY (socrep) - set by the game each frame BEFORE Render: true = the camera is close
+		// enough to visible water for the near-field refraction, so rtWaterRefraction is (re)filled
+		// before the ocean / water passes. False = no copy, no cost (shaders get index -1).
+		bool waterNearRefractionRequested = false;
+		// Bindless SRV of rtWaterRefraction for THIS frame, or -1. Valid inside oceanUpdateCallback /
+		// customWaterUpdateCallback (the copy is made right before each of them).
+		mutable int waterNearRefractionIndex = -1; // mutable: published from the const RenderTransparents
 
 		// MODIFY - callback for rendering water
 		std::function<void(wi::graphics::CommandList)> customWaterRenderCallback;
