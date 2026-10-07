@@ -589,6 +589,24 @@ static const float ROAD_END_ENC_RANGE_M  = 8.0f;
 // past the k = 2.5 m where the fillet could act at all — so the transition itself is invisible.
 static const float ROAD_JOINT_ZONE_M     = 4.0f;
 
+// KERB-EDGE MODE (socrep 2026-10-07) — a road with SIDEWALKS ends on its kerb, not on a soft shoulder.
+//
+// The sidewalk is an opaque raised mesh (RoadSDFSystem::BuildRibbonMeshes, resources/data/transport/
+// sidewalks.json) whose kerb face stands exactly on the ribbon's kerb line. The ribbon is a DECAL:
+// no depth write, GREATER test with a positive slope-scaled bias (ROAD_DEPTH_*), so any of its
+// pixels lying over the pavement's footprint wins the depth test once the slope bias outgrows the
+// 15 cm kerb — at distance and grazing angles. Its normal edge reaches gravel pad + ground fade +
+// break-up = ~2 m past the kerb, which is precisely the defect of the archived sidewalk.
+// So such a ribbon carries kerbMode in its vertex colour ALPHA:
+//     A = 1 - kerbMode      (255 = ordinary road, 0 = road with sidewalks)
+// WHITE (no colour stream: legacy grid, BridgeSystem deck) decodes to kerbMode = 0, i.e. no change.
+// With kerbMode = 1 the PS drops the gravel pad, the edge fade, the edge break-up and the junction
+// fillet (a sidewalk corner is square at J1; a rounded asphalt corner would slide under it), and
+// shifts the anti-aliasing ramp INSIDE the kerb (it ends at dOwn = 0 instead of straddling it), so
+// not one painted pixel lies past the kerb line. The apron (another road's body under us) and the
+// dead-end cap are untouched. The contact-AO band at the edge narrows to this gutter strip.
+static const float ROAD_KERB_CONTACT_AO_M = 0.25f;
+
 // Band period, in metres ACROSS the carriageway, of the black/white test pattern drawn by road
 // debug mode 15 (UV_V1). It was the surface itself for one iteration, before the real material set
 // replaced it; it survives as the fastest visual check on the LATERAL axis, because a coordinate
@@ -722,7 +740,15 @@ static const int ROAD_DEBUG_RIBBON_CODE  = 12; // Decoded ribbon code / slice pe
 // keeps the paper bare inside. RoadSDFSystem::SetPlanningMode switches every chunk material here
 // and back (the previous mode is restored), the same userdata.z path the debug modes use.
 static const int ROAD_DEBUG_SKETCH       = 13;
-static const int ROAD_DEBUG_LAST         = 13; // highest enumerated mode (UI / SetShaderDebugMode range)
+// KERB EDGE (socrep 2026-10-07) — the sidewalk kerb-edge mode, per pixel, opaque, BEFORE the
+// coverage discard (pixels the shader would throw away are not painted at all):
+//   GREY   ordinary ribbon (soft shoulder: gravel pad + ground fade + break-up)
+//   GREEN  kerb-edge ribbon (vertex colour A = 0: a road with sidewalks — the strip ends ON the kerb)
+//   RED    a FULLY kerb-edge pixel PAST the kerb line that still has its own surface painted. That is
+//          exactly what the old sidewalk lost to: a decal lapping onto the raised pavement, winning
+//          the depth test through the slope bias with distance. NORM: no red anywhere.
+static const int ROAD_DEBUG_KERB_EDGE    = 14;
+static const int ROAD_DEBUG_LAST         = 14; // highest enumerated mode (UI / SetShaderDebugMode range)
 
 // TEXEL-DENSITY CHECKER (Texel Density debug panel). userdata.z carries ONE int and all four
 // userdata slots are already taken (SDF index / texScale / debug mode / road-type buffer), so

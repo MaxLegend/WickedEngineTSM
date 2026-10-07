@@ -474,6 +474,11 @@ float4 main(PixelInput input) : SV_TARGET
     float  wSeam    = onRibbon ? saturate(1.0f - input.color.b) : 0.0f;
     // Fillet suppression: fully off within 2 m of the seam, back to normal at ROAD_JOINT_ZONE_M.
     float  jointSup = smoothstep(0.0f, 0.5f, wSeam);
+    // KERB-EDGE MODE (socrep 2026-10-07): A = 1 - kerbMode, 1 on a road with sidewalks. The strip
+    // then ends ON the kerb: no pad, no fade, no break-up, no fillet, AA inside the kerb line. White
+    // (no colour stream) = 0 = unchanged. See ROAD_KERB_CONTACT_AO_M. Footpaths never carry it.
+    // (NOT `kerbW` — that name is the gravel-pad handover width of section 3d-ter.)
+    float  kerbMode = (onRibbon && !ribbonPed) ? saturate(1.0f - input.color.a) : 0.0f;
 
     // uvset_1.x is the SDF array slice on the grid mesh and on the legacy BridgeSystem deck; on a
     // ribbon that slot holds the lateral instead, and the slice travels in the packed atlas code
@@ -665,7 +670,10 @@ float4 main(PixelInput input) : SV_TARGET
     // ROAD_JUNCTION_FAR, h is 0, and dSmooth is bit-for-bit d1.
     // NOT AT A CONTINUATION JOINT (socrep 2026-09-26): two roads meeting end to end are not a
     // corner, and the smooth-min there only swelled both kerbs around the seam (jointSup above).
-    float hSmooth = saturate((ROAD_JUNCTION_FILLET_M - roadGap) / ROAD_JUNCTION_FILLET_M) * (1.0f - jointSup);
+    // NOR ON A KERB-EDGE ROAD (socrep 2026-10-07): its sidewalk corner is square (J1), and a rounded
+    // asphalt corner would slide under the raised corner block and win the depth test at distance.
+    float hSmooth = saturate((ROAD_JUNCTION_FILLET_M - roadGap) / ROAD_JUNCTION_FILLET_M) * (1.0f - jointSup) *
+                    (1.0f - kerbMode);
     float dSmooth = d1 - hSmooth * hSmooth * ROAD_JUNCTION_FILLET_M * 0.25f;
 
     // A PAVEMENT GETS NO FILLET (socrep 2026-09-10). The fillet rounds the corner where two
@@ -675,7 +683,8 @@ float4 main(PixelInput input) : SV_TARGET
     // Nor at a continuation joint: there the clamp only let the other road's flat end-cap corner
     // poke past my kerb (the second half of the swelling).
     float kFillet = (onRibbon && ribbonPed) ? 0.0f
-                                            : min(ROAD_CORNER_FILLET_M, ROAD_RIBBON_MARGIN_M) * (1.0f - jointSup);
+                                            : min(ROAD_CORNER_FILLET_M, ROAD_RIBBON_MARGIN_M) * (1.0f - jointSup) *
+                                              (1.0f - kerbMode);
     float dCov    = min(dOwn, max(dSmooth, dOwn - kFillet));
 
     // EDGE BREAK-UP (socrep 2026-09-10) — wobble the FIELD, not the alpha.
@@ -701,7 +710,8 @@ float4 main(PixelInput input) : SV_TARGET
     // ROAD_END_NOISE_M over the end zone. Same noise field, same single ramp — only the amplitude.
     float edgeNoiseM  = ribbonPed ? lerp(ROAD_PATH_EDGE_NOISE_M, ROAD_PATH_END_NOISE_M, wEnd)
                                   : lerp(ROAD_EDGE_NOISE_M,      ROAD_END_NOISE_M,      wEnd);
-    dCov += edgeNoise * edgeNoiseM * noiseFade;
+    // A kerb is a laid stone line: no break-up on a kerb-edge road.
+    dCov += edgeNoise * edgeNoiseM * noiseFade * (1.0f - kerbMode);
 
     // THE ROAD'S EDGE INTO THE GROUND (socrep 2026-09-09) — one ramp, not two.
     //
@@ -730,7 +740,8 @@ float4 main(PixelInput input) : SV_TARGET
     // At a DEAD END the bed runs out past the last slab: the pad widens from the side value to
     // ROAD_END_PAD_M over the end zone (socrep 2026-09-14). Still the same one ramp, started
     // further out — and still gated by padFree below, so it never lands on another road's body.
-    float padOuter = hasPad ? lerp(ROAD_GRAVEL_PAD_M, ROAD_END_PAD_M, wEnd) : 0.0f;
+    // No bed past a kerb: the pavement stands there (kerb-edge mode, socrep 2026-10-07).
+    float padOuter = hasPad ? lerp(ROAD_GRAVEL_PAD_M, ROAD_END_PAD_M, wEnd) * (1.0f - kerbMode) : 0.0f;
 
     float ownAA   = clamp(fwidth(dCov) * 1.5f, 0.01f, 2.0f);
     // On a deck the ground fade collapses to the AA floor: the asphalt ends at the kerb line
@@ -741,8 +752,12 @@ float4 main(PixelInput input) : SV_TARGET
     float edgeFadeM = ribbonDeck ? 0.0f
                     : (ribbonPed ? lerp(ROAD_PATH_EDGE_FADE_M, ROAD_PATH_END_FADE_M, wEnd)
                                  : lerp(ROAD_EDGE_FADE_M,      ROAD_END_FADE_M,      wEnd));
-    float fadeEnd = padOuter + max(edgeFadeM, ownAA);
-    float aOwn    = 1.0f - smoothstep(padOuter - ownAA, fadeEnd, dCov);
+    edgeFadeM *= (1.0f - kerbMode);   // kerb-edge road: the asphalt ends on the kerb, no ground fade
+    // KERB SHIFT: with kerbMode = 1 the AA ramp runs [-2 ownAA, 0] instead of [-ownAA, +ownAA], so
+    // the last painted pixel is still on our side of the kerb line (ROAD_KERB_CONTACT_AO_M note).
+    float kerbShift = ownAA * kerbMode;
+    float fadeEnd = padOuter + max(edgeFadeM, ownAA) - kerbShift;
+    float aOwn    = 1.0f - smoothstep(padOuter - ownAA - kerbShift, fadeEnd, dCov);
 
     // UNION coverage — the fallback for everything that carries no road frame: the legacy grid
     // mesh and the bridge decks. Clamp edgeAA or a sharp SDF step (the dirty-rect boundary, where
@@ -844,6 +859,21 @@ float4 main(PixelInput input) : SV_TARGET
         // NOWHERE near a crossing / T-junction.
         if (codeMix <= 0.02f && onRibbon) cc = lerp(cc, float3(1.0f, 0.45f, 0.0f), jointSup);
         return saturateMediump(float4(RoadDebugDisplay(cc, dbgExposure, dbgTonemap), 1.0f));
+    }
+
+    // Mode 14: KERB EDGE (socrep 2026-10-07) — legend in ShaderInterop_RoadSDF.h. Only pixels the
+    // normal path would PAINT are shown (a discarded pixel cannot cover a pavement), opaque.
+    // RED = a fully kerb-edge pixel past the kerb line that still has its OWN surface on it.
+    [branch]
+    if (debugMode == ROAD_DEBUG_KERB_EDGE)
+    {
+        if (killEdge || killHeight)
+            discard;
+        float3 kc = float3(0.35f, 0.35f, 0.35f);                                   // GREY: soft shoulder
+        if (kerbMode > 0.01f) kc = lerp(kc, float3(0.05f, 0.75f, 0.15f), kerbMode); // GREEN: kerb edge
+        if (kerbMode > 0.99f && dOwn > 0.0f && aOwn > 0.004f)
+            kc = float3(1.0f, 0.0f, 0.0f);                                          // RED: past the kerb
+        return saturateMediump(float4(RoadDebugDisplay(kc, dbgExposure, dbgTonemap), 1.0f));
     }
 
     // WIREFRAME keeps every triangle. The coverage discard would throw away exactly the geometry
@@ -1451,7 +1481,8 @@ float4 main(PixelInput input) : SV_TARGET
     // lateral distance at all, so the band is switched off there rather than fed garbage.
     // -------------------------------------------------------------------------
     {
-        float contactBand = max(ROAD_CONTACT_AO_M, ownAA);
+        // Kerb-edge road: a narrow gutter at the kerb's foot instead of the shoulder band.
+        float contactBand = max(lerp(ROAD_CONTACT_AO_M, ROAD_KERB_CONTACT_AO_M, kerbMode), ownAA);
         float contact     = onRibbon
                           ? saturate((dCov - (fadeEnd - contactBand)) / contactBand)
                           : 0.0f;
