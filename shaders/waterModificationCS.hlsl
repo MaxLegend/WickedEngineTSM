@@ -20,8 +20,31 @@ PUSHCONSTANT(modParams, WaterModificationPushConstants);
 // This frame's modification list (add/remove entries, modParams.modCount valid).
 StructuredBuffer<WaterModificationEntry> modifications : register(t0);
 
+// Per-cell LOCAL TEMPERATURE °C (low-res field, same buffer the simulation binds as its t2).
+// Gates the snowmelt sheet: no meltwater in biomes that are below the melt threshold.
+StructuredBuffer<float> waterTemperatureField : register(t1);
+
 // Input/Output: Water state buffer
 RWStructuredBuffer<WaterCell> waterBuffer : register(u0);
+
+// Bilinear sample of the temperature field at a grid UV in [0..1].
+// MUST stay identical to SampleTemperatureField in waterSimulationCS.hlsl — the gate and the
+// freeze target have to agree on what "this cell's temperature" is.
+float SampleTemperatureField(float2 uv)
+{
+    float2 p  = saturate(uv) * (float)(WATER_FREEZE_FIELD_DIM - 1);
+    int2   i0 = (int2)floor(p);
+    float2 f  = p - (float2)i0;
+    int x0 = clamp(i0.x, 0, WATER_FREEZE_FIELD_DIM - 1);
+    int z0 = clamp(i0.y, 0, WATER_FREEZE_FIELD_DIM - 1);
+    int x1 = min(x0 + 1, WATER_FREEZE_FIELD_DIM - 1);
+    int z1 = min(z0 + 1, WATER_FREEZE_FIELD_DIM - 1);
+    float a = waterTemperatureField[z0 * WATER_FREEZE_FIELD_DIM + x0];
+    float b = waterTemperatureField[z0 * WATER_FREEZE_FIELD_DIM + x1];
+    float c = waterTemperatureField[z1 * WATER_FREEZE_FIELD_DIM + x0];
+    float d = waterTemperatureField[z1 * WATER_FREEZE_FIELD_DIM + x1];
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
 
 // Thread group size: 8x8 threads
 [numthreads(8, 8, 1)]
@@ -64,10 +87,16 @@ void main(uint3 DTid : SV_DispatchThreadID)
     // sum exactly like any two discs would. Skipped on ground under the ocean (see
     // uniformMinTerrainY): meltwater on the sea floor is invisible and would latch the
     // simulation's "grid has content" flag forever.
+    // Also skipped where the LOCAL temperature is at or below uniformMinTempC: the melt rate is
+    // decided from the camera's biome, but the sheet covers the whole map, and a polar biome
+    // below zero must not receive meltwater just because the camera stands in a warm one.
     [branch]
     if (modParams.uniformAmount != 0.0 && cell.terrainHeight > modParams.uniformMinTerrainY)
     {
-        addTotal += modParams.uniformAmount;
+        float2 freezeUV = float2((float)DTid.x / (float)max(modParams.gridWidth  - 1, 1u),
+                                 (float)DTid.y / (float)max(modParams.gridHeight - 1, 1u));
+        if (SampleTemperatureField(freezeUV) > modParams.uniformMinTempC)
+            addTotal += modParams.uniformAmount;
     }
 
     if (abs(addTotal) < 1e-9)

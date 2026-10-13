@@ -203,7 +203,15 @@ struct WaterModificationPushConstants
     // permanent "the grid has content" latch that would never let the simulation park again.
     // (The archived snowMeltToWaterCS had the same gate hardcoded as `terrainHeight <= 0`.)
     float uniformMinTerrainY;
-    float3 padding1;
+
+    // LOCAL-TEMPERATURE GATE for uniformAmount (socrep). The sheet is only added to cells whose
+    // local temperature (bilinear sample of the freeze field = ClimateSystem::GetTemperatureAt,
+    // °C) is ABOVE this value. Without it the melt rate — which is decided from the temperature
+    // at the CAMERA's biome — flooded every biome on the map, including the ones that sit below
+    // zero. Pass a very low value (-1000) to disable the gate.
+    // Took the first slot of the former float3 padding1 (the 48-byte budget is unchanged).
+    float uniformMinTempC;
+    float2 padding1;
 };
 // Constant buffer for water rendering parameters
 CBUFFER(WaterRenderParams, CBSLOT_RENDERER_WATER)
