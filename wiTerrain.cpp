@@ -1905,8 +1905,8 @@ void Terrain::Generation_Update(const CameraComponent& camera)
 				if (data_available_CPU)
 				{
 					uint32_t page_count = 0;
-					uint32_t lod_offsets[10] = {};
-					for (uint32_t i = 0; i < vt->lod_count; ++i)
+					uint32_t lod_offsets[SVT_MAX_LOD_COUNT] = {};   // was a hard 10: overran past 256 tiles/side
+					for (uint32_t i = 0; i < std::min<uint32_t>(vt->lod_count, SVT_MAX_LOD_COUNT); ++i)
 					{
 						const uint32_t l_width = std::max(1u, width >> i);
 						const uint32_t l_height = std::max(1u, height >> i);
@@ -2029,6 +2029,8 @@ void Terrain::Generation_Update(const CameraComponent& camera)
 			cb.width = vt->residency->residencyMap.desc.width;
 			cb.height = vt->residency->residencyMap.desc.height;
 			cb.pageBufferRO = device->GetDescriptorIndex(&vt->residency->pageBuffer, SubresourceType::SRV);
+			cb.cellCount = 0;   // whole map (region update is SurfaceTerrain-only; cellList left unused)
+			cb.cellShift = 0;
 			for (uint mip = 0; mip < arraysize(cb.residencyTextureRW_mips); ++mip)
 			{
 				if (mip < vt->lod_count)

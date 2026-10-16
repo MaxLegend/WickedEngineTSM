@@ -371,20 +371,39 @@ namespace wi::scene
 				ArmatureComponent& armature = armatures[args.jobIndex];
 				skinningAllocator.fetch_add(uint32_t(armature.boneCollection.size() * sizeof(ShaderTransform)));
 			});
+		}
 
-			wi::jobsystem::Execute(ctx, [&](wi::jobsystem::JobArgs args) {
-				// Must not keep inactive instances, so init them for safety.
-				// MODIFY (socrep perf): object slots are NOT pre-filled any more — RunObjectUpdateSystem
-				// writes every object slot itself (init() for an object without a valid mesh), and
-				// only when it changed (dirty-range upload). Pre-filling them here was ~14 MB of
-				// write-combined stores per frame AND would overwrite the unchanged slots.
-				ShaderMeshInstance inst;
-				inst.init();
-				for (size_t i = objects.GetCount(); i < instanceArraySize; ++i)
-				{
-					std::memcpy(instanceArrayMapped + i, &inst, sizeof(inst));
-				}
-			});
+		// Must not keep inactive instances, so init them for safety.
+		// MODIFY (socrep perf): object slots are NOT pre-filled any more — RunObjectUpdateSystem
+		// writes every object slot itself (init() for an object without a valid mesh), and
+		// only when it changed (dirty-range upload). Pre-filling them here was ~14 MB of
+		// write-combined stores per frame AND would overwrite the unchanged slots.
+		// MODIFY (socrep 2026-10-16): the NON-object slots (hair, emitters, impostor, rain) are
+		// initialised on EVERY Update, not only when dt > 0. They are flagged dirty and copied to
+		// the GPU every frame, while an inactive emitter never writes its own slot — so a dt = 0
+		// Update (ImportModel_FBX into the main scene mid-frame: infra templates, bridges) that grew
+		// the instance buffer used to send that slot's uninitialised memory to the GPU, and
+		// "Meshlet prepare" looped on a garbage baseGeometryCount until the TDR (DEVICE_HUNG).
+		// The systems that own these slots run on every Update and write them after this job.
+		wi::jobsystem::Execute(ctx, [&](wi::jobsystem::JobArgs args) {
+			ShaderMeshInstance inst;
+			inst.init();
+			for (size_t i = objects.GetCount(); i < instanceArraySize; ++i)
+			{
+				std::memcpy(instanceArrayMapped + i, &inst, sizeof(inst));
+			}
+		});
+		if (dt <= 0)
+		{
+			// Proof line (once per session): the dt = 0 path that used to skip this init is live.
+			static bool s_announced = false;
+			if (!s_announced && instanceArraySize > objects.GetCount())
+			{
+				s_announced = true;
+				wi::backlog::post("[Scene::Update] dt=0 update: " + std::to_string(instanceArraySize - objects.GetCount()) +
+					" non-object instance slot(s) initialised (hair/emitters/impostor/rain) — no uninitialised slot reaches the GPU",
+					wi::backlog::LogLevel::Success);
+			}
 		}
 
 		RunCharacterUpdateSystem(ctx);

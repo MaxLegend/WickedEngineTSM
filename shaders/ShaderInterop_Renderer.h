@@ -256,13 +256,23 @@ enum TEXTURESLOT
 };
 
 // Largest lod chain a sparse virtual texture can have, i.e. the size of the per-lod scratch arrays
-// in virtualTextureTileAllocateCS / virtualTextureTileRequestsCS / virtualTextureResidencyUpdateCS
-// and of VirtualTextureResidencyUpdateCB::residencyTextureRW_mips. lodCount = log2(tiles per side)
-// + 1 packed level, so 13 covers up to 4096 tiles/side (a 1048576-texel virtual image) — far past
-// what the page-buffer bookkeeping can carry, which is the real practical limit.
+// in virtualTextureTileAllocateCS / virtualTextureTileRequestsCS / virtualTextureResidencyUpdateCS /
+// socvtTileRequestsCS and of VirtualTextureResidencyUpdateCB::residencyTextureRW_mips.
+// lodCount = log2(tiles per side) + 1 real level + 1 packed level:
+//   1024 tiles/side (262144 texels)  -> 12
+//   2048 tiles/side (524288 texels)  -> 13
+//   4096 tiles/side (1048576 texels) -> 14   <-- this ceiling
+// (the previous comment said "13 covers 4096" — off by one: 13 was exactly 2048 tiles/side).
+// 4096 tiles/side is also the end of the 12-bit x/y in SVT_PackAllocationRequest, so going past it
+// needs a wider allocation-request layout, not just a bigger number here.
 // Was an implicit 10 (hard-coded array sizes + a "lod >= 9" early-out), capping the virtual image
 // at 256 tiles/side = 65536 texels.
-static const uint SVT_MAX_LOD_COUNT = 13;
+// CHANGING THIS CHANGES sizeof(VirtualTextureResidencyUpdateCB) — the engine .lib must be rebuilt.
+static const uint SVT_MAX_LOD_COUNT = 14;
+// Upper bound of the residency-update cell list (VirtualTextureResidencyUpdateCB::cellList). The
+// caller picks the cell size so that the whole map never needs more cells than this (64 x 64 cells
+// of 64 texels at 4096 tiles/side), so any dirty set fits the list.
+static const uint SVT_RESIDENCY_MAX_CELLS = 4096;
 
 // Allocation-request packing, shared by the shader that writes it (virtualTextureTileAllocateCS)
 // and the CPU that reads it back (wiTerrain / SurfaceTerrain). x,y are VIRTUAL tile coordinates
@@ -2032,6 +2042,16 @@ struct VirtualTextureResidencyUpdateCB
 	// Because this is indexed in the shader, the struct cannot be a push constant — it must stay
 	// a constant buffer.
 	int4 residencyTextureRW_mips[SVT_MAX_LOD_COUNT];
+
+	// Region update (2026-10-16). cellCount == 0: the whole map, one thread per lod-0 texel (the
+	// original behaviour — wiTerrain always uses it). cellCount > 0: only the listed cells of a
+	// (1 << cellShift)-texel grid are re-derived; the dispatch is (cellSize/8, cellSize/8, cellCount)
+	// and SV_GroupID.z picks the cell. Cells are packed two per uint as (x | y << 8), so the list
+	// holds SVT_RESIDENCY_MAX_CELLS entries in SVT_RESIDENCY_MAX_CELLS / 8 uint4.
+	uint cellCount;
+	uint cellShift;
+	uint2 cellPadding;
+	uint4 cellList[SVT_RESIDENCY_MAX_CELLS / 8];
 };
 struct VirtualTextureTileAllocatePush
 {

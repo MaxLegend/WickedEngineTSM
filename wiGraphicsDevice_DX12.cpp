@@ -6068,7 +6068,17 @@ std::mutex queue_locker;
 		commandlist.renderpass_barriers_begin.clear();
 		commandlist.renderpass_barriers_end.clear();
 
-		for (uint32_t rt = 0; rt < commandlist.renderpass_info.rt_count; ++rt)
+		// MODIFY (socrep 2026-10-16): clear EVERY resolve slot. The loop used to stop at
+		// renderpass_info.rt_count — but RenderPassEnd resets renderpass_info to {} (rt_count = 0),
+		// so nothing was cleared between passes (only CommandList_DX12::reset at BeginCommandList):
+		// each resolve pass APPENDED its subresource params to those of every earlier resolve pass
+		// of the same command list, and BeginRenderPass got SubresourceCount = k duplicates of the
+		// same resolve on the k-th pass (the Xbox DISABLE_RENDERPASS path replayed them as k
+		// barrier pairs + ResolveSubresource calls). The impostor atlas bakes run 32 tree views +
+		// 48 infrastructure views (MSAA resolves) in ONE prepass command list on the first frame
+		// after loading a save with infrastructure — the driver refused the list: Close() =
+		// E_INVALIDARG with no debug-layer message.
+		for (uint32_t rt = 0; rt < arraysize(commandlist.resolve_subresources); ++rt)
 		{
 			commandlist.resolve_subresources[rt].clear();
 			commandlist.resolve_dst[rt] = nullptr;
@@ -6350,6 +6360,33 @@ std::mutex queue_locker;
 						commandlist.renderpass_barriers_end.push_back(barrierdesc);
 					}
 				}
+			}
+		}
+
+		// MODIFY (socrep 2026-10-16): PROOF LINE for the per-pass clear above. The colour-resolve
+		// subresource params this pass hands to BeginRenderPass (SubresourceCount) / replays in the
+		// emulated RenderPassEnd. Posted only on a new session maximum (a handful of lines). NORM:
+		// 2 = the two targets of the impostor atlas bake (1 per resolved RT, mip 0 only); before the
+		// fix it grew by one per resolve pass already recorded on the command list (80+ on the
+		// first frame after loading a save with infrastructure).
+		{
+			uint32_t resolveParams = 0;
+			for (uint32_t rt = 0; rt < rt_resolve_count; ++rt)
+			{
+				resolveParams += (uint32_t)commandlist.resolve_subresources[rt].size();
+			}
+			static std::atomic<uint32_t> s_maxResolveParams{ 0 };
+			uint32_t prevMax = s_maxResolveParams.load(std::memory_order_relaxed);
+			while (resolveParams > prevMax &&
+				!s_maxResolveParams.compare_exchange_weak(prevMax, resolveParams, std::memory_order_relaxed))
+			{
+			}
+			if (resolveParams > prevMax)
+			{
+				wi::backlog::post("[GraphicsDevice_DX12::RenderPassBegin] max colour-resolve subresource params in one render pass = " +
+					std::to_string(resolveParams) + " over " + std::to_string(rt_resolve_count) +
+					" resolved RT(s) — cleared per pass (NORM: 1 per resolved RT; it used to grow with every resolve pass of the command list)",
+					wi::backlog::LogLevel::Default);
 			}
 		}
 

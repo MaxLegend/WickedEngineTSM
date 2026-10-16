@@ -4,8 +4,23 @@
 ConstantBuffer<VirtualTextureResidencyUpdateCB> cb : register(b0);
 
 [numthreads(8, 8, 1)]
-void main(uint3 DTid : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
+void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_GroupID)
 {
+	// Lod-0 texel this thread owns. Full map: the dispatch thread id. Region update: the dispatch
+	// covers one cell per group-z slice, offset by that cell's origin. Exact either way: a texel of a
+	// coarse mip is written only by the corner thread of its lod-0 footprint, and any page change in
+	// that corner's column has a footprint containing the corner, so the caller's dirty cells
+	// always include it.
+	uint3 DTid = uint3(dispatchThreadID.xy, 0);
+	if (cb.cellCount > 0)
+	{
+		const uint cellIndex = groupID.z;
+		const uint4 packedCells = cb.cellList[cellIndex >> 3u];
+		const uint word = packedCells[(cellIndex >> 1u) & 3u];
+		const uint cell = (word >> ((cellIndex & 1u) * 16u)) & 0xFFFFu;
+		DTid.xy = (uint2(cell & 0xFFu, cell >> 8u) << cb.cellShift) + dispatchThreadID.xy;
+	}
+
 	if (DTid.x >= cb.width || DTid.y >= cb.height)
 		return;
 

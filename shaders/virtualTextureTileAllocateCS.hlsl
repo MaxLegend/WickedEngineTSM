@@ -15,7 +15,7 @@ void main(uint3 DTid : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 
 	uint page_count = 0;
 	// Sized for SVT_MAX_LOD_COUNT, not 10: a virtual image wider than 256 tiles needs more mips
-	// (1024 tiles/side = 12 lods incl. the packed level). See SVT_MAX_LOD_COUNT for the ceiling.
+	// (1024 tiles/side = 12 lods incl. the packed level, 4096 = 14). See SVT_MAX_LOD_COUNT for the ceiling.
 	uint lod_offsets[SVT_MAX_LOD_COUNT];
 	for (uint i = 0; i < push.lodCount; ++i)
 	{
