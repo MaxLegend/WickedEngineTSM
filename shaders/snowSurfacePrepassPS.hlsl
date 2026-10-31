@@ -10,11 +10,16 @@
 // shade a snow surface the main pass never draws.
 //
 // The decision and the depth come from SnowResolveSurface + SnowHitDepth (snowSurfaceHF.hlsli),
-// shared verbatim with snowSurfacePS — the main pass runs with depth_func GREATER_EQUAL against
-// what this wrote, so the two must agree pixel for pixel.
+// shared verbatim with snowSurfacePS.
+//
+// STENCIL (2026-10-19): the PSO also sets the snow stencil bit (SnowStencil.h, 0x80) on every
+// pixel that survives the discard AND the depth test. The colour pass shades only those pixels,
+// so this shader is now the ONLY place that pays for the decision on rejected pixels.
 //
 // SV_DepthLessEqual (conservative depth): the resolved surface is never NEARER than the
-// rasterised shell, so the hardware can still reject occluded fragments before the march runs.
+// rasterised shell. In theory that keeps early rejection of occluded fragments; on RDNA1 the
+// counters say it does not (the PS ran behind buildings too) — which is why the colour pass no
+// longer exports depth at all.
 // ============================================================================
 
 #include "globals.hlsli"
@@ -26,5 +31,5 @@ void main(SnowPSInput input, out float outDepth : SV_DepthLessEqual)
                                                   GetCamera().position);
     if (!hit.present)
         discard;
-    outDepth = SnowHitDepth(hit, input.pos.z, false);
+    outDepth = SnowHitDepth(hit, input.pos.z);
 }

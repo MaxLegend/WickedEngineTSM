@@ -156,9 +156,10 @@ struct SnowPSInput
 // ----------------------------------------------------------------------------
 // SHARED by snowSurfacePrepassPS (depth-only) and snowSurfacePS (shading). The snow layer takes
 // part in the Z-prepass so screen-space AO / SSGI / SSR / contact shadows see the snow SURFACE
-// instead of the bare ground below it; the main pass then draws with depth_func GREATER_EQUAL
-// against that depth. A pixel accepted by one pass and rejected by the other is a hole (or a
-// patch of depth with nothing drawn on it), so the decision has to live in exactly ONE place.
+// instead of the bare ground below it; the main pass then draws only where the prepass set the
+// snow stencil bit (2026-10-19; before that: depth_func GREATER_EQUAL against that depth). A
+// pixel accepted by one pass and rejected by the other is a hole (or a patch of depth with
+// nothing drawn on it), so the decision has to live in exactly ONE place.
 //
 // The mask is BINARY, not an alpha. Partial coverage is expressed as world-space PATCHES with a
 // crisp iso-curve boundary (like a shoreline), not as translucency and not as a screen-door dither.
@@ -186,25 +187,10 @@ inline SnowMask SnowEvaluateCoverage(float3 worldPos, float3 N_geom, float dist)
     if (snow.snowCoverage <= 0.001)
         return m;
 
-    // ── Slope mask ─────────────────────────────────────────────────────────────────────
-    float slope     = 1.0 - saturate(N_geom.y);
-    float slopeMask = 1.0 - smoothstep(snow.snowSlopeStart, snow.snowSlopeEnd, slope);
-
-    // Break the mathematically clean slope iso-line with world-space noise (only REMOVES snow).
-    float edgeNoise = snow_fbm(worldPos.xz * 0.05, 3) * 0.5 + 0.5; // 0..1
-    slopeMask = saturate(slopeMask
-        - (1.0 - edgeNoise) * 0.25 * smoothstep(0.0, 1.0, slope) * m.detailFade);
-
-    float cov = saturate(snow.snowCoverage * slopeMask);
-    m.coverage = cov;
-
-    // ── Partial coverage = WORLD-SPACE PATCHES ─────────────────────────────────────────
-    float patch = saturate(snow_fbm(worldPos.xz * 0.025, 3) * 0.75
-                         + snow_fbm(worldPos.xz * 0.11,  2) * 0.25);
-    patch = lerp(0.5, patch, m.detailFade);  // far field: flat, no sub-pixel detail to alias
-
-    if (patch > cov * 1.2 - 0.1)
-        return m;
+    // Cheap rejects FIRST (socrep 2026-10-19). They used to run after the 8 octaves of noise
+    // below, so every pixel of shell over the sea bed or a stream paid for the whole patch field
+    // before being thrown away — in BOTH snow passes. Same result, only the order moved: any
+    // reject returns present = false, and nothing reads coverage/detailFade of a rejected pixel.
 
     // ── Ocean exclusion (gated on the ocean EXISTING) ──────────────────────────────────
     [branch]
@@ -225,6 +211,26 @@ inline SnowMask SnowEvaluateCoverage(float3 worldPos, float3 N_geom, float dist)
                 return m;
         }
     }
+
+    // ── Slope mask ─────────────────────────────────────────────────────────────────────
+    float slope     = 1.0 - saturate(N_geom.y);
+    float slopeMask = 1.0 - smoothstep(snow.snowSlopeStart, snow.snowSlopeEnd, slope);
+
+    // Break the mathematically clean slope iso-line with world-space noise (only REMOVES snow).
+    float edgeNoise = snow_fbm(worldPos.xz * 0.05, 3) * 0.5 + 0.5; // 0..1
+    slopeMask = saturate(slopeMask
+        - (1.0 - edgeNoise) * 0.25 * smoothstep(0.0, 1.0, slope) * m.detailFade);
+
+    float cov = saturate(snow.snowCoverage * slopeMask);
+    m.coverage = cov;
+
+    // ── Partial coverage = WORLD-SPACE PATCHES ─────────────────────────────────────────
+    float patch = saturate(snow_fbm(worldPos.xz * 0.025, 3) * 0.75
+                         + snow_fbm(worldPos.xz * 0.11,  2) * 0.25);
+    patch = lerp(0.5, patch, m.detailFade);  // far field: flat, no sub-pixel detail to alias
+
+    if (patch > cov * 1.2 - 0.1)
+        return m;
 
     m.present = true;
     return m;
@@ -420,21 +426,17 @@ inline SnowSurfaceHit SnowResolveSurface(float3 P0, float3 N0, float3 camPos)
     return h;
 }
 
-// Device depth to write for a resolved hit. t = 0 keeps the rasterised depth bit for bit (both
-// passes run the same VS, so the prepass value and the main-pass value are identical). A marched
-// hit is projected; the MAIN pass nudges it a hair nearer (reversed-Z: larger) so the
-// GREATER_EQUAL test against the prepass copy of the same number cannot fail on a rounding
-// difference between the two compiled shaders. Clamped to the rasterised value: the output must
-// honour SV_DepthLessEqual.
-inline float SnowHitDepth(SnowSurfaceHit h, float rasterDepth, bool mainPass)
+// Device depth the Z-PREPASS writes for a resolved hit. t = 0 keeps the rasterised depth; a
+// marched hit is projected. Clamped to the rasterised value: the output must honour
+// SV_DepthLessEqual. (Since 2026-10-19 only the prepass writes depth: the colour pass is gated
+// by the snow stencil bit and tests the shell's own depth — see snowSurfacePS.hlsl.)
+inline float SnowHitDepth(SnowSurfaceHit h, float rasterDepth)
 {
     [branch]
     if (h.t <= 0.0)
         return rasterDepth;
     const float4 c = mul(GetCamera().view_projection, float4(h.P, 1.0));
-    float z = c.z / max(c.w, 1e-6);
-    if (mainPass)
-        z *= 1.000002;
+    const float z = c.z / max(c.w, 1e-6);
     return min(z, rasterDepth);
 }
 

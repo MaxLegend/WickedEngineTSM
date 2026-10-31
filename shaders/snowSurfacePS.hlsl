@@ -1,7 +1,19 @@
 // ============================================================================
 // SNOW COVER PIXEL SHADER  (socrep)
 // Pipeline stage: PIXEL SHADER (main colour pass, drawn from snowRenderCallback after the opaque
-// pass; depth test GREATER_EQUAL against the Z-prepass depth, no depth write).
+// pass; stencil EQUAL on the snow bit + depth test GREATER_EQUAL, no depth/stencil write).
+//
+// STENCIL-GATED, EARLY DEPTH/STENCIL (socrep 2026-10-19). This pass used to re-run the whole
+// coverage decision and re-export the marched depth (SV_DepthLessEqual). With a depth export the
+// GPU ran this shader on ~every non-sky pixel — behind buildings, over bare patches, over the sea
+// bed — and discarded ~76 % of them (RenderDoc counters, perf_showcase: 1 830 484 invocations,
+// 441 064 survivors). Now the Z-prepass marks the pixels it accepted with the snow stencil bit
+// (SnowStencil.h), this PSO tests that bit, the shader exports no depth and is
+// [earlydepthstencil], so rejected pixels never start it. The depth test compares the shell's
+// own rasterised depth (a hair nearer through the PSO's depth bias) with what the prepass wrote:
+// equal on untouched snow, nearer than the marched hit inside a road trough — both pass. Depth
+// writers drawn AFTER the prepass (citizens, impostor billboards) clear the bit instead, because
+// in a trough the shell is nearer than they are.
 //
 // Shades the lifted terrain shell as snow. Three things changed on 2026-10-07:
 //
@@ -24,8 +36,8 @@
 //
 // 3. ROAD TROUGHS. SnowResolveSurface (snowSurfaceHF.hlsli) marches the view ray into the trough
 //    a road leaves in the snow; walls and refilled floors are shaded here, cleared floors are
-//    discarded (the road ribbon underneath shows). The depth written in the prepass is the same
-//    function's, re-emitted here through SV_DepthLessEqual.
+//    discarded (the road ribbon underneath shows). The depth is written by the prepass only
+//    (same function); this pass re-resolves the hit just to shade it.
 // ============================================================================
 
 // Contact shadows (screen-space shadow mask): the snow is a receiver, like the terrain — it is in
@@ -42,16 +54,22 @@ float4 SnowTap(int index, float2 uv, float2 dx, float2 dy)
     return bindless_textures[descriptor_index(index)].SampleGrad(sampler_aniso_wrap, uv, dx, dy);
 }
 
-float4 main(SnowPSInput input, out float outDepth : SV_DepthLessEqual) : SV_TARGET
+[earlydepthstencil]
+float4 main(SnowPSInput input) : SV_TARGET
 {
     ShaderCamera camera = GetCamera();
     const float3 N0     = normalize(input.normal);
 
     // ── Where the ray really meets the snow (shared with the prepass) ──────────────────
+    // The stencil bit says the prepass accepted this pixel; the resolve is repeated only for the
+    // shading point. Both passes read the same CB (uploaded before the prepass, GameState
+    // cdlodTerrainPrepareCallback) and the same VS output, so a disagreement can only be a
+    // rounding difference between the two compiled shaders at a patch/trough edge — the same
+    // edge pixel as before the stencil gate; discard avoids shading a wrong point. Discard is
+    // legal here: early depth/stencil already ran and this PSO writes neither.
     const SnowSurfaceHit hit = SnowResolveSurface(input.worldPos, N0, camera.position);
     if (!hit.present)
         discard;
-    outDepth = SnowHitDepth(hit, input.pos.z, true);
 
     const float3 P    = hit.P;
     const float3 V    = normalize(camera.position - P);
