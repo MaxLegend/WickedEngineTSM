@@ -263,7 +263,9 @@ float4 main(SnowPSInput input) : SV_TARGET
     lighting.create(0, 0, skyAmbient, 0);
     TiledLighting(surf, lighting, GetFlatTileIndex(surf.pixel));
     // Sky floor (same reason as the terrain): GI may add bounce, never darken below the sky fill.
-    lighting.indirect.diffuse = max(lighting.indirect.diffuse, skyAmbient);
+    // Not under Probe GI (RSIV v2) — see terrainCDLOD_PS.
+    if (!rsiv_enabled())
+        lighting.indirect.diffuse = max(lighting.indirect.diffuse, skyAmbient);
 
     [branch]
     if (camera.texture_ssr_index >= 0)

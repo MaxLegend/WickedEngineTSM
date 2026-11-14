@@ -4,6 +4,7 @@
 #include "ShaderInterop_CDLODTerrain.h"
 #include "terrainFBM.hlsli"   // anti-tiling C: kTerrainDualFreqRatio + TerrainDualFreqMix (shared with the PS)
 #include "terrainBlendmapFilter.hlsli"   // B-spline blendmap weights (shared with the PS detail layer)
+#include "terrainGroundZones.hlsli"      // dry/bare/canopy-floor zones (shared with the PS detail layer)
 // Overlay bake (CB vtOverlaysBaked, socrep perf 2026-09-24): SurfaceTerrain binds its own copies
 // of these two CBs (b9 decals, b10 ore) on the bake command list; read only when the flag is set.
 #include "ShaderInterop_TerrainDecal.h"
@@ -152,8 +153,12 @@ float2 Bake_WorldXZ(float2 uv)
     return terrainWorldMin + uv * float2(terrainWorldSizeX, terrainWorldSizeZ);
 }
 
-// == terrainCDLOD_PS TerrainMacroTint (LUT or inline FBM, same remap).
-half3 Bake_MacroTint(float2 worldXZ, float2 uv)
+// == terrainCDLOD_PS TerrainMacroTint (LUT or inline FBM, same remap) + the A2 medium
+// variation (TerrainMacroMidTint). The A2 footprint here is the PAGE TEXEL SIZE — the
+// same metres-per-sample quantity the PS derives from its screen derivatives — so octaves
+// too fine for a coarse far page are dropped at bake time and the far field can never
+// alias or shimmer, whatever residency LOD a pixel ends up reading.
+half3 Bake_MacroTint(float2 worldXZ, float2 uv, float texelWorld)
 {
     float n1, n2;
     [branch]
@@ -172,7 +177,10 @@ half3 Bake_MacroTint(float2 worldXZ, float2 uv)
     float bright = lerp(0.72f, 1.28f, n1);
     half3 warm = half3(1.08h, 1.00h, 0.92h);
     half3 cool = half3(0.93h, 1.00h, 1.08h);
-    return (half3)bright * lerp(cool, warm, (half)n2);
+    // A2: continuous 45..360 m drift, same per-map zone-seed offset as the PS path.
+    const half3 midTint = TerrainMacroMidTint(
+        worldXZ + float2(groundZoneOffsetX, groundZoneOffsetZ), texelWorld);
+    return (half3)bright * lerp(cool, warm, (half)n2) * midTint;
 }
 
 // The three shared decal fields at a world point, warp included (same seeds as the PS).
@@ -233,10 +241,15 @@ void Bake_Overlays(float2 uv, float resolution_rcp, Texture2DArray blendmap, ino
     const bool   atDecals   = (antiTilingMode == 2) || (antiTilingMode == 4);
 
 #ifdef UPDATE_BASECOLORMAP
-    // Anti-tiling A — the PS applied it to the combined albedo right before the decals.
+    // Anti-tiling A — the PS applied it to the combined albedo right before the decals. Kept: the
+    // textured decal layers replace the albedo and re-apply it to their own colour (PS parity).
+    half3 macroTintAT = 1.0h;
     [branch]
     if (atMacro)
-        c.rgb *= Bake_MacroTint(worldXZ, uv);
+    {
+        macroTintAT = (half3)Bake_MacroTint(worldXZ, uv, texelWorld);
+        c.rgb *= macroTintAT;
+    }
 #endif
 
     // ---- Decal layers (anti-tiling B) ----
@@ -325,7 +338,19 @@ void Bake_Overlays(float2 uv, float resolution_rcp, Texture2DArray blendmap, ino
                 Texture2D decalTex = bindless_textures[descriptor_index(layer.albedoDesc)];
                 float2 dim; decalTex.GetDimensions(dim.x, dim.y);
                 const float lod = max(0.0f, log2(max(dim.x, dim.y) * texelWorld * invTile));
-                c.rgb = lerp(c.rgb, (half3)decalTex.SampleLevel(sampler_linear_wrap, decalUV, lod).rgb, hmask);
+                half3 decalColor = (half3)decalTex.SampleLevel(sampler_linear_wrap, decalUV, lod).rgb;
+                // Anti-tiling C — the same dual-frequency contract as the ground materials
+                // (TP_SampleDualFreq): 2nd sample at kTerrainDualFreqRatio, mip + log2(ratio).
+                [branch]
+                if (vtDualFreqEnabled != 0)
+                {
+                    const float r = kTerrainDualFreqRatio;
+                    const half3 c2 = (half3)decalTex.SampleLevel(sampler_linear_wrap, decalUV * r,
+                                                                 max(0.0f, lod + log2(r))).rgb;
+                    decalColor = lerp(decalColor, c2, (half)TerrainDualFreqMix(worldXZ));
+                }
+                decalColor *= macroTintAT;   // anti-tiling A on the decal's own colour
+                c.rgb = lerp(c.rgb, decalColor, hmask);
             }
 #endif
 #ifdef UPDATE_NORMALMAP
@@ -597,6 +622,11 @@ void main(uint3 DTid : SV_DispatchThreadID)
 		}
 		const float grid_scale = 1.0f - special_weight_sum;
 
+		// ===== GROUND ZONES (terrainGroundZones.hlsli) — once per texel, applied per biome below =====
+		const float2 gzWorldXZ = terrainWorldMin + uv * float2(terrainWorldSizeX, terrainWorldSizeZ);
+		const GroundZones gz = GZ_Evaluate(gzWorldXZ, uv);
+		float4 zone_mat_weights = 0;   // absolute weights: 3 real zone materials (slots 35..37) + forest podzol (33)
+
 		// ===== СМЕШИВАНИЕ: 4 биома × 8 типов поверхности = 32 комбинации =====
 		for (uint biome_idx = 0; biome_idx < 4; ++biome_idx)
 		{
@@ -604,10 +634,18 @@ void main(uint3 DTid : SV_DispatchThreadID)
 			if (biome_weight < 0.001f)
 				continue;
 
+			// The zone split depends on the biome (which slot is litter / soil), so each biome
+			// redistributes its own copy of the 8 surface weights.
+			float zone_weights[8];
+			[unroll] for (uint zi = 0; zi < 8; ++zi) zone_weights[zi] = surface_weights[zi];
+			GroundZones gzB = gz;   // comes back scaled to the legacy (non-material) remainder
+			float4 zoneMat;
+			GZ_ApplyWeights(zone_weights, biome_idx, gzB, zoneMat);
+			zone_mat_weights += biome_weight * zoneMat;
 
 			for (uint surface_idx = 0; surface_idx < 8; ++surface_idx)
 			{
-				float surface_weight = surface_weights[surface_idx];
+				float surface_weight = zone_weights[surface_idx];
 				if (surface_weight < 0.001f)
 					continue;
 
@@ -630,6 +668,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 					half4 baseColorMap = TP_SampleDualFreq(tex, uvX, uv2, uvZ, tp_blend, lod, dualFreqMix);
 					baseColor *= baseColorMap;
 				}
+				baseColor.rgb *= GZ_AlbedoTint(biome_idx, surface_idx, gzB);
 				total_color += weight * baseColor;
 #endif // UPDATE_BASECOLORMAP
 
@@ -689,6 +728,75 @@ void main(uint3 DTid : SV_DispatchThreadID)
 #endif // UPDATE_EMISSIVEMAP
 			} // surface_idx
 		} // biome_idx
+
+		// ===== REAL GROUND-ZONE MATERIALS (slots 35..37: dry grass / trampled / litter) =====
+		// Their weight was taken out of the grid slots above (partition of unity kept), so they
+		// belong to the grid share and are scaled by grid_scale together with it. Own UV scale per
+		// material: uv * s and the source mip +log2(s).
+		[loop]
+		for (uint zone_idx = 0; zone_idx < GZ_ZONE_WEIGHT_COUNT; ++zone_idx)
+		{
+			const float weight = zone_mat_weights[zone_idx];
+			if (weight < 0.001f)
+				continue;
+			const float zs = max(groundZoneMatUVScale[zone_idx], 0.01f);
+			const float zlod = log2(zs);
+			const float2 zuvX = uvX * zs, zuvY = uv2 * zs, zuvZ = uvZ * zs;
+			uint materialIndex = blendmap_buffer.Load(push.blendmap_buffer_offset + GZ_ZoneMaterialSlot(zone_idx) * sizeof(uint));
+			ShaderMaterial material = load_material(materialIndex);
+
+#ifdef UPDATE_BASECOLORMAP
+			float4 baseColor = material.GetBaseColor();
+			[branch]
+			if (material.textures[BASECOLORMAP].IsValid())
+			{
+				Texture2D tex = bindless_textures[descriptor_index(material.textures[BASECOLORMAP].texture_descriptor)];
+				float2 dim = 0;
+				tex.GetDimensions(dim.x, dim.y);
+				float lod = max(0.0f, ComputeMaterialLOD(dim, push.resolution_rcp) + zlod);
+				baseColor *= TP_SampleDualFreq(tex, zuvX, zuvY, zuvZ, tp_blend, lod, dualFreqMix);
+			}
+			total_color += weight * baseColor;
+#endif // UPDATE_BASECOLORMAP
+
+#ifdef UPDATE_NORMALMAP
+			half2 normalMap = half2(0.5, 0.5);
+			[branch]
+			if (material.textures[NORMALMAP].IsValid())
+			{
+				Texture2D tex = bindless_textures[descriptor_index(material.textures[NORMALMAP].texture_descriptor)];
+				float2 dim = 0;
+				tex.GetDimensions(dim.x, dim.y);
+				float lod = max(0.0f, ComputeNormalMaterialLOD(dim, push.resolution_rcp) + zlod);
+				normalMap = TP_Sample(tex, zuvX, zuvY, zuvZ, tp_blend, lod).rg;
+			}
+			total_color.rg += weight * normalMap;
+#endif // UPDATE_NORMALMAP
+
+#ifdef UPDATE_SURFACEMAP
+			float4 surface = float4(1, material.GetRoughness(), material.GetMetalness(), 1.0f);
+			[branch]
+			if (material.textures[SURFACEMAP].IsValid())
+			{
+				Texture2D tex = bindless_textures[descriptor_index(material.textures[SURFACEMAP].texture_descriptor)];
+				float2 dim = 0;
+				tex.GetDimensions(dim.x, dim.y);
+				float lod = max(0.0f, ComputeMaterialLOD(dim, push.resolution_rcp) + zlod);
+				surface.rgb *= TP_Sample(tex, zuvX, zuvY, zuvZ, tp_blend, lod).rgb;
+			}
+			[branch]
+			if (material.textures[DISPLACEMENTMAP].IsValid())
+			{
+				Texture2D dtex = bindless_textures[descriptor_index(material.textures[DISPLACEMENTMAP].texture_descriptor)];
+				float2 ddim = 0;
+				dtex.GetDimensions(ddim.x, ddim.y);
+				float dlod = max(0.0f, ComputeMaterialLOD(ddim, push.resolution_rcp) + zlod);
+				surface.a = TP_Sample(dtex, zuvX, zuvY, zuvZ, tp_blend, dlod).r;
+			}
+			total_color += weight * surface;
+#endif // UPDATE_SURFACEMAP
+			// UPDATE_EMISSIVEMAP: ground has no emission, a zone texel contributes black (nothing to add).
+		} // zone materials
 
 		// Scale the 32-material grid contribution down so the special layers below (which
 		// use their own absolute weight, not renormalized against the grid) properly REPLACE

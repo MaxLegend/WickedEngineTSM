@@ -152,6 +152,11 @@ namespace wi
 		wi::graphics::Texture rtLinearDepth; // linear depth result + mipchain (max filter)
 		wi::graphics::Texture reprojectedDepth; // prev frame depth reprojected into current, and downsampled for meshlet occlusion culling
 		wi::graphics::Texture terrainDepthSnapshot; // depthBuffer_Main copy so the compute-queue visibility pipeline can see the custom CDLOD terrain (see TerrainDepth_Snapshot/TerrainDepth_Patch)
+		// MODIFY (socrep): final-scene depth snapshot for custom post-processes (see CustomPostprocess::needs_final_depth).
+		// depthBuffer_Copy is resolved from the Z-prepass and never sees the main colour pass, so
+		// far-forest billboards / water / snow are missing from it; a depth-based custom pass
+		// (aerial perspective) skipped exactly the pixels where they stand against the sky.
+		wi::graphics::Texture rtPostprocessDepth;
 
 		wi::graphics::Texture debugUAV; // debug UAV can be used by some shaders...
 		wi::renderer::TiledLightResources tiledLightResources;
@@ -449,6 +454,10 @@ namespace wi
 			wi::graphics::Shader computeshader;
 			XMFLOAT4 params0;
 			XMFLOAT4 params1;
+			// MODIFY (socrep): bind the post-scene depth snapshot (rtPostprocessDepth, taken AFTER
+			// transparents — includes billboards / water / snow, raw reversed-Z) to t1 of the
+			// dispatch. false = t1 gets a 1x1 black texture (reads 0 = reversed-Z sky).
+			bool needs_final_depth = false;
 			enum class Stage
 			{
 				BeforeTonemap, // Before tonemap and bloom in HDR color space

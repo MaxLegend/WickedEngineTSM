@@ -82,4 +82,67 @@ float TerrainDualFreqMix(float2 worldXZ)
     return 0.25f + 0.5f * TerrainDecal_FBM(worldXZ * 0.03f, 7.0f, 3);
 }
 
+// ============================================================================
+// ANTI-TILING A2 — medium-scale macro variation, SHARED CONTRACT (VT bake + PS)
+//
+// Fills the 45..360 m band nothing else covers. At distance the material
+// repeat (~10 m) mip-averages into a constant and the classic macro tint
+// blobs are 600/1400 m (a whole strategy-view hillside sits inside one), so
+// open grass reads as a single flat colour and the relief stops reading.
+// Every earlier attempt at this band used THRESHOLDED patches (decal masks,
+// dry zones) — discrete islands with edges that read as stickers/camouflage
+// and were turned off. A2 is CONTINUOUS multiplicative variation: no
+// thresholds, no edges, just a gentle brightness drift plus a subtle
+// dry/lush hue drift — uneven growth, still the same ground.
+//
+// Band-limiting (the part that keeps it shimmer-free): each octave fades out
+// when its wavelength drops under ~3 output samples (footprintM), the same
+// analytic-AA idea as the decal masks. The VT bake passes its page texel
+// size, the PS passes the screen pixel's world footprint — the SAME physical
+// quantity both sides, so the detail-layer crossfade never shows a pattern
+// shift and coarse far pages never alias.
+//
+// Callers add the per-map groundZoneOffset to worldXZ (this header stays
+// CB-free, like the rest of the contracts above).
+// ============================================================================
+
+// One gradient-noise octave, amplitude-faded by the sampling footprint.
+// att = 0 at <= 3 samples per wavelength, 1 at >= 4 (linear ramp between).
+float TerrainMacroGradFaded(float2 worldXZ, float wavelength, float footprintM, float seed)
+{
+    const float att = saturate(wavelength / (3.0f * footprintM) - 1.0f);
+    [branch]
+    if (att <= 0.0f)
+        return 0.0f;
+    return att * TerrainDecal_GradNoise(worldXZ / wavelength, seed);
+}
+
+// Returns a colour multiplier around (1,1,1):
+//   brightness — 4 octaves at 360/180/90/45 m, peak swing ~±0.30, RMS ~±0.12
+//                (2026-11-13: first version peaked at ±0.15 and read as "barely
+//                there" from the strategy camera — amplitudes roughly doubled)
+//   hue        — 2 octaves at ~170 m, ±4 % between a dry-yellowish and a
+//                lush-green pole (never reaches a pole: the mix is clamped
+//                into [0.15, 0.85] by the noise's own range)
+half3 TerrainMacroMidTint(float2 worldXZ, float footprintM)
+{
+    footprintM = max(footprintM, 1e-3f);
+
+    const float dB =
+        TerrainMacroGradFaded(worldXZ, 360.0f, footprintM, 29.7f) * 0.180f +
+        TerrainMacroGradFaded(worldXZ, 180.0f, footprintM, 43.5f) * 0.125f +
+        TerrainMacroGradFaded(worldXZ,  90.0f, footprintM, 57.9f) * 0.085f +
+        TerrainMacroGradFaded(worldXZ,  45.0f, footprintM, 71.3f) * 0.055f;
+
+    const float hue =
+        TerrainMacroGradFaded(worldXZ, 170.0f, footprintM, 61.3f) * 0.7f +
+        TerrainMacroGradFaded(worldXZ,  85.0f, footprintM, 67.1f) * 0.3f;
+
+    const half3 dryPole  = half3(1.060h, 1.020h, 0.880h);
+    const half3 lushPole = half3(0.955h, 1.030h, 1.035h);
+    const half3 hueTint  = lerp(lushPole, dryPole, (half)saturate(hue * 0.5f + 0.5f));
+
+    return hueTint * (1.0h + (half)dB);
+}
+
 #endif // WI_TERRAIN_FBM_HF

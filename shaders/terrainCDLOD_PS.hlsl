@@ -21,6 +21,7 @@ static uint g_terrainTiledLightingSkip = 0u;
 #include "ShaderInterop_CDLODOre.h"
 #include "texelChecker.hlsli"   // shared texel-density checker (CB terrainCheckerTexels)
 #include "terrainBlendmapFilter.hlsli"   // B-spline blendmap weights (shared with the VT bake)
+#include "terrainGroundZones.hlsli"      // dry/bare/canopy-floor zones (shared with the VT bake)
 
 // PRODUCTION PERMUTATION (socrep perf 2026-09-24). The ~20 diagnostic modes of this shader sit
 // behind a CB value, so the compiler allocated registers for the heaviest debug path in EVERY
@@ -325,15 +326,20 @@ float2 TerrainPOM_VT(Texture2D<half4> heightAtlas, VTCoord c, float2 uvPerMat,
 
 // ============================================================================
 // Anti-tiling A: macro color variation. Multiplies the tiled albedo by two
-// low-frequency FBM fields (brightness + warm/cool hue). The repeat PATTERN
-// stays, but the large-scale uniform tint that makes the eye lock onto the
-// tiling is broken. Cheap (2 FBM evals), works at all view distances.
-// Coordinate is CENTERED world XZ → small magnitudes → stable hash precision.
+// low-frequency FBM fields (brightness + warm/cool hue) PLUS the medium-scale
+// A2 variation (TerrainMacroMidTint, 45..360 m). The repeat PATTERN stays, but
+// the large-scale uniform tint that makes the eye lock onto the tiling is
+// broken, and — unlike A alone, whose 600/1400 m blobs swallow a whole
+// strategy-view hillside — A2 keeps uneven colour INSIDE each hillside, which
+// is what lets the relief read at distance. Coordinate is CENTERED world XZ
+// → small magnitudes → stable hash precision.
 // ============================================================================
 // `uv` is terrainUV (linear in world XZ), used to fetch the baked LUT; `worldXZ` is only needed
 // for the inline fallback. The LUT stores exactly the two FBM values below, baked on the CPU with
 // the bit-identical mirror (TerrainDecalSystem::CpuFBM), so the two paths agree.
-half3 TerrainMacroTint(float2 worldXZ, float2 uv)
+// `footprintM` = world metres per screen pixel (band-limits the A2 octaves; same value the
+// VT bake derives from its page texel size).
+half3 TerrainMacroTint(float2 worldXZ, float2 uv, float footprintM)
 {
     float n1, n2;
     [branch]
@@ -356,7 +362,11 @@ half3 TerrainMacroTint(float2 worldXZ, float2 uv)
     float bright = lerp(0.72f, 1.28f, n1);
     half3 warm = half3(1.08h, 1.00h, 0.92h);
     half3 cool = half3(0.93h, 1.00h, 1.08h);
-    return (half3)bright * lerp(cool, warm, (half)n2);
+    // A2: continuous 45..360 m drift, offset by the per-map zone seed. The 600/1400 m
+    // LUT fields stay fixed-seed (they are baked into the CPU LUT as raw noise).
+    const half3 midTint = TerrainMacroMidTint(
+        worldXZ + float2(groundZoneOffsetX, groundZoneOffsetZ), footprintM);
+    return (half3)bright * lerp(cool, warm, (half)n2) * midTint;
 }
 
 // ===== TRIPLANAR DETAIL SAMPLING =====================================================
@@ -464,6 +474,15 @@ float4 main(PixelInput input) : SV_TARGET
     float maxD = max(dot(scaledDx, scaledDx), dot(scaledDy, scaledDy));
     float maxLod = (float)(vtMaxNonPackedLod + SVT_PACKED_MIP_COUNT);
     float lod = clamp(0.5f * log2(max(maxD, 1e-8f)), 0.0f, maxLod);
+
+    // World metres covered by one screen pixel — the footprint the medium-scale macro
+    // variation (TerrainMacroMidTint) band-limits its octaves by. Same quantity the VT
+    // bake uses (its page texel size), so near/far fields fade the same octaves. Taken
+    // here in uniform flow: TerrainMacroTint runs inside a [branch] below, where
+    // derivatives are illegal.
+    const float terrainPixelWorldM = max(
+        max(length(duvdx * float2(terrainWorldSizeX, terrainWorldSizeZ)),
+            length(duvdy * float2(terrainWorldSizeX, terrainWorldSizeZ))), 1e-3f);
 
     // ── MAP-SIZE-INVARIANT DETAIL METRIC ────────────────────────────────────────────────
     // `lod` above is the VIRTUAL TEXTURE mip: its texel density is vtVirtualImageDim/worldSize,
@@ -917,17 +936,28 @@ float4 main(PixelInput input) : SV_TARGET
             // load_material — 1 in cheap mode. detail_color/detail_normal are normalized by
             // accum_color/accum_normal below, so dropping a weak contributor is auto-renormalized
             // — it is a cost cut, not a bias.
+            // Ground zones — the SAME evaluation as the VT bake (world XZ = terrainWorldMin + uv*size
+            // there; the pixel's own world position here), so the zones do not jump at the crossfade.
+            const GroundZones gzD = GZ_Evaluate(worldXZc, uv);
+            float4 zoneMatW = 0;   // absolute weights: real zone materials (slots 35..37) + forest podzol (33)
             for (uint bi = 0; bi < 4; ++bi)
             {
                 [branch]
                 if (bw[bi] < wCut) continue;
 
+                float swz[8];
+                [unroll] for (uint zk = 0; zk < 8; ++zk) swz[zk] = sw[zk];
+                GroundZones gzB = gzD;   // scaled to the legacy (non-material) remainder
+                float4 zoneMat;
+                GZ_ApplyWeights(swz, bi, gzB, zoneMat);
+                zoneMatW += bw[bi] * zoneMat * gridScale;
+
                 for (uint sj = 0; sj < 8; ++sj)
                 {
                     [branch]
-                    if (sw[sj] < wCut) continue;
+                    if (swz[sj] < wCut) continue;
 
-                    half w = (half)(bw[bi] * sw[sj] * gridScale);
+                    half w = (half)(bw[bi] * swz[sj] * gridScale);
                     uint lookup = bi * 8u + sj;
                     uint matIdx = matBuf.Load(vtDetailMaterialBufOffset + lookup * 4u);
                     ShaderMaterial mat = load_material(matIdx);
@@ -944,6 +974,7 @@ float4 main(PixelInput input) : SV_TARGET
                             half3 c2 = DetailTriColor(colTex, tp2);
                             c = lerp(c, c2, detailMixT);
                         }
+                        c *= (half3)GZ_AlbedoTint(bi, sj, gzB);
                         detail_color = mad(w, c, detail_color);
                         accum_color += w;
                     }
@@ -960,6 +991,55 @@ float4 main(PixelInput input) : SV_TARGET
                         detail_normal = mad(w, n, detail_normal);
                         accum_normal += w;
                     }
+                }
+            }
+
+            // Real ground-zone materials (buffer slots 35..37) — same weights and UV scale as the VT
+            // bake. The projection is the shared one scaled by the material's own UV multiplier
+            // (derivatives too, so SampleGrad picks the matching mip).
+            [loop]
+            for (uint zi = 0; zi < GZ_ZONE_WEIGHT_COUNT; ++zi)
+            {
+                [branch]
+                if (zoneMatW[zi] < wCut) continue;
+
+                const float zs = max(groundZoneMatUVScale[zi], 0.01f);
+                DetailTriProj ztp = tp;
+                ztp.uvY *= zs; ztp.dxY *= zs; ztp.dyY *= zs;
+                ztp.uvX *= zs; ztp.dxX *= zs; ztp.dyX *= zs;
+                ztp.uvZ *= zs; ztp.dxZ *= zs; ztp.dyZ *= zs;
+
+                half w = (half)zoneMatW[zi];
+                uint matIdx = matBuf.Load(vtDetailMaterialBufOffset + GZ_ZoneMaterialSlot(zi) * 4u);
+                ShaderMaterial mat = load_material(matIdx);
+
+                [branch]
+                if (mat.textures[BASECOLORMAP].IsValid())
+                {
+                    Texture2D colTex = bindless_textures[
+                        descriptor_index(mat.textures[BASECOLORMAP].texture_descriptor)];
+                    half3 c = DetailTriColor(colTex, ztp);
+                    [branch]
+                    if (atDetailNear)
+                    {
+                        DetailTriProj ztp2 = ztp;
+                        ztp2.uvY *= kDetailFreq2; ztp2.dxY *= kDetailFreq2; ztp2.dyY *= kDetailFreq2;
+                        ztp2.uvX *= kDetailFreq2; ztp2.dxX *= kDetailFreq2; ztp2.dyX *= kDetailFreq2;
+                        ztp2.uvZ *= kDetailFreq2; ztp2.dxZ *= kDetailFreq2; ztp2.dyZ *= kDetailFreq2;
+                        c = lerp(c, DetailTriColor(colTex, ztp2), detailMixT);
+                    }
+                    detail_color = mad(w, c, detail_color);
+                    accum_color += w;
+                }
+
+                [branch]
+                if (!cheapDetail && mat.textures[NORMALMAP].IsValid())
+                {
+                    Texture2D nrmTex = bindless_textures[
+                        descriptor_index(mat.textures[NORMALMAP].texture_descriptor)];
+                    half2 n = DetailTriNormal(nrmTex, ztp);
+                    detail_normal = mad(w, n, detail_normal);
+                    accum_normal += w;
                 }
             }
 
@@ -1046,10 +1126,16 @@ float4 main(PixelInput input) : SV_TARGET
         normalSample.rg = detailNormalValid ? detailNormalRaw : vtNormalBase;
     }
 
-    // Anti-tiling A: macro color variation over the (now combined) base albedo.
+    // Anti-tiling A: macro color variation over the (now combined) base albedo. Kept in a
+    // variable: the textured decal layers below REPLACE the albedo, so they re-apply it to their
+    // own colour (otherwise a moss patch would be the one flat-coloured hole in the variation).
+    half3 macroTintAT = 1.0h;
     [branch]
     if (atMacro && runOverlays)
-        albedo.rgb *= TerrainMacroTint(worldXZc, uv);
+    {
+        macroTintAT = TerrainMacroTint(worldXZc, uv, terrainPixelWorldM);
+        albedo.rgb *= macroTintAT;
+    }
 
     // =========================================================================
     // TERRAIN MICRO-DETAIL OVERLAY  (see ShaderInterop_TerrainDecal.h for the design)
@@ -1289,6 +1375,18 @@ float4 main(PixelInput input) : SV_TARGET
                 {
                     Texture2D decalTex = bindless_textures[descriptor_index(layer.albedoDesc)];
                     half3 decalColor = (half3)decalTex.SampleGrad(sampler_linear_wrap, decalUV, decalDx, decalDy).rgb;
+                    // Anti-tiling C, same contract as the ground materials (terrainFBM.hlsli) and
+                    // keyed on the same flag as the VT bake, so near and far use one pattern.
+                    [branch]
+                    if (vtDualFreqEnabled != 0)
+                    {
+                        const float  r  = kTerrainDualFreqRatio;
+                        const half3  c2 = (half3)decalTex.SampleGrad(sampler_linear_wrap, decalUV * r,
+                                                                     decalDx * r, decalDy * r).rgb;
+                        decalColor = lerp(decalColor, c2, (half)TerrainDualFreqMix(worldXZc));
+                    }
+                    // Anti-tiling A: the decal replaces the albedo, so it carries the macro tint itself.
+                    decalColor *= macroTintAT;
                     albedo.rgb = lerp(albedo.rgb, decalColor, hmask);
                 }
                 [branch]
@@ -1920,7 +2018,10 @@ float4 main(PixelInput input) : SV_TARGET
     // open-sky skylight. max() is a no-op when VXGI is off (indirect.diffuse already == skyAmbient)
     // and where VXGI legitimately returns more bounce; it only rescues the occluded/non-voxelized
     // case. AO/SSAO is still applied to this floor in ApplyLighting, so the AO slider works again.
-    lighting.indirect.diffuse = max(lighting.indirect.diffuse, skyAmbient);
+    // NOT under Probe GI (RSIV v2): it traces the terrain itself, its darkening between buildings
+    // is the real occlusion this floor would erase (and outside its window it returns skyAmbient).
+    if (!rsiv_enabled())
+        lighting.indirect.diffuse = max(lighting.indirect.diffuse, skyAmbient);
 
     // =========================================================================
     // CAST-SHADOW LIFT — make the sun's cast shadow on the ground PALER than a
@@ -1935,8 +2036,9 @@ float4 main(PixelInput input) : SV_TARGET
     // shadow (shadowTerm<1) and faces the sun. Lit ground (shadowTerm==1) is
     // untouched, so highlights never wash out; the building is never touched.
     // =========================================================================
+    // Off under Probe GI: the lift is a stand-in for exactly the bounce light the probes now carry.
     [branch]
-    if (terrainCastShadowLift > 0.001f)
+    if (terrainCastShadowLift > 0.001f && !rsiv_enabled())
     {
         half NdotL = (half)saturate(dot(surf.N, (float3)GetSunDirection()));
         [branch]

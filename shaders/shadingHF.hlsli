@@ -142,8 +142,9 @@ inline void ForwardLighting(inout Surface surface, inout Lighting lighting)
 	[branch]
 	if (!surface.IsGIApplied() && rsiv_enabled())
 	{
-		// RSIV (socrep): relightable static irradiance volume — cheap indirect diffuse, no per-frame BVH.
-		lighting.indirect.diffuse = rsiv_sample_irradiance(surface.P, surface.N);
+		// RSIV v2 (socrep): Probe GI — 2.5D-traced probe clipmap, no RT hardware, no BVH. The caller's
+		// sky ambient is the fallback outside the probe window.
+		lighting.indirect.diffuse = rsiv_sample_irradiance(surface.P, surface.N, lighting.indirect.diffuse);
 		surface.SetGIApplied(true);
 	}
 
@@ -450,8 +451,8 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 	[branch]
 	if (!surface.IsGIApplied() && rsiv_enabled())
 	{
-		// RSIV (socrep): relightable static irradiance volume (mutually exclusive with DDGI below).
-		lighting.indirect.diffuse = rsiv_sample_irradiance(surface.P, surface.N);
+		// RSIV v2 (socrep): Probe GI (mutually exclusive with DDGI below); sky ambient = fallback.
+		lighting.indirect.diffuse = rsiv_sample_irradiance(surface.P, surface.N, lighting.indirect.diffuse);
 		surface.SetGIApplied(true);
 	}
 

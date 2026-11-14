@@ -239,6 +239,51 @@ CBUFFER(CDLODTerrainCB, CBSLOT_CDLOD_TERRAIN)
     float  terrainOceanAbsorbR;      // per-channel absorption multipliers (red is absorbed first)
     float  terrainOceanAbsorbG;
     float  terrainOceanAbsorbB;
+
+    // --- GROUND ZONES (socrep 2026-11-03, terrainGroundZones.hlsli) ---------------------------
+    // Mid-scale structure of open ground, read by BOTH the VT bake and the near detail layer:
+    // sharp-edged dry-grass zones (tint of the grass slot), worn bare patches (grass -> soil slot)
+    // and litter under tree canopies (grass -> floor slot, from the canopy coverage map).
+    // Sizes/edges in metres. Values come from resources/data/nature/ground_zones.json.
+    // Scalars first, then float4s — SurfaceTerrain.cpp static_asserts their 16-byte alignment.
+    int    groundZonesEnabled;
+    float  groundZoneOffsetX;        // per-map random offset of the zone noise (world metres)
+    float  groundZoneOffsetZ;
+    float  groundWarp;               // domain-warp amplitude, in zone-scale units
+    float  groundDryScale;
+    float  groundDryCoverage;        // 0..1 share of open ground inside a dry zone
+    float  groundDryEdge;
+    float  groundDryStrength;
+    float  groundBareScale;
+    float  groundBareCoverage;
+    float  groundBareEdge;
+    float  groundBareStrength;
+    int    groundCanopyDesc;         // bindless R8 canopy coverage over terrain UV, -1 = none
+    float  groundCanopyStrength;
+    float  groundOpenVariantScale;   // share of the noise-driven base_var kept on open ground
+    int    groundForestDesc;         // bindless R8 forest-zone mask over terrain UV (blurred crown density), -1 = none
+    float4 groundDryTint[4];         // per biome (equatorial, tropical, temperate, polar), linear rgb
+    float4 groundFloorSlot;          // per biome surface slot used for the canopy floor (0..7)
+    float4 groundBareSlot;           // per biome surface slot used for bare patches (0 = none)
+    float4 groundFloorDarken;        // per biome albedo multiplier of the floor slot under canopy
+    // Relief bias of the dry zones (GZ_ReliefDryBias): coverage += convexGain*convex/R + sunGain*facing.
+    float  groundReliefRadius;       // m, 0 = no relief bias
+    float  groundConvexGain;
+    float  groundSunGain;
+    float  groundSunnyDirX;          // world XZ unit vector toward the noon sun
+    float  groundSunnyDirZ;
+    // FOREST FLOOR (2026-11-04): share of the grass inside a forest zone drawn with the special
+    // DIRT (podzol) material, broken up by a world-space FBM (scale m, amount 0..1).
+    float  groundForestStrength;
+    float  groundForestNoiseScale;
+    float  groundForestNoiseAmount;
+    // Real zone materials (material buffer slots 35..37: dry grass, trampled earth, litter).
+    // Per biome share of each zone drawn with that texture (0 = legacy slot-reuse / tint path;
+    // the CPU writes 0 when the texture did not load or the biome is a desert).
+    float4 groundDryMat;
+    float4 groundBareMat;
+    float4 groundFloorMat;
+    float4 groundZoneMatUVScale;     // xyz = UV multiplier vs the shared ground repeat (1 = same repeat), w = forest-floor dirt
 };
 
 #endif // WI_SHADERINTEROP_CDLOD_TERRAIN_H

@@ -61,6 +61,7 @@ namespace wi
 		rtLinearDepth = {};
 		reprojectedDepth = {};
 		terrainDepthSnapshot = {};
+		rtPostprocessDepth = {};
 
 		debugUAV = {};
 		tiledLightResources = {};
@@ -314,6 +315,21 @@ namespace wi
 			desc.layout = ResourceState::SHADER_RESOURCE_COMPUTE;
 			device->CreateTexture(&desc, nullptr, &terrainDepthSnapshot);
 			device->SetName(&terrainDepthSnapshot, "terrainDepthSnapshot");
+		}
+		{
+			// MODIFY (socrep): same plain-R32F depth copy, but taken at POST-PROCESS time (after
+			// transparents), so custom passes that ask for it (CustomPostprocess::needs_final_depth)
+			// see the depth of everything the main colour pass added — far-forest billboards, water,
+			// snow — not just the Z-prepass resolve that depthBuffer_Copy carries.
+			TextureDesc desc;
+			desc.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS;
+			desc.format = Format::R32_FLOAT;
+			desc.width = internalResolution.x;
+			desc.height = internalResolution.y;
+			desc.mip_levels = 1;
+			desc.layout = ResourceState::SHADER_RESOURCE_COMPUTE;
+			device->CreateTexture(&desc, nullptr, &rtPostprocessDepth);
+			device->SetName(&rtPostprocessDepth, "rtPostprocessDepth");
 		}
 
 		// Other resources:
@@ -3016,6 +3032,25 @@ namespace wi
 			device->Barrier(GPUBarrier::Image(&rtPostprocess, ResourceState::UNORDERED_ACCESS, rtPostprocess.desc.layout), cmd);
 		}
 
+		// MODIFY (socrep): final-scene depth for depth-based custom passes. The camera depth
+		// (texture_depth_index = depthBuffer_Copy) is resolved from the Z-prepass, so it never
+		// contains the main colour pass's far-forest billboards / water / snow — a crown against
+		// the sky read as sky (depth 0) and lost its aerial haze. Snapshot depthBuffer_Main here,
+		// after light shafts / volumetrics / transparents are done with it (it sits in
+		// DEPTHSTENCIL state, the same entry state TerrainDepth_Snapshot expects in the prepass).
+		// Declared before the HDR block so the LDR custom loop below can hand it out too.
+		bool needs_final_depth = false;
+		for (auto& x : custom_post_processes)
+		{
+			needs_final_depth = needs_final_depth || x.needs_final_depth;
+		}
+		if (needs_final_depth && rtPostprocessDepth.IsValid() && depthBuffer_Main.IsValid())
+		{
+			wi::renderer::TerrainDepth_Snapshot(depthBuffer_Main, rtPostprocessDepth, cmd);
+		}
+		const Texture* final_depth =
+			(needs_final_depth && rtPostprocessDepth.IsValid()) ? &rtPostprocessDepth : nullptr;
+
 		// 1.) HDR post process chain
 		{
 			if (getFSR2Enabled() && fsr2Resources.IsValid())
@@ -3078,7 +3113,8 @@ namespace wi
 						cmd,
 						x.params0,
 						x.params1,
-						x.name.c_str()
+						x.name.c_str(),
+						x.needs_final_depth ? final_depth : nullptr
 					);
 
 					rt_first = nullptr;
@@ -3165,25 +3201,26 @@ namespace wi
 			std::swap(rt_read, rt_write);
 		}
 
-		// 3.) LDR post process chain
-		{
-			for (auto& x : custom_post_processes)
+			// 3.) LDR post process chain
 			{
-				if (x.stage == CustomPostprocess::Stage::AfterTonemap)
+				for (auto& x : custom_post_processes)
 				{
-					wi::renderer::Postprocess_Custom(
-						x.computeshader,
-						*rt_read,
-						*rt_write,
-						cmd,
-						x.params0,
-						x.params1,
-						x.name.c_str()
-					);
+					if (x.stage == CustomPostprocess::Stage::AfterTonemap)
+					{
+						wi::renderer::Postprocess_Custom(
+							x.computeshader,
+							*rt_read,
+							*rt_write,
+							cmd,
+							x.params0,
+							x.params1,
+							x.name.c_str(),
+							x.needs_final_depth ? final_depth : nullptr
+						);
 
-					std::swap(rt_read, rt_write);
+						std::swap(rt_read, rt_write);
+					}
 				}
-			}
 
 			if (getSharpenFilterEnabled())
 			{

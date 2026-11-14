@@ -1334,7 +1334,11 @@ namespace wi::renderer
 		wi::graphics::CommandList cmd,
 		const XMFLOAT4& params0 = XMFLOAT4(0, 0, 0, 0),
 		const XMFLOAT4& params1 = XMFLOAT4(0, 0, 0, 0),
-		const char* debug_name = "Postprocess_Custom"
+		const char* debug_name = "Postprocess_Custom",
+		// MODIFY (socrep): optional post-scene depth snapshot (RenderPath3D::rtPostprocessDepth —
+		// includes the main colour pass's billboards / water / snow, raw reversed-Z) bound to t1.
+		// nullptr = a 1x1 black texture is bound instead (reads 0 = reversed-Z sky).
+		const wi::graphics::Texture* final_depth = nullptr
 	);
 
 	void YUV_to_RGB(

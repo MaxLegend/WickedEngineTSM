@@ -24,6 +24,7 @@
 #include "wiPathQuery.h"
 #include "wiTrailRenderer.h"
 #include "wiVirtualShadowMap.h" // MODIFY (socrep): VSM
+#include "wiRendererStats.h" // MODIFY (socrep 2026-11-04): RenderMeshes counters
 
 #include "wiGlobalDebug.h"
 
@@ -287,6 +288,52 @@ Texture texture_weatherMap;
 static constexpr uint8_t LOD_OVERRIDE_NONE = 0xFF;
 static constexpr uint8_t LOD_OVERRIDE_CROSSFADE_OUT = 0xFE;   // draw object.lod as the OUTGOING half
 static constexpr uint8_t LOD_OVERRIDE_CROSSFADE_IN_BIT = 0x80; // 0x80 | (lod+1): the INCOMING half
+
+// MODIFY (socrep 2026-11-04): the LOD a batch will be DRAWN with is part of its opaque sort key.
+// RenderMeshes starts a new instanced draw whenever the LOD changes, but the queue used to be sorted
+// by (sort_bits, mesh, distance) only — and the engine picks a LOD from the projected AABB size, so
+// instances of one mesh with different scales alternate LODs along the distance order (a big tree at
+// 180 m is still LOD0, a small one at 160 m already LOD1). A dense forest then broke instancing into
+// ~1 draw per tree (RenderDoc: 7512 prepass draws for ~6400 trees). Bits 24..27 of sort_bits are the
+// unused byte of ObjectComponent's SortBits (below the SORTBIT_LOD_DISSOLVE_* bits 30/31) and are only
+// read back through SORTBIT_LOD_DISSOLVE_MASK, so they change nothing but the grouping.
+static constexpr uint32_t SORTBITS_LOD_SHIFT = 24;
+static constexpr uint32_t SORTBITS_LOD_MASK = 0xFu << SORTBITS_LOD_SHIFT;
+static std::atomic<bool> g_lodInSortKey{ true };   // written on the main thread, read by render jobs
+void SetLODInSortKeyEnabled(bool enabled)
+{
+	if (g_lodInSortKey.exchange(enabled, std::memory_order_relaxed) != enabled)
+		wi::backlog::post(std::string("[wi::renderer::SetLODInSortKeyEnabled] LOD in the opaque/shadow sort key: ") +
+			(enabled ? "ON (instances grouped per drawn LOD)" : "OFF (old grouping: mesh + distance only)"),
+			wi::backlog::LogLevel::Warning);
+}
+bool IsLODInSortKeyEnabled() { return g_lodInSortKey.load(std::memory_order_relaxed); }
+inline uint32_t SortBitsWithLOD(uint32_t sort_bits, uint32_t drawLod)
+{
+	if (!g_lodInSortKey.load(std::memory_order_relaxed))
+		return sort_bits;
+	return (sort_bits & ~SORTBITS_LOD_MASK) | ((drawLod < 15u ? drawLod : 15u) << SORTBITS_LOD_SHIFT);
+}
+// Shadow / envmap batches: lod_override 0xFF means "object.lod".
+inline uint32_t SortBitsWithLOD(uint32_t sort_bits, uint32_t objectLod, uint8_t lod_override)
+{
+	return SortBitsWithLOD(sort_bits, lod_override == LOD_OVERRIDE_NONE ? objectLod : uint32_t(lod_override));
+}
+
+// MODIFY (socrep 2026-11-04): cumulative RenderMeshes counters (wiRendererStats.h). RenderMeshes runs
+// on several command-list threads at once (cascades, prepass/main), hence relaxed atomics.
+static std::atomic<uint64_t> g_renderMeshesDraws[RENDERMESHES_GROUP_COUNT];
+static std::atomic<uint64_t> g_renderMeshesInstances[RENDERMESHES_GROUP_COUNT];
+RenderMeshesCounters GetRenderMeshesCounters()
+{
+	RenderMeshesCounters c;
+	for (uint32_t i = 0; i < RENDERMESHES_GROUP_COUNT; ++i)
+	{
+		c.draws[i] = g_renderMeshesDraws[i].load(std::memory_order_relaxed);
+		c.instances[i] = g_renderMeshesInstances[i].load(std::memory_order_relaxed);
+	}
+	return c;
+}
 
 // Direct reference to a renderable instance:
 struct alignas(16) RenderBatch
@@ -3692,6 +3739,12 @@ void RenderMeshes(
 	else if (renderPass == RENDERPASS_MAIN) drawsCounter = &s_drawsMain;
 	if (drawsCounter) *drawsCounter = 0;
 
+	// MODIFY (socrep 2026-11-04): pass group of the cumulative counters (wiRendererStats.h).
+	const uint32_t statsGroup =
+		(renderPass == RENDERPASS_PREPASS || renderPass == RENDERPASS_PREPASS_DEPTHONLY) ? RENDERMESHES_PREPASS :
+		renderPass == RENDERPASS_MAIN ? RENDERMESHES_MAIN :
+		renderPass == RENDERPASS_SHADOW ? RENDERMESHES_SHADOW : ~0u;
+
 	// This will be called every time we start a new draw call:
 	auto batch_flush = [&]()
 	{
@@ -3934,6 +3987,11 @@ void RenderMeshes(
 				device->DrawIndexedInstanced(subset.indexCount, instancedBatch.instanceCount, indexOffset, 0, 0, cmd);
 			}
 			if (drawsCounter) (*drawsCounter)++;
+			if (statsGroup < RENDERMESHES_GROUP_COUNT)
+			{
+				g_renderMeshesDraws[statsGroup].fetch_add(1, std::memory_order_relaxed);
+				g_renderMeshesInstances[statsGroup].fetch_add(instancedBatch.instanceCount, std::memory_order_relaxed);
+			}
 
 		}
 	};
@@ -8183,7 +8241,7 @@ void DrawVirtualShadowMaps(
 			// Already filtered to renderable, shadow-casting, opaque, in-range casters upstream.
 			const size_t i = vsm_caster_objects[c];
 			const ObjectComponent& object = vis.scene->objects[i];
-			renderQueue.add(object.mesh_index, (uint32_t)i, 0, object.sort_bits, camera_mask, 0xFF);
+			renderQueue.add(object.mesh_index, (uint32_t)i, 0, SortBitsWithLOD(object.sort_bits, object.lod), camera_mask, 0xFF);
 		}
 
 		if (!renderQueue.empty())
@@ -8413,7 +8471,7 @@ void DrawShadowmaps(
 							continue;
 
 						RenderBatch batch;
-						batch.Create(object.mesh_index, uint32_t(i), 0, object.sort_bits, camera_mask, shadow_lod);
+						batch.Create(object.mesh_index, uint32_t(i), 0, SortBitsWithLOD(object.sort_bits, object.lod, shadow_lod), camera_mask, shadow_lod);
 
 						const uint32_t filterMask = object.GetFilterMask();
 						if (filterMask & FILTER_OPAQUE)
@@ -8577,7 +8635,7 @@ void DrawShadowmaps(
 						}
 
 						RenderBatch batch;
-						batch.Create(object.mesh_index, uint32_t(i), 0, object.sort_bits, 0xFF, shadow_lod);
+						batch.Create(object.mesh_index, uint32_t(i), 0, SortBitsWithLOD(object.sort_bits, object.lod, shadow_lod), 0xFF, shadow_lod);
 
 						const uint32_t filterMask = object.GetFilterMask();
 						if (filterMask & FILTER_OPAQUE)
@@ -8752,7 +8810,7 @@ void DrawShadowmaps(
 							continue;
 
 						RenderBatch batch;
-						batch.Create(object.mesh_index, uint32_t(i), 0, object.sort_bits, camera_mask, shadow_lod);
+						batch.Create(object.mesh_index, uint32_t(i), 0, SortBitsWithLOD(object.sort_bits, object.lod, shadow_lod), camera_mask, shadow_lod);
 
 						const uint32_t filterMask = object.GetFilterMask();
 						if (filterMask & FILTER_OPAQUE)
@@ -9033,7 +9091,7 @@ void DrawShadowmapsDynamic(
 			continue;
 
 		RenderBatch batch;
-		batch.Create(object.mesh_index, uint32_t(i), 0, object.sort_bits, camera_mask, 0xFF);
+		batch.Create(object.mesh_index, uint32_t(i), 0, SortBitsWithLOD(object.sort_bits, object.lod), camera_mask, 0xFF);
 		if (object.GetFilterMask() & FILTER_OPAQUE)
 		{
 			renderQueue.add(batch);
@@ -9281,7 +9339,7 @@ void DrawShadowmapsBaked(
 					continue;
 
 				RenderBatch batch;
-				batch.Create(object.mesh_index, uint32_t(i), 0, object.sort_bits, 0xFF, 0xFF);
+				batch.Create(object.mesh_index, uint32_t(i), 0, SortBitsWithLOD(object.sort_bits, object.lod), 0xFF, 0xFF);
 				renderQueue.add(batch);
 			}
 			if (renderQueue.empty())
@@ -9454,18 +9512,18 @@ void DrawScene(
 				const int step = int(object.lod_crossfade * 16.0f + 0.5f);
 				if (step >= 16)
 				{
-					renderQueue.add(object.mesh_index, instanceIndex, distance, object.sort_bits, 0xFF, uint8_t(object.lod + 1));
+					renderQueue.add(object.mesh_index, instanceIndex, distance, SortBitsWithLOD(object.sort_bits, object.lod + 1u), 0xFF, uint8_t(object.lod + 1));
 					continue;
 				}
 				if (step >= 1)
 				{
-					renderQueue.add(object.mesh_index, instanceIndex, distance, object.sort_bits | ObjectComponent::SORTBIT_LOD_DISSOLVE_OUT, 0xFF, LOD_OVERRIDE_CROSSFADE_OUT);
-					renderQueue.add(object.mesh_index, instanceIndex, distance, object.sort_bits | ObjectComponent::SORTBIT_LOD_DISSOLVE_IN, 0xFF, uint8_t(LOD_OVERRIDE_CROSSFADE_IN_BIT | (object.lod + 1)));
+					renderQueue.add(object.mesh_index, instanceIndex, distance, SortBitsWithLOD(object.sort_bits, object.lod) | ObjectComponent::SORTBIT_LOD_DISSOLVE_OUT, 0xFF, LOD_OVERRIDE_CROSSFADE_OUT);
+					renderQueue.add(object.mesh_index, instanceIndex, distance, SortBitsWithLOD(object.sort_bits, object.lod + 1u) | ObjectComponent::SORTBIT_LOD_DISSOLVE_IN, 0xFF, uint8_t(LOD_OVERRIDE_CROSSFADE_IN_BIT | (object.lod + 1)));
 					continue;
 				}
 			}
 
-			renderQueue.add(object.mesh_index, instanceIndex, distance, object.sort_bits);
+			renderQueue.add(object.mesh_index, instanceIndex, distance, SortBitsWithLOD(object.sort_bits, object.lod));
 		}
 		// AO debug: per-filter skip counters are reported in the DrawScene log line below.
 		aoSkipCounts[0] = aoSkOccl; aoSkipCounts[1] = aoSkRend; aoSkipCounts[2] = aoSkFg;
@@ -21020,7 +21078,8 @@ void Postprocess_Custom(
 	CommandList cmd,
 	const XMFLOAT4& params0,
 	const XMFLOAT4& params1,
-	const char* debug_name
+	const char* debug_name,
+	const Texture* final_depth
 )
 {
 	device->EventBegin(debug_name, cmd);
@@ -21042,6 +21101,9 @@ void Postprocess_Custom(
 	device->PushConstants(&postprocess, sizeof(postprocess), cmd);
 
 	device->BindResource(&input, 0, cmd);
+	// MODIFY (socrep): optional post-scene depth on t1. Always bind SOMETHING so t1 is never
+	// unbound; black reads 0 = reversed-Z sky, i.e. "no depth provided" degrades safely.
+	device->BindResource(final_depth != nullptr ? final_depth : wi::texturehelper::getBlack(), 1, cmd);
 
 	const GPUResource* uavs[] = {
 		&output,
