@@ -909,7 +909,8 @@ inline half3 GetMoonDirection() { return normalize(unpack_half3(GetWeather().moo
 
 inline half3 GetHorizonColor() { return unpack_half3(GetWeather().horizon); }
 inline half3 GetZenithColor() { return unpack_half3(GetWeather().zenith); }
-inline half3 GetAmbientColor() { return unpack_half3(GetWeather().ambient); }
+inline bool UsesExclusiveGI() { return (GetFrame().options & OPTION_BIT_GI_EXCLUSIVE) != 0; }
+inline half3 GetAmbientColor() { return UsesExclusiveGI() ? half3(0, 0, 0) : unpack_half3(GetWeather().ambient); }
 inline uint2 GetInternalResolution() { return GetCamera().internal_resolution; }
 inline float GetDeltaTime() { return GetFrame().delta_time; }
 inline float GetTime() { return GetFrame().time; }

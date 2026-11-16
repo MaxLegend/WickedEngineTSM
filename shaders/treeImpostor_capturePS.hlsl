@@ -2,10 +2,7 @@
 // treeImpostor_capturePS.hlsl — PIXEL stage of the impostor bake.
 //
 // Runs once per (species, elevation, azimuth) while the merged vegetation mesh is
-// rasterised through the engine's objectVS_common into a pair of MSAA targets.
-// Derived from the engine's captureImpostorPS, trimmed to two targets: the socrep
-// impostor shading is a cheap foliage lambert, so the surface (AO/rough/metal)
-// target the engine bakes would cost a third of the atlas memory for nothing.
+// rasterised through objectVS_common into four PBR MSAA targets.
 //
 // Alpha is written as CONSTANT 1 after the alpha-test clip: the MSAA resolve then
 // turns per-sample coverage into a proper antialiased cutout mask, which is what
@@ -24,6 +21,8 @@ struct TreeImpostorCaptureOutput
 {
 	float4 albedo : SV_Target0;   // rgb = base colour, a = coverage
 	float4 normal : SV_Target1;   // rgb = local-space normal * 0.5 + 0.5, a = FOLIAGE MASK (1 leaf, 0 bark)
+	float4 surface : SV_Target2;  // AO, roughness, metalness, reflectance
+	float4 sss : SV_Target3;      // weighted scatter RGB, scatter amount
 };
 
 TreeImpostorCaptureOutput main(PixelInput input)
@@ -36,7 +35,7 @@ TreeImpostorCaptureOutput main(PixelInput input)
 	[branch]
 	if (material.textures[BASECOLORMAP].IsValid())
 	{
-		color = material.textures[BASECOLORMAP].Sample(sampler_linear_wrap, uvsets);
+		color = material.textures[BASECOLORMAP].Sample(sampler_objectshader, uvsets);
 	}
 	else
 	{
@@ -69,10 +68,31 @@ TreeImpostorCaptureOutput main(PixelInput input)
 	}
 	clip(color.a - material.GetAlphaTest());
 
-	const float3 N = normalize(input.nor);
+	float3 N = normalize(input.nor);
+	[branch]
+	if (GetMesh().vb_tan >= 0 && material.textures[NORMALMAP].IsValid())
+	{
+		float3 bump = float3(material.textures[NORMALMAP].Sample(sampler_objectshader, uvsets).rg * 2.0 - 1.0, 1.0);
+		bump.xy *= material.GetNormalMapStrength();
+		const float tangentSign = input.tan.w < 0 ? -1 : 1;
+		const float3 bitangent = cross(input.tan.xyz, input.nor) * tangentSign;
+		N = normalize(mul(bump, float3x3(input.tan.xyz, bitangent, input.nor)));
+	}
+
+	float4 pbr = 1;
+	[branch]
+	if (material.textures[SURFACEMAP].IsValid())
+		pbr = material.textures[SURFACEMAP].Sample(sampler_objectshader, uvsets);
+	pbr.r = material.IsOcclusionEnabled_Primary() ? pbr.r : 1;
+	[branch]
+	if (material.IsOcclusionEnabled_Secondary() && material.textures[OCCLUSIONMAP].IsValid())
+		pbr.r *= material.textures[OCCLUSIONMAP].Sample(sampler_objectshader, uvsets).r;
+	pbr.gba *= float3(material.GetRoughness(), material.GetMetalness(), material.GetReflectance());
 
 	TreeImpostorCaptureOutput output;
 	output.albedo = float4(color.rgb, 1);
 	output.normal = float4(N * 0.5f + 0.5f, foliageMask);
+	output.surface = pbr;
+	output.sss = material.GetSSS();
 	return output;
 }

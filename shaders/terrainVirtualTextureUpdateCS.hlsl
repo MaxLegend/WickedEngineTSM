@@ -5,6 +5,7 @@
 #include "terrainFBM.hlsli"   // anti-tiling C: kTerrainDualFreqRatio + TerrainDualFreqMix (shared with the PS)
 #include "terrainBlendmapFilter.hlsli"   // B-spline blendmap weights (shared with the PS detail layer)
 #include "terrainGroundZones.hlsli"      // dry/bare/canopy-floor zones (shared with the PS detail layer)
+#include "terrainGrassHF.hlsli"
 // Overlay bake (CB vtOverlaysBaked, socrep perf 2026-09-24): SurfaceTerrain binds its own copies
 // of these two CBs (b9 decals, b10 ore) on the bake command list; read only when the flag is set.
 #include "ShaderInterop_TerrainDecal.h"
@@ -17,7 +18,8 @@
 // ============================================================================
 // SURFACE MAP ALPHA = HEIGHT (displacement), not reflectance
 //
-// The surface atlas is BC3: RGB = (AO, roughness, metalness) and a separate 8-bit alpha block.
+// The surface atlas is BC3: RGB = (AO, roughness, grass coverage for CDLOD / metalness otherwise).
+// Alpha is a separate 8-bit block.
 // terrainCDLOD_PS never read the alpha (it only uses .r/.g/.b), while reflectance was written
 // there — so the one channel with its own high-quality BC block was dead weight.
 // It now carries the BLENDED displacement of all materials in the texel, which is what lets the
@@ -50,20 +52,7 @@ float ComputeMaterialLOD(float2 texDim, float resolution_rcp)
     // not texels-per-repetition. Without this factor the bake picks a far-too-sharp source mip
     // at any residency LOD below the finest, effectively point-sampling one repetition instead
     // of averaging the many that actually land on each output texel (aliased, not blurred).
-    return max(0.0f, log2(max(texDim.x, texDim.y) * vtMaterialTilingScale * resolution_rcp));
-}
-
-// Normal-map bump detail reads as surface texture through SHADING (diffuse/specular variance
-// from the perturbed normal), which survives distance far better than raw albedo color variance
-// does — the eye keeps picking up shading detail long after color has blurred to a flat tone.
-// Bake the normal map noticeably sharper than the color map at the same residency LOD so shading
-// detail doesn't die at the same distance the color blur becomes acceptable. Does not change the
-// world-space tile size/frequency (would break the distance/scale cue) — only which source mip
-// gets sampled for THIS map at a given LOD.
-static const float NORMAL_LOD_SHARPEN_BIAS = 2.0f;
-float ComputeNormalMaterialLOD(float2 texDim, float resolution_rcp)
-{
-    return max(0.0f, ComputeMaterialLOD(texDim, resolution_rcp) - NORMAL_LOD_SHARPEN_BIAS);
+    return log2(max(max(texDim.x, texDim.y) * vtMaterialTilingScale * resolution_rcp, 1e-6f));
 }
 
 // ===== TRIPLANAR PROJECTION (VT bake) ================================================
@@ -103,12 +92,19 @@ float3 TP_BlendWeights(float3 n, float sharpness)
 // Triplanar sample: blends the 3 world-axis projections, skipping near-zero-weight axes.
 // Flat ground → blend≈(0,1,0) → only the Y (top-down) projection runs → bit-identical to the
 // planar path (uvY == legacy uv2) at the same cost.
-half4 TP_Sample(Texture2D tex, float2 uvX, float2 uvY, float2 uvZ, float3 blend, float lod)
+struct TerrainBakeProjection
+{
+    float2 uvX, uvY, uvZ;
+    float3 blend;
+    float2 sideMipBias;  // X and Z projections include the height gradient.
+};
+
+half4 TP_Sample(Texture2D tex, TerrainBakeProjection p, float scale, float lod)
 {
     half4 c = 0;
-    [branch] if (blend.y > 0.001f) c += blend.y * tex.SampleLevel(sampler_linear_wrap, uvY, lod);
-    [branch] if (blend.x > 0.001f) c += blend.x * tex.SampleLevel(sampler_linear_wrap, uvX, lod);
-    [branch] if (blend.z > 0.001f) c += blend.z * tex.SampleLevel(sampler_linear_wrap, uvZ, lod);
+    [branch] if (p.blend.y > 0.001f) c += p.blend.y * tex.SampleLevel(sampler_linear_wrap, p.uvY * scale, max(0.0f, lod));
+    [branch] if (p.blend.x > 0.001f) c += p.blend.x * tex.SampleLevel(sampler_linear_wrap, p.uvX * scale, max(0.0f, lod + p.sideMipBias.x));
+    [branch] if (p.blend.z > 0.001f) c += p.blend.z * tex.SampleLevel(sampler_linear_wrap, p.uvZ * scale, max(0.0f, lod + p.sideMipBias.y));
     return c;
 }
 
@@ -122,17 +118,15 @@ half4 TP_Sample(Texture2D tex, float2 uvX, float2 uvY, float2 uvZ, float3 blend,
 // times fewer material repeats, so the correct mip is finer by log2(r) (negative). Skipping this
 // would read an over-blurred mip and the mix would just wash the tile out instead of re-detailing.
 // mixT is precomputed per texel by the caller (one FBM per texel, not per material).
-half4 TP_SampleDualFreq(Texture2D tex, float2 uvX, float2 uvY, float2 uvZ, float3 blend,
-                        float lod, float mixT)
+half4 TP_SampleDualFreq(Texture2D tex, TerrainBakeProjection p, float scale, float lod, float mixT)
 {
-    half4 c1 = TP_Sample(tex, uvX, uvY, uvZ, blend, lod);
+    half4 c1 = TP_Sample(tex, p, scale, lod);
     [branch]
     if (vtDualFreqEnabled == 0)
         return c1;
 
     const float r = kTerrainDualFreqRatio;
-    const float lod2 = max(0.0f, lod + log2(r));
-    half4 c2 = TP_Sample(tex, uvX * r, uvY * r, uvZ * r, blend, lod2);
+    half4 c2 = TP_Sample(tex, p, scale * r, lod + log2(r));
     return lerp(c1, c2, (half)mixT);
 }
 
@@ -233,7 +227,7 @@ float Bake_LayerNoise(TerrainDecalLayer layer, float3 fields, float2 warpP, floa
 // Applies the overlays to one texel of the map this permutation writes:
 //   BASECOLOR: c.rgb = linear albedo      NORMAL: c.rg = tangent normal (0..1)
 //   SURFACE:   c.r = AO, c.g = roughness  (same layout the PS reads)
-void Bake_Overlays(float2 uv, float resolution_rcp, Texture2DArray blendmap, inout half4 c)
+void Bake_Overlays(float2 uv, float resolution_rcp, Texture2DArray blendmap, float dualFreqMix, inout half4 c)
 {
     const float2 worldXZ    = Bake_WorldXZ(uv);
     const float  texelWorld = max(terrainWorldSizeX * resolution_rcp, 1e-3f);  // metres per output texel
@@ -326,7 +320,11 @@ void Bake_Overlays(float2 uv, float resolution_rcp, Texture2DArray blendmap, ino
                 continue;
             const half hmask = (half)saturate(mask);
             const float invTile = 1.0f / max(materialWorldTile * layer.tileScale, 0.01f);
-            const float2 decalUV = worldXZ * invTile;
+#if defined(UPDATE_BASECOLORMAP) || defined(UPDATE_NORMALMAP)
+            TerrainBakeProjection decalProjection = (TerrainBakeProjection)0;
+            decalProjection.uvY = worldXZ * invTile;
+            decalProjection.blend.y = 1.0f;
+#endif
 
 #ifdef UPDATE_BASECOLORMAP
             [branch]
@@ -337,18 +335,8 @@ void Bake_Overlays(float2 uv, float resolution_rcp, Texture2DArray blendmap, ino
             {
                 Texture2D decalTex = bindless_textures[descriptor_index(layer.albedoDesc)];
                 float2 dim; decalTex.GetDimensions(dim.x, dim.y);
-                const float lod = max(0.0f, log2(max(dim.x, dim.y) * texelWorld * invTile));
-                half3 decalColor = (half3)decalTex.SampleLevel(sampler_linear_wrap, decalUV, lod).rgb;
-                // Anti-tiling C — the same dual-frequency contract as the ground materials
-                // (TP_SampleDualFreq): 2nd sample at kTerrainDualFreqRatio, mip + log2(ratio).
-                [branch]
-                if (vtDualFreqEnabled != 0)
-                {
-                    const float r = kTerrainDualFreqRatio;
-                    const half3 c2 = (half3)decalTex.SampleLevel(sampler_linear_wrap, decalUV * r,
-                                                                 max(0.0f, lod + log2(r))).rgb;
-                    decalColor = lerp(decalColor, c2, (half)TerrainDualFreqMix(worldXZ));
-                }
+                const float lod = log2(max(max(dim.x, dim.y) * texelWorld * invTile, 1e-6f));
+                half3 decalColor = TP_SampleDualFreq(decalTex, decalProjection, 1.0f, lod, dualFreqMix).rgb;
                 decalColor *= macroTintAT;   // anti-tiling A on the decal's own colour
                 c.rgb = lerp(c.rgb, decalColor, hmask);
             }
@@ -362,8 +350,8 @@ void Bake_Overlays(float2 uv, float resolution_rcp, Texture2DArray blendmap, ino
                 {
                     Texture2D decalNrm = bindless_textures[descriptor_index(layer.normalDesc)];
                     float2 dim; decalNrm.GetDimensions(dim.x, dim.y);
-                    const float lod = max(0.0f, log2(max(dim.x, dim.y) * texelWorld * invTile));
-                    const half2 dn = (half2)decalNrm.SampleLevel(sampler_linear_wrap, decalUV, lod).rg;
+                    const float lod = log2(max(max(dim.x, dim.y) * texelWorld * invTile, 1e-6f));
+                    const half2 dn = TP_SampleDualFreq(decalNrm, decalProjection, 1.0f, lod, dualFreqMix).rg;
                     c.rg = lerp(c.rg, dn, hmask * (half)max(layer.normalStrength, 0.0f));
                 }
             }
@@ -430,6 +418,8 @@ void Bake_Overlays(float2 uv, float resolution_rcp, Texture2DArray blendmap, ino
             }
 #endif
 #ifdef UPDATE_SURFACEMAP
+            if (push.store_grass_coverage != 0 && ore.albedoDesc >= 0)
+                c.b *= (half)(1.0f - oreBlend);
             [branch]
             if (ore.surfaceDesc >= 0)
             {
@@ -504,16 +494,26 @@ void main(uint3 DTid : SV_DispatchThreadID)
 		// vertical tiling density matches the horizontal (vtMaterialTilingScale/terrainWorldSizeX
 		// repeats per meter) so texels stay uniform on any slope. The DDS y-flip in uv2 only
 		// reorients the texture, not the surface, so flat ground stays exactly as before.
-		float3 tp_blend = float3(0, 1, 0);   // default = pure top-down (planar)
-		float2 uvX = uv2, uvZ = uv2;
+		TerrainBakeProjection projection;
+		projection.uvX = projection.uvY = projection.uvZ = uv2;
+		projection.blend = float3(0, 1, 0);
+		projection.sideMipBias = 0;
 		if (vtTriplanarEnabled != 0 && heightmapIndex >= 0)
 		{
 			float3 geoN = TP_GeoNormal(uv);
-			tp_blend = TP_BlendWeights(geoN, max(vtTriplanarSharpness, 1.0f));
+			projection.blend = TP_BlendWeights(geoN, max(vtTriplanarSharpness, 1.0f));
 			float worldY = TP_SampleHeightUV(uv);
 			float vCoord = worldY * (vtMaterialTilingScale / terrainWorldSizeX);
-			uvX = float2(uv2.y, vCoord);     // X-facing slopes: (worldZ, worldY)
-			uvZ = float2(uv2.x, vCoord);     // Z-facing slopes: (worldX, worldY)
+			projection.uvX = float2(uv2.y, vCoord);
+			projection.uvZ = float2(uv2.x, vCoord);
+			// In units of one top-down texel, the vertical UV changes along both axes.
+			// Use the longest gradient of each projection to select the source mip.
+			const float2 slope = abs(geoN.xz) / max(geoN.y, 1e-4f);
+			const float dx = slope.x;
+			const float dz = slope.y * terrainWorldSizeZ / max(terrainWorldSizeX, 1.0f);
+			projection.sideMipBias = 0.5f * log2(float2(
+				max(dx * dx, 1.0f + dz * dz),
+				max(1.0f + dx * dx, dz * dz)));
 		}
 
 		half4 total_color = 0;
@@ -665,9 +665,10 @@ void main(uint3 DTid : SV_DispatchThreadID)
 					float2 dim = 0;
 					tex.GetDimensions(dim.x, dim.y);
 					float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
-					half4 baseColorMap = TP_SampleDualFreq(tex, uvX, uv2, uvZ, tp_blend, lod, dualFreqMix);
+					half4 baseColorMap = TP_SampleDualFreq(tex, projection, 1.0f, lod, dualFreqMix);
 					baseColor *= baseColorMap;
 				}
+				baseColor.rgb = TerrainGrassAlbedo(baseColor.rgb, material);
 				baseColor.rgb *= GZ_AlbedoTint(biome_idx, surface_idx, gzB);
 				total_color += weight * baseColor;
 #endif // UPDATE_BASECOLORMAP
@@ -680,8 +681,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 					Texture2D tex = bindless_textures[descriptor_index(material.textures[NORMALMAP].texture_descriptor)];
 					float2 dim = 0;
 					tex.GetDimensions(dim.x, dim.y);
-					float lod = ComputeNormalMaterialLOD(dim, push.resolution_rcp);
-					normalMap = TP_Sample(tex, uvX, uv2, uvZ, tp_blend, lod).rg;
+					float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
+					normalMap = TP_SampleDualFreq(tex, projection, 1.0f, lod, dualFreqMix).rg;
 				}
 				total_color.rg += weight * normalMap;
 #endif // UPDATE_NORMALMAP
@@ -696,7 +697,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 					float2 dim = 0;
 					tex.GetDimensions(dim.x, dim.y);
 					float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
-					half4 surfaceMap = TP_Sample(tex, uvX, uv2, uvZ, tp_blend, lod);
+					half4 surfaceMap = TP_SampleDualFreq(tex, projection, 1.0f, lod, dualFreqMix);
 					surface.rgb *= surfaceMap.rgb;
 				}
 				[branch]
@@ -706,8 +707,10 @@ void main(uint3 DTid : SV_DispatchThreadID)
 					float2 ddim = 0;
 					dtex.GetDimensions(ddim.x, ddim.y);
 					float dlod = ComputeMaterialLOD(ddim, push.resolution_rcp);
-					surface.a = TP_Sample(dtex, uvX, uv2, uvZ, tp_blend, dlod).r;
+					surface.a = TP_SampleDualFreq(dtex, projection, 1.0f, dlod, dualFreqMix).r;
 				}
+				if (push.store_grass_coverage != 0)
+					surface.b = material.userdata.x == MATERIAL_USERDATA_TERRAIN_GRASS ? 1.0 : 0.0;
 				total_color += weight * surface;
 #endif // UPDATE_SURFACEMAP
 
@@ -720,7 +723,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 					float2 dim = 0;
 					tex.GetDimensions(dim.x, dim.y);
 					float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
-					half4 emissiveMap = TP_Sample(tex, uvX, uv2, uvZ, tp_blend, lod);
+					half4 emissiveMap = TP_SampleDualFreq(tex, projection, 1.0f, lod, dualFreqMix);
 					emissiveColor.rgb = emissiveMap.rgb * emissiveMap.a;
 					emissiveColor.a = emissiveMap.a;
 				}
@@ -741,7 +744,6 @@ void main(uint3 DTid : SV_DispatchThreadID)
 				continue;
 			const float zs = max(groundZoneMatUVScale[zone_idx], 0.01f);
 			const float zlod = log2(zs);
-			const float2 zuvX = uvX * zs, zuvY = uv2 * zs, zuvZ = uvZ * zs;
 			uint materialIndex = blendmap_buffer.Load(push.blendmap_buffer_offset + GZ_ZoneMaterialSlot(zone_idx) * sizeof(uint));
 			ShaderMaterial material = load_material(materialIndex);
 
@@ -753,8 +755,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 				Texture2D tex = bindless_textures[descriptor_index(material.textures[BASECOLORMAP].texture_descriptor)];
 				float2 dim = 0;
 				tex.GetDimensions(dim.x, dim.y);
-				float lod = max(0.0f, ComputeMaterialLOD(dim, push.resolution_rcp) + zlod);
-				baseColor *= TP_SampleDualFreq(tex, zuvX, zuvY, zuvZ, tp_blend, lod, dualFreqMix);
+				float lod = ComputeMaterialLOD(dim, push.resolution_rcp) + zlod;
+				baseColor *= TP_SampleDualFreq(tex, projection, zs, lod, dualFreqMix);
 			}
 			total_color += weight * baseColor;
 #endif // UPDATE_BASECOLORMAP
@@ -767,8 +769,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 				Texture2D tex = bindless_textures[descriptor_index(material.textures[NORMALMAP].texture_descriptor)];
 				float2 dim = 0;
 				tex.GetDimensions(dim.x, dim.y);
-				float lod = max(0.0f, ComputeNormalMaterialLOD(dim, push.resolution_rcp) + zlod);
-				normalMap = TP_Sample(tex, zuvX, zuvY, zuvZ, tp_blend, lod).rg;
+				float lod = ComputeMaterialLOD(dim, push.resolution_rcp) + zlod;
+				normalMap = TP_SampleDualFreq(tex, projection, zs, lod, dualFreqMix).rg;
 			}
 			total_color.rg += weight * normalMap;
 #endif // UPDATE_NORMALMAP
@@ -781,8 +783,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 				Texture2D tex = bindless_textures[descriptor_index(material.textures[SURFACEMAP].texture_descriptor)];
 				float2 dim = 0;
 				tex.GetDimensions(dim.x, dim.y);
-				float lod = max(0.0f, ComputeMaterialLOD(dim, push.resolution_rcp) + zlod);
-				surface.rgb *= TP_Sample(tex, zuvX, zuvY, zuvZ, tp_blend, lod).rgb;
+				float lod = ComputeMaterialLOD(dim, push.resolution_rcp) + zlod;
+				surface.rgb *= TP_SampleDualFreq(tex, projection, zs, lod, dualFreqMix).rgb;
 			}
 			[branch]
 			if (material.textures[DISPLACEMENTMAP].IsValid())
@@ -790,9 +792,11 @@ void main(uint3 DTid : SV_DispatchThreadID)
 				Texture2D dtex = bindless_textures[descriptor_index(material.textures[DISPLACEMENTMAP].texture_descriptor)];
 				float2 ddim = 0;
 				dtex.GetDimensions(ddim.x, ddim.y);
-				float dlod = max(0.0f, ComputeMaterialLOD(ddim, push.resolution_rcp) + zlod);
-				surface.a = TP_Sample(dtex, zuvX, zuvY, zuvZ, tp_blend, dlod).r;
+				float dlod = ComputeMaterialLOD(ddim, push.resolution_rcp) + zlod;
+				surface.a = TP_SampleDualFreq(dtex, projection, zs, dlod, dualFreqMix).r;
 			}
+			if (push.store_grass_coverage != 0)
+				surface.b = material.userdata.x == MATERIAL_USERDATA_TERRAIN_GRASS ? 1.0 : 0.0;
 			total_color += weight * surface;
 #endif // UPDATE_SURFACEMAP
 			// UPDATE_EMISSIVEMAP: ground has no emission, a zone texel contributes black (nothing to add).
@@ -824,7 +828,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 				float2 dim = 0;
 				tex.GetDimensions(dim.x, dim.y);
 				float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
-				half4 baseColorMap = TP_SampleDualFreq(tex, uvX, uv2, uvZ, tp_blend, lod, dualFreqMix);
+				half4 baseColorMap = TP_SampleDualFreq(tex, projection, 1.0f, lod, dualFreqMix);
 				baseColor *= baseColorMap;
 			}
 			total_color += weight * baseColor;
@@ -838,8 +842,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 				Texture2D tex = bindless_textures[descriptor_index(material.textures[NORMALMAP].texture_descriptor)];
 				float2 dim = 0;
 				tex.GetDimensions(dim.x, dim.y);
-				float lod = ComputeNormalMaterialLOD(dim, push.resolution_rcp);
-				normalMap = TP_Sample(tex, uvX, uv2, uvZ, tp_blend, lod).rg;
+				float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
+				normalMap = TP_SampleDualFreq(tex, projection, 1.0f, lod, dualFreqMix).rg;
 			}
 			total_color.rg += weight * normalMap;
 #endif // UPDATE_NORMALMAP
@@ -854,7 +858,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 				float2 dim = 0;
 				tex.GetDimensions(dim.x, dim.y);
 				float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
-				half4 surfaceMap = TP_Sample(tex, uvX, uv2, uvZ, tp_blend, lod);
+				half4 surfaceMap = TP_SampleDualFreq(tex, projection, 1.0f, lod, dualFreqMix);
 				surface.rgb *= surfaceMap.rgb;
 			}
 			[branch]
@@ -864,8 +868,10 @@ void main(uint3 DTid : SV_DispatchThreadID)
 				float2 ddim = 0;
 				dtex.GetDimensions(ddim.x, ddim.y);
 				float dlod = ComputeMaterialLOD(ddim, push.resolution_rcp);
-				surface.a = TP_Sample(dtex, uvX, uv2, uvZ, tp_blend, dlod).r;
+				surface.a = TP_SampleDualFreq(dtex, projection, 1.0f, dlod, dualFreqMix).r;
 			}
+			if (push.store_grass_coverage != 0)
+				surface.b = 0;
 			total_color += weight * surface;
 #endif // UPDATE_SURFACEMAP
 
@@ -878,7 +884,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 				float2 dim = 0;
 				tex.GetDimensions(dim.x, dim.y);
 				float lod = ComputeMaterialLOD(dim, push.resolution_rcp);
-				half4 emissiveMap = TP_Sample(tex, uvX, uv2, uvZ, tp_blend, lod);
+				half4 emissiveMap = TP_SampleDualFreq(tex, projection, 1.0f, lod, dualFreqMix);
 				emissiveColor.rgb = emissiveMap.rgb * emissiveMap.a;
 				emissiveColor.a = emissiveMap.a;
 			}
@@ -890,7 +896,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 		// Macro tint / decal layers / ore, baked on top of the blended materials (see Bake_Overlays).
 		[branch]
 		if (vtOverlaysBaked != 0)
-			Bake_Overlays(uv, push.resolution_rcp, blendmap, total_color);
+			Bake_Overlays(uv, push.resolution_rcp, blendmap, dualFreqMix, total_color);
 #endif
 
 #ifdef UPDATE_BASECOLORMAP
@@ -903,6 +909,8 @@ void main(uint3 DTid : SV_DispatchThreadID)
 #endif // UPDATE_NORMALMAP
 
 #ifdef UPDATE_SURFACEMAP
+		if (push.store_grass_coverage != 0)
+			total_color.b *= kTerrainGrassCoverageScale;
 		block_rgb[idx] = total_color.rgb;
 		block_a[idx] = total_color.a;
 #endif // UPDATE_SURFACEMAP

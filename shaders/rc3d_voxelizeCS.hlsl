@@ -3,7 +3,7 @@
 
 // RC3D voxelize+inject (socrep) — Compute stage. Builds the marchable radiance/opacity field the
 // radiance cascades trace against. Opacity comes from the terrain height texture (solid below the
-// surface); radiance is injected analytically into the thin surface shell from the current sun+sky
+// surface); radiance is injected analytically into the thin surface shell from the current key light
 // (so world GI follows the time of day). Buildings are not voxelized in v1 (they still RECEIVE GI).
 // Output voxel: rgb = injected radiance, a = opacity (1 solid, 0 empty).
 
@@ -36,8 +36,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
 		// Surface shell: opaque + emits the lit surface colour (one-bounce source).
 		const float3 up = float3(0, 1, 0); // v1: flat surface normal (TODO: height-gradient normal)
 		const float3 sun = rc.sun_color * saturate(dot(up, rc.sun_direction)) * rc.sun_bounce;
-		const float3 sky = rc.sky_color * rc.sky_intensity;
-		const float3 lit = rc.albedo * (sun + sky);
+		const float3 lit = rc.albedo * sun;
 		voxel = float4(lit, 1);
 	}
 	// else: open air -> fully transparent, no radiance.

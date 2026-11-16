@@ -1653,7 +1653,7 @@ float4 main(PixelInput input) : SV_TARGET
 
     // Sky-ambient floor: GI may only ADD bounce, never darken below the open-sky skylight.
     // Not under Probe GI (RSIV v2): its street darkening is real occlusion (see terrainCDLOD_PS).
-    if (!rsiv_enabled())
+    if (!UsesExclusiveGI())
         lighting.indirect.diffuse = max(lighting.indirect.diffuse, skyAmbient);
 
     // Roads sit on top of terrain and catch too much direct light — attenuate slightly.
@@ -1668,7 +1668,7 @@ float4 main(PixelInput input) : SV_TARGET
     // Added AFTER kRoadDirectScale and scaled by it, so a shadowed pixel is always darker than lit.
     const float kRoadCastShadowLift = 0.35f;
     [branch]
-    if (!rsiv_enabled())   // Probe GI carries the real bounce this lift fakes
+    if (!UsesExclusiveGI())
     {
         half NdotL = (half)saturate(dot(surface.N, (float3)GetSunDirection()));
         [branch]

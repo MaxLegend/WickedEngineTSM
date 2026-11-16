@@ -1,7 +1,7 @@
 // =============================================================================
 // treeImpostor_pS.hlsl — PIXEL stage of the far-forest billboards (socrep).
 //
-// Samples the baked atlas (albedo + local-space normal), rotates the normal by the
+// Samples the baked PBR atlases, rotates the local-space normal by the
 // plant's yaw and runs the SAME lighting path the custom terrain uses
 // (shadingHF: TiledLighting -> ApplyLighting -> ApplyFog), so a distant forest sits
 // under the same sun, shadow cascades, ambient and fog as the mesh trees it replaces.
@@ -15,6 +15,9 @@
 #include "shadingHF.hlsli"   // TiledLighting, GetFlatTileIndex, ApplyLighting, ApplyFog
 #include "socrepWetnessHF.hlsli"
 #include "socrepSnowHF.hlsli"
+
+Texture2DArray<float4> g_impostorSurface : register(t8);
+Texture2DArray<float4> g_impostorSSS : register(t9);
 
 float4 main(PSInput input) : SV_TARGET
 {
@@ -30,6 +33,9 @@ float4 main(PSInput input) : SV_TARGET
 
 	// Baked normal is in prefab-local space -> rotate by the plant yaw.
 	const float4 normalSample = SampleImpostor(g_impostorNormal, input.uv, input.slices, input.params.xy);
+	const float4 pbrSample = SampleImpostor(g_impostorSurface, input.uv, input.slices, input.params.xy);
+	const half4 foliageScatter = (half4)SampleImpostor(g_impostorSSS, input.uv, input.slices, input.params.xy);
+	const bool thinFoliage = foliageScatter.a > 0.0h;
 	float3 nLocal = normalSample.xyz * 2.0f - 1.0f;
 	const float nLen = length(nLocal);
 	nLocal = nLen > 1e-3f ? nLocal / nLen : float3(0, 1, 0);
@@ -38,14 +44,8 @@ float4 main(PSInput input) : SV_TARGET
 	const float cy = input.yawSC.y;
 	float3 N = float3(cy * nLocal.x + sy * nLocal.z, nLocal.y, -sy * nLocal.x + cy * nLocal.z);
 
-	// Two-sided foliage: the capture keeps the FRONTMOST card, whose offline-blended
-	// spherical normal already points outward, so this only rescues the odd texel.
-	// NOTE (do not "soften" this again): an earlier version bent every normal 35 %
-	// toward +Y afterwards. That single line is what made the far forest a flat sheet
-	// of bright green — every texel ended up facing the sky, so every texel got peak
-	// ambient and near-peak NdotL under a high sun, while the mesh trees next to them
-	// kept the per-leaf variation the spherical normals were baked for.
-	if (dot(N, V) < 0)
+	// Preserve the outward crown normal on two-sided leaf cards, as objectHF does.
+	if (!thinFoliage && dot(N, V) < 0)
 	{
 		N = -N;
 	}
@@ -74,10 +74,17 @@ float4 main(PSInput input) : SV_TARGET
 	// baked foliage mask (1 leaf, 0 bark; 1 for every species without the recolour sentinels, so
 	// those keep the old "tint everything" behaviour). Same split objectHF makes on the mesh tree.
 	const float3 plantColor = lerp(float3(1, 1, 1), input.plantColor, saturate(normalSample.a));
-	surf.albedo    = (half3)(albedoSample.rgb * push.brightness * input.tint * plantColor);
-	surf.f0        = (half3)0.04f;   // foliage is dielectric
-	surf.roughness = (half)0.80f;
-	surf.occlusion = (half)crownAO;
+	const half3 baseColor = (half3)(albedoSample.rgb * push.brightness * input.tint * plantColor);
+	const half metalness = (half)pbrSample.b;
+	const half reflectance = (half)pbrSample.a;
+	surf.albedo    = baseColor * (1.0h - max(reflectance, metalness));
+	surf.f0        = lerp(reflectance.xxx, baseColor, metalness);
+	surf.roughness = (half)pbrSample.g;
+	surf.occlusion = (half)(crownAO * pbrSample.r);
+	surf.sss       = foliageScatter;
+	surf.thin_foliage = thinFoliage;
+	const half4 sssScale = 1.0h + surf.sss;
+	surf.sss_inv   = rcp(sssScale * sssScale);
 	surf.pixel     = uint2(input.pos.xy);
 	surf.screenUV  = input.pos.xy * camera.internal_resolution_rcp;
 
@@ -101,8 +108,14 @@ float4 main(PSInput input) : SV_TARGET
 	surf.update();
 
 	Lighting lighting;
-	lighting.create(0, 0, GetAmbient(surf.N), 0);
+	const half3 ambient = GetAmbient(surf.N);
+	lighting.create(0, 0, lerp(ambient, ambient * surf.sss.rgb, saturate(surf.sss.a)), 0);
 	TiledLighting(surf, lighting, GetFlatTileIndex(surf.pixel));
+	if (camera.texture_ssgi_index >= 0)
+	{
+		surf.ssgi = bindless_textures_half4[descriptor_index(camera.texture_ssgi_index)]
+			.SampleLevel(sampler_linear_clamp, surf.screenUV, 0).rgb;
+	}
 
 	// ApplyLighting only lets occlusion take APPLYLIGHTING_AO_DIRECT_AFFECT of the
 	// direct term, which is tuned for genuine ambient occlusion. Here the same factor

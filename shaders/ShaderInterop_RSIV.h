@@ -100,9 +100,9 @@ struct RSIV2UpdateConstants
 	float4 march1;            // level 1: same
 	float4 march2;            // level 2: same
 	float  shadow_max_dist;
-	float  flat_ambient_in_sky;   // how much of weather.ambient is added to sky radiance (occludable)
+	float  pad1;
 	float  bounce_scale;
-	float  sky_scale;
+	float  pad2;
 
 	int    city_height_texture;   // bindless SRV, R32F, building tops (absolute Y)
 	int    albedo_texture;        // bindless SRV, RGBA8 linear albedo (buildings over terrain)

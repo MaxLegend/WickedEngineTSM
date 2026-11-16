@@ -9,15 +9,14 @@
 // Stored in a StructuredBuffer<float4> per cascade, indexed by probeFlat*dirCount + dirFlat.
 
 // Voxelize+inject pass: builds the marchable field (rgb = injected radiance, a = opacity) from the
-// terrain height texture + analytic sun/sky. 16-byte rows.
+// terrain height texture and the direct key light. 16-byte rows.
 struct RC3DVoxelConstants
 {
 	float3 grid_min;         float surface_thickness; // world corner of voxel (0,0,0); surface shell thickness (m)
-	float3 voxel_size;       float sky_intensity;
+	float3 voxel_size;       float pad1;
 	uint3  voxel_dims;       float sun_bounce;
 	float3 sun_direction;    float albedo;            // direction TOWARDS the sun; flat surface albedo
 	float3 sun_color;        float pad0;
-	float3 sky_color;        float pad1;
 	float2 height_uv_scale;  float2 height_uv_bias;   // heightTexUV = worldXZ * scale + bias
 };
 
@@ -31,7 +30,6 @@ struct RC3DCascadeConstants
 	float3 voxel_size;       float step_size;         // ray-march step (world units)
 	uint3  parent_dims;      uint parent_dir_side;    // cascade+1 probe grid + octahedral side
 	uint   cascade_count;    float bilinear_fix;      uint2 pad;
-	float3 sky_color;        float sky_intensity;     // escaped (top-cascade) rays see this sky
 };
 
 // Resolve pass: cascade 0 directions -> L1 SH -> 4 irradiance volume textures. 16-byte rows.

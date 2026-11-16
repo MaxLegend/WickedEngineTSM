@@ -12,7 +12,7 @@
 inline void LightMapping(in int lightmap, in float2 ATLAS, inout Lighting lighting, inout Surface surface)
 {
 	[branch]
-	if (lightmap >= 0)
+	if (lightmap >= 0 && !UsesExclusiveGI())
 	{
 		Texture2D<half4> texture_lightmap = bindless_textures_half4[NonUniformResourceIndex(descriptor_index(lightmap))];
 #ifdef LIGHTMAP_QUALITY_BICUBIC
@@ -65,7 +65,7 @@ inline half GetShadowMask(in Surface surface, in uint entity_index)
 inline half3 PlanarReflection(in Surface surface, in half2 bumpColor)
 {
 	[branch]
-	if (GetCamera().texture_reflection_index >= 0)
+	if (GetCamera().texture_reflection_index >= 0 && !UsesExclusiveGI())
 	{
 		float4 reflectionUV = mul(GetCamera().reflection_view_projection, float4(surface.P, 1));
 		reflectionUV.xy /= reflectionUV.w;
@@ -84,7 +84,7 @@ inline void ForwardLighting(inout Surface surface, inout Lighting lighting)
 #ifndef ENVMAPRENDERING
 #ifndef DISABLE_LOCALENVPMAPS
 	[branch]
-	if (xForwardEnvProbeMask != 0)
+	if (xForwardEnvProbeMask != 0 && !UsesExclusiveGI())
 	{
 		uint bucket_bits = xForwardEnvProbeMask;
 
@@ -142,8 +142,7 @@ inline void ForwardLighting(inout Surface surface, inout Lighting lighting)
 	[branch]
 	if (!surface.IsGIApplied() && rsiv_enabled())
 	{
-		// RSIV v2 (socrep): Probe GI — 2.5D-traced probe clipmap, no RT hardware, no BVH. The caller's
-		// sky ambient is the fallback outside the probe window.
+		// RSIV v2 (socrep): 2.5D-traced probe clipmap. Indirect starts at zero with GI enabled.
 		lighting.indirect.diffuse = rsiv_sample_irradiance(surface.P, surface.N, lighting.indirect.diffuse);
 		surface.SetGIApplied(true);
 	}
@@ -347,7 +346,7 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 {
 #ifndef DISABLE_ENVMAPS
 	[branch]
-	if (!TILEDLIGHTING_SKIP(32))
+	if (!TILEDLIGHTING_SKIP(32) && !UsesExclusiveGI())
 	{
 	// Apply environment maps:
 	half4 envmapAccumulation = 0;
@@ -451,7 +450,7 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 	[branch]
 	if (!surface.IsGIApplied() && rsiv_enabled())
 	{
-		// RSIV v2 (socrep): Probe GI (mutually exclusive with DDGI below); sky ambient = fallback.
+		// RSIV v2 (socrep): probe clipmap, mutually exclusive with DDGI below.
 		lighting.indirect.diffuse = rsiv_sample_irradiance(surface.P, surface.N, lighting.indirect.diffuse);
 		surface.SetGIApplied(true);
 	}

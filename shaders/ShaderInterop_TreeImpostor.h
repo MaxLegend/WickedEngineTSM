@@ -130,6 +130,8 @@ struct TreeImpostorCullPushConstants
 
 // Resource slots — kept far away from the engine's common bindings (see
 // BindCommonResources) exactly like the citizens renderer does.
+#define TREE_IMPOSTOR_SLOT_SURFACE   8
+#define TREE_IMPOSTOR_SLOT_SSS       9
 #define TREE_IMPOSTOR_SLOT_INSTANCES 10
 #define TREE_IMPOSTOR_SLOT_SPECIES   11
 #define TREE_IMPOSTOR_SLOT_ALBEDO    12

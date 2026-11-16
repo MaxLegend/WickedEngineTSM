@@ -5,20 +5,40 @@
 //
 // Both water surfaces are alpha-blended (SRC_ALPHA / INV_SRC_ALPHA), so on a shallow shelf
 // alpha is small and what the viewer sees under the water is the UNDISTORTED framebuffer —
-// the old refraction fetch only fed the (alpha-weighted) body colour, from a 1/4-res copy at
-// mip 2. Close to the camera the seabed therefore read razor-sharp through moving waves.
+// the low-resolution refraction fetch fed only the (alpha-weighted) body colour. Close to the
+// camera the seabed therefore read razor-sharp through moving waves.
 //
 // Near the camera (dist < nearDistance) the shader now takes over the transmitted part itself:
 // it samples a FULL-RES copy of the opaque scene (RenderPath3D::rtWaterRefraction, taken right
 // before the ocean / water pass) at a wave-displaced UV and composites it under the surface,
-// returning an opaque-ish pixel. Far away it hands back to the blend unchanged (weight 0).
+// bounded by the liquid surface's coverage.
 // =============================================================================
 
 struct WaterNearRefraction
 {
-    float3 color;   // distorted full-res scene colour seen through the surface
-    float  weight;  // 0 = off (plain blend over the framebuffer), 1 = fully composited here
+    float3 color;   // distorted scene colour seen through the surface
+    float  weight;  // fraction of the available transmission sampled in the shader
 };
+
+float3 SampleWaterSceneRefraction(int texIndex, float2 screenUV, float2 offset, float deviceDepth)
+{
+    float2 uv = saturate(screenUV + offset);
+    if (GetCamera().texture_depth_index >= 0 &&
+        texture_depth.SampleLevel(sampler_point_clamp, uv, 0) > deviceDepth)
+        uv = screenUV;
+
+    // The custom ocean and dynamic-water passes refresh only mip 0 of rtSceneCopy.
+    return bindless_textures[descriptor_index(texIndex)].SampleLevel(sampler_linear_clamp, uv, 0).rgb;
+}
+
+// Add foam over the liquid using the same coverage for colour and opacity.
+void WaterCompositeFoam(inout float3 waterColor, inout float waterAlpha, float3 foamColor, float foamAlpha)
+{
+    foamAlpha = saturate(foamAlpha);
+    const float waterBehindFoam = waterAlpha * (1.0 - foamAlpha);
+    waterAlpha = foamAlpha + waterBehindFoam;
+    waterColor = (foamColor * foamAlpha + waterColor * waterBehindFoam) / max(waterAlpha, 1e-4);
+}
 
 // Animated micro-ripple SLOPE (dh/dx, dh/dz) — three crossing sine trains with an analytic
 // gradient. Guarantees a visible wobble on a still lake / calm sea, where the shading normal is
@@ -102,19 +122,16 @@ WaterNearRefraction SampleWaterNearRefraction(int texIndex, float3 worldPos, flo
     return r;
 }
 
-// Folds the distorted transmission into the surface output. With SRC_ALPHA/INV_SRC_ALPHA the
-// blended result becomes
-//     surf.rgb * a  +  refr * (1-a) * k  +  framebuffer * (1-a) * (1-k)
-// i.e. k = 1 replaces the undistorted see-through with the distorted one, k = 0 is the old
-// behaviour. Call AFTER fog: both the copy and the framebuffer are already fogged.
-float4 WaterCompositeNearRefraction(float4 surf, WaterNearRefraction nr)
+// refractionCoverage is the liquid coverage left after water and foam opacity. The rest of
+// the pixel still blends with the framebuffer, even when nr.weight is 1. Call after fog.
+float4 WaterCompositeNearRefraction(float4 surf, WaterNearRefraction nr, float refractionCoverage)
 {
+    const float refrAlpha = refractionCoverage * nr.weight;
     [branch]
-    if (nr.weight <= 0.001)
+    if (refrAlpha <= 0.0)
         return surf;
-    const float a    = saturate(surf.a);
-    const float aOut = a + (1.0 - a) * nr.weight;
-    const float3 rgb = (surf.rgb * a + nr.color * (1.0 - a) * nr.weight) / max(aOut, 1e-4);
+    const float aOut = surf.a + refrAlpha;
+    const float3 rgb = (surf.rgb * surf.a + nr.color * refrAlpha) / max(aOut, 1e-4);
     return float4(rgb, aOut);
 }
 

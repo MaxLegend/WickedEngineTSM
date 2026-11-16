@@ -199,28 +199,36 @@ float4 ComputeIceSurface(float3 worldPos, float3 V, float2 screenPos, float2 edg
     // fresnel sky reflection + sun glint
     float  fres = pow(1.0 - saturate(dot(N, V)), fresnelP) * 0.9 + 0.05;
     float3 R    = reflect(-V, N);
-    float3 sky  = GetDynamicSkyColor(R, true, false, false);
+    const bool environment = !UsesExclusiveGI();
     [branch]
-    if (GetScene().globalprobe >= 0)
+    if (environment)
     {
-        TextureCube<half4> cubemap = bindless_cubemaps_half4[descriptor_index(GetScene().globalprobe)];
-        half3 probeColor = cubemap.SampleLevel(sampler_linear_clamp, R, 2.0).rgb;
-        sky = lerp(sky, (float3)probeColor, 0.35);
+        float3 sky = GetDynamicSkyColor(R, true, false, false);
+        if (GetScene().globalprobe >= 0)
+        {
+            TextureCube<half4> cubemap = bindless_cubemaps_half4[descriptor_index(GetScene().globalprobe)];
+            sky = lerp(sky, (float3)cubemap.SampleLevel(sampler_linear_clamp, R, 2.0).rgb, 0.35);
+        }
+        col = lerp(col, sky, saturate(fres * reflStrength));
     }
-    col = lerp(col, sky, saturate(fres * reflStrength));
 
     float3 sunDir   = (float3)GetSunDirection();
     float3 sunColor = saturate((float3)GetSunColor());
     float  sPow     = max(specP * 4.0, 128.0);
-    col += sunColor * pow(max(dot(R, sunDir), 0.0), sPow) * reflStrength * 0.4 * detailLOD; // glint fades far → no sparkle aliasing
+    const float3 glint = sunColor * pow(max(dot(R, sunDir), 0.0), sPow) * reflStrength * 0.4 * detailLOD;
+    if (environment)
+        col += glint;
 
     // surface snow patches (more coverage the colder it gets)
     float snowMask = smoothstep(0.55, 0.70, iceFbm(wxz * 0.12));
     snowMask = pow(snowMask, 0.5) * saturate(freeze * 1.2);
     col = lerp(col, ICE_SNOW, snowMask * 0.9);
 
-    // ambient lift so shadowed ice is not pitch black
-    col *= max((float3)GetAmbient(N) + 0.25, 0.3);
+    if (environment)
+        col *= max((float3)GetAmbient(N) + 0.25, 0.3);
+    else
+        col = col * (sunColor * saturate(dot(N, sunDir)) +
+                     (float3)GetMoonColor() * saturate(dot(N, GetMoonDirection()))) / PI + glint;
 
     // alpha: thin clear ice at onset -> near-opaque thick/snowy ice, and opaque wherever the
     // water column under it is deep (Beer-Lambert, same law the liquid surface uses).

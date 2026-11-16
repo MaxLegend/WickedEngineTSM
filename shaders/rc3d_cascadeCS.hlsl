@@ -81,12 +81,12 @@ void main(uint3 DTid : SV_DispatchThreadID)
 	// Near interval (this cascade).
 	RCInterval near_it = march_interval(probeWorld, dir, rc.interval_start, rc.interval_length);
 
-	// Far interval: parent cascade, or the sky for the top cascade.
+	// Far interval: parent cascade, or empty space beyond the top cascade.
 	RCInterval far_it;
 	const bool isTop = (rc.cascade_index + 1 >= rc.cascade_count);
 	if (isTop)
 	{
-		far_it.radiance = (half3)(rc.sky_color * rc.sky_intensity);
+		far_it.radiance = 0;
 		far_it.transmittance = (half)1;
 	}
 	else

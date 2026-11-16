@@ -58,8 +58,14 @@ inline void ApplyLighting(in Surface surface, in Lighting lighting, inout half4 
 	#define APPLYLIGHTING_AO_DIRECT_AFFECT 0.5h
 	#endif
 	const half direct_occlusion = lerp(1.0h, surface.occlusion, (half)APPLYLIGHTING_AO_DIRECT_AFFECT);
-	half3 diffuse = lighting.direct.diffuse / PI * direct_occlusion + lighting.indirect.diffuse * GetGIBoost() * (1 - surface.F) * surface.occlusion + surface.ssgi;
-	half3 specular = lighting.direct.specular + lighting.indirect.specular * surface.occlusion; // reminder: cannot apply surface.F for whole indirect specular, because multiple layers have separate fresnels (sheen, clearcoat)
+	const half giStrength = UsesExclusiveGI() ? GetGIBoost() : 1.0h;
+	const half3 indirectDiffuse = lighting.indirect.diffuse * (1 - surface.F) * surface.occlusion + surface.ssgi;
+	half3 diffuse = lighting.direct.diffuse / PI * direct_occlusion + indirectDiffuse * giStrength;
+	half3 indirectSpecular = lighting.indirect.specular * surface.occlusion;
+#ifndef LIGHTING_SCATTER
+	indirectSpecular *= giStrength;
+#endif // WATER permutations also accumulate direct light scattering in indirect.specular.
+	half3 specular = lighting.direct.specular + indirectSpecular;
 	color.rgb = lerp(surface.albedo * diffuse, surface.refraction.rgb, surface.refraction.a);
 	color.rgb += specular;
 	color.rgb += surface.emissiveColor;
@@ -77,8 +83,19 @@ inline void light_directional(in ShaderEntity light, in Surface surface, inout L
 	SurfaceToLight surface_to_light;
 	surface_to_light.create(surface, L);
 
+#ifdef TERRAIN_GRASS_LIGHTING
+	// Thin grass scatters a little light toward the camera at grazing angles.
+	// This rides the same shadow and atmospheric transmission as the direct light.
+	const half grassBacklight = saturate(dot(-surface.V, L));
+	const half grassHorizon = saturate(1.0h + 2.0h * dot(surface.facenormal, L));
+	const half3 grassTransmission = half3(0.7h, 1.0h, 0.35h) *
+		(0.08h * surface.sss.a * grassHorizon * grassBacklight * grassBacklight * grassBacklight);
+	if (!any(surface_to_light.NdotL_sss + grassTransmission))
+		return;
+#else
 	if (!any(surface_to_light.NdotL_sss))
 		return; // facing away from light
+#endif
 		
 	half3 light_color = light.GetColor().rgb * shadow_mask;
 	// Shadow-only attenuation, tracked in parallel with light_color so it can be published on
@@ -200,7 +217,11 @@ inline void light_directional(in ShaderEntity light, in Surface surface, inout L
 		light_color *= GetAtmosphericLightTransmittance(GetWeather().atmosphere, surface.P, L, texture_transmittancelut);
 	}
 
-	lighting.direct.diffuse = mad(light_color, BRDF_GetDiffuse(surface, surface_to_light), lighting.direct.diffuse);
+	half3 diffuse = BRDF_GetDiffuse(surface, surface_to_light);
+#ifdef TERRAIN_GRASS_LIGHTING
+	diffuse += grassTransmission;
+#endif
+	lighting.direct.diffuse = mad(light_color, diffuse, lighting.direct.diffuse);
 	lighting.direct.specular = mad(light_color, BRDF_GetSpecular(surface, surface_to_light), lighting.direct.specular);
 
 #ifdef LIGHTING_SCATTER
@@ -597,7 +618,11 @@ inline void light_rect(in ShaderEntity light, in Surface surface, inout Lighting
 
 inline half3 GetAmbient(in float3 N)
 {
-	half3 ambient;
+	[branch]
+	if (UsesExclusiveGI())
+		return 0;
+
+	half3 ambient = 0;
 
 #ifdef ENVMAPRENDERING
 
@@ -636,6 +661,10 @@ inline half3 GetAmbient(in float3 N)
 // return:				color of the environment color (rgb)
 inline half3 EnvironmentReflection_Global(in Surface surface)
 {
+	[branch]
+	if (UsesExclusiveGI())
+		return 0;
+
 	half3 envColor;
 
 #ifdef ENVMAPRENDERING
@@ -690,6 +719,9 @@ inline half3 EnvironmentReflection_Global(in Surface surface)
 // return:				color of the environment map (rgb), blend factor of the environment map (a)
 inline half4 EnvironmentReflection_Local(in TextureCube<half4> cubemap, in Surface surface, in ShaderEntity probe, in float4x4 probeProjection, in half3 clipSpacePos)
 {
+	if (UsesExclusiveGI())
+		return 0;
+
 	if ((probe.layerMask & surface.layerMask) == 0)
 		return 0; // early exit: layer mismatch
 		

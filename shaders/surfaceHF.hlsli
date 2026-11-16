@@ -103,6 +103,7 @@ struct Surface
 	bool is_backface;
 	bool gi_applied;
 	bool capsuleshadow_disabled;
+	bool thin_foliage;
 
 	// These will be computed when calling Update():
 	half NdotV;				// cos(angle between normal and view vector)
@@ -158,6 +159,7 @@ struct Surface
 		is_backface = false;
 		gi_applied = false;
 		capsuleshadow_disabled = true;
+		thin_foliage = false;
 
 		uid_validate = 0;
 		hit_depth = 0;
@@ -188,6 +190,8 @@ struct Surface
 	{
 		sss = material.GetSSS();
 		sss_inv = material.GetSSSInverse();
+		thin_foliage = material.userdata.x == MATERIAL_USERDATA_FOLIAGE_RECOLOR ||
+			material.userdata.x == MATERIAL_USERDATA_FOLIAGE_PLAIN;
 		SetReceiveShadow(material.IsReceiveShadow());
 		SetCapsuleShadowDisabled(material.IsCapsuleShadowDisabled());
 	}

@@ -117,6 +117,11 @@ struct SurfaceToLight
 #endif // BRDF_NDOTL_BIAS
 
 		NdotL_sss = (NdotL + surface.sss.rgb) * surface.sss_inv.rgb;
+		if (surface.thin_foliage)
+		{
+			const half backlight = saturate(dot(-surface.V, L));
+			NdotL_sss += surface.sss.rgb * saturate(-NdotL) * backlight * backlight;
+		}
 
 		NdotH = saturate(dot(surface.N, H));
 		LdotH = saturate(dot(L, H));

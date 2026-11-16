@@ -512,6 +512,14 @@ namespace wi
 			getSceneUpdateEnabled() ? scene->dt : 0
 		);
 
+		if (getSSGIEnabled() || getRaytracedDiffuseEnabled() ||
+			wi::renderer::GetVXGIEnabled() || wi::renderer::GetSurfelGIEnabled() ||
+			wi::renderer::GetDDGIEnabled() || wi::renderer::GetRSIVEnabled() ||
+			wi::renderer::GetRCScreenEnabled() || wi::renderer::GetRCWorldEnabled())
+		{
+			frameCB.options |= OPTION_BIT_GI_EXCLUSIVE;
+		}
+
 		if (getFSR2Enabled())
 		{
 			camera->jitter = fsr2Resources.GetJitter();
@@ -850,7 +858,8 @@ namespace wi
 		// Consumers sample the full-res upsampled AO when it exists (SSAO/HBAO), else rtAO
 		// directly (MSAO/RTAO are already full-res, or AO is disabled and rtAO is invalid).
 		camera->texture_ao_index = device->GetDescriptorIndex(rtAO_Full.IsValid() ? &rtAO_Full : &rtAO, SubresourceType::SRV);
-		camera->texture_ssr_index = device->GetDescriptorIndex(&rtSSR, SubresourceType::SRV);
+		camera->texture_ssr_index = (frameCB.options & OPTION_BIT_GI_EXCLUSIVE) != 0
+			? -1 : device->GetDescriptorIndex(&rtSSR, SubresourceType::SRV);
 		camera->texture_ssgi_index = device->GetDescriptorIndex(&rtSSGI, SubresourceType::SRV);
 		if (rtShadow.IsValid())
 		{

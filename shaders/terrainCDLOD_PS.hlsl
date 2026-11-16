@@ -8,6 +8,7 @@
 // reason this define used to be absent. Runtime switch is the global "Contact Shadows" setting
 // (GraphicsConfig::contact_shadows -> OPTION_BIT_SHADOW_MASK); with it off the mask stays 1 here.
 #define SHADOW_MASK_ENABLED
+#define TERRAIN_GRASS_LIGHTING
 #include "globals.hlsli"
 // Terrain-PS cost sweep: lets the sweep switch individual TiledLighting blocks off (see the hook in
 // shadingHF.hlsli). A static global because the CB that carries the bits is declared further down;
@@ -22,6 +23,7 @@ static uint g_terrainTiledLightingSkip = 0u;
 #include "texelChecker.hlsli"   // shared texel-density checker (CB terrainCheckerTexels)
 #include "terrainBlendmapFilter.hlsli"   // B-spline blendmap weights (shared with the VT bake)
 #include "terrainGroundZones.hlsli"      // dry/bare/canopy-floor zones (shared with the VT bake)
+#include "terrainGrassHF.hlsli"
 
 // PRODUCTION PERMUTATION (socrep perf 2026-09-24). The ~20 diagnostic modes of this shader sit
 // behind a CB value, so the compiler allocated registers for the heaviest debug path in EVERY
@@ -233,8 +235,21 @@ void SampleVT_Stochastic3(float2 uv, float tilingScale, float lod, float2 atlas_
 // so cost stays bounded regardless of how many materials overlap in the pixel.
 // disp map convention: white = high surface (height in [0,1]); depth = 1 - height.
 // ============================================================================
+half4 TerrainSampleDualFreqGrad(Texture2D tex, float2 uv, float2 dx, float2 dy, half mixT)
+{
+    half4 sample1 = tex.SampleGrad(sampler_linear_wrap, uv, dx, dy);
+    [branch]
+    if (mixT > 0.0h)
+    {
+        const float r = kTerrainDualFreqRatio;
+        half4 sample2 = tex.SampleGrad(sampler_linear_wrap, uv * r, dx * r, dy * r);
+        sample1 = lerp(sample1, sample2, mixT);
+    }
+    return sample1;
+}
+
 float2 TerrainPOM(Texture2D dispTex, float2 baseUV, float2 dx, float2 dy,
-                  float3 viewTS, float heightScale, uint maxLayers)
+                  float3 viewTS, float heightScale, uint maxLayers, half mixT)
 {
     // Step count scales with grazing angle: head-on (|NdotV|→1) needs few steps,
     // grazing (→0) needs many to avoid stair-stepping. viewTS.z == NdotV.
@@ -249,7 +264,7 @@ float2 TerrainPOM(Texture2D dispTex, float2 baseUV, float2 dx, float2 dy,
 
     float  curDepth = 0.0f;
     float2 curUV    = baseUV;
-    float  curH     = 1.0f - dispTex.SampleGrad(sampler_linear_wrap, curUV, dx, dy).r;
+    float  curH     = 1.0f - TerrainSampleDualFreqGrad(dispTex, curUV, dx, dy, mixT).r;
 
     // Steep-parallax march: walk the ray until it sinks below the heightfield.
     // Fixed upper bound (compiler-friendly); curDepth>=curH is the real exit.
@@ -258,14 +273,14 @@ float2 TerrainPOM(Texture2D dispTex, float2 baseUV, float2 dx, float2 dy,
     {
         if (curDepth >= curH) break;
         curUV    -= deltaUV;
-        curH      = 1.0f - dispTex.SampleGrad(sampler_linear_wrap, curUV, dx, dy).r;
+        curH      = 1.0f - TerrainSampleDualFreqGrad(dispTex, curUV, dx, dy, mixT).r;
         curDepth += layerDepth;
     }
 
     // Occlusion interpolation between the last two steps → smooth intersection.
     float2 prevUV  = curUV + deltaUV;
     float  afterD  = curH - curDepth;
-    float  beforeD = (1.0f - dispTex.SampleGrad(sampler_linear_wrap, prevUV, dx, dy).r)
+    float  beforeD = (1.0f - TerrainSampleDualFreqGrad(dispTex, prevUV, dx, dy, mixT).r)
                      - curDepth + layerDepth;
     float  w       = afterD / max(afterD - beforeD, 1e-5f);
     float2 finalUV = lerp(curUV, prevUV, saturate(w));
@@ -392,24 +407,14 @@ struct DetailTriProj
 // axis contributed nothing visible.
 static const float kTriAxisMinW = 0.02f;
 
-half3 DetailTriColor(Texture2D tex, DetailTriProj p)
+half4 DetailTriSample(Texture2D tex, DetailTriProj p, half mixT)
 {
-    half3 c = 0;
+    half4 c = 0;
     float wsum = 0.0f;
-    [branch] if (p.blend.y > kTriAxisMinW) { c += (half3)(p.blend.y * tex.SampleGrad(sampler_linear_wrap, p.uvY, p.dxY, p.dyY).rgb); wsum += p.blend.y; }
-    [branch] if (p.blend.x > kTriAxisMinW) { c += (half3)(p.blend.x * tex.SampleGrad(sampler_linear_wrap, p.uvX, p.dxX, p.dyX).rgb); wsum += p.blend.x; }
-    [branch] if (p.blend.z > kTriAxisMinW) { c += (half3)(p.blend.z * tex.SampleGrad(sampler_linear_wrap, p.uvZ, p.dxZ, p.dyZ).rgb); wsum += p.blend.z; }
+    [branch] if (p.blend.y > kTriAxisMinW) { c += (half)p.blend.y * TerrainSampleDualFreqGrad(tex, p.uvY, p.dxY, p.dyY, mixT); wsum += p.blend.y; }
+    [branch] if (p.blend.x > kTriAxisMinW) { c += (half)p.blend.x * TerrainSampleDualFreqGrad(tex, p.uvX, p.dxX, p.dyX, mixT); wsum += p.blend.x; }
+    [branch] if (p.blend.z > kTriAxisMinW) { c += (half)p.blend.z * TerrainSampleDualFreqGrad(tex, p.uvZ, p.dxZ, p.dyZ, mixT); wsum += p.blend.z; }
     return c * (half)rcp(max(wsum, 1e-4f));
-}
-
-half2 DetailTriNormal(Texture2D tex, DetailTriProj p)
-{
-    half2 n = 0;
-    float wsum = 0.0f;
-    [branch] if (p.blend.y > kTriAxisMinW) { n += (half2)(p.blend.y * tex.SampleGrad(sampler_linear_wrap, p.uvY, p.dxY, p.dyY).rg); wsum += p.blend.y; }
-    [branch] if (p.blend.x > kTriAxisMinW) { n += (half2)(p.blend.x * tex.SampleGrad(sampler_linear_wrap, p.uvX, p.dxX, p.dyX).rg); wsum += p.blend.x; }
-    [branch] if (p.blend.z > kTriAxisMinW) { n += (half2)(p.blend.z * tex.SampleGrad(sampler_linear_wrap, p.uvZ, p.dxZ, p.dyZ).rg); wsum += p.blend.z; }
-    return n * (half)rcp(max(wsum, 1e-4f));
 }
 
 // Solid rainbow per CDLOD node level — shared by DIAG 20 and the debug wireframe.
@@ -448,10 +453,7 @@ float4 main(PixelInput input) : SV_TARGET
     // Anti-tiling technique gates (TERRAIN DEBUG cycle).
     bool atMacro  = (antiTilingMode == 1) || (antiTilingMode == 4);
     bool atDecals = (antiTilingMode == 2) || (antiTilingMode == 4);
-    // Anti-tiling C is DETAIL-ONLY (the VT bake has no dual-frequency pass), so while it is on the
-    // near field shows a ~2.4x larger tile than the far field and the scale visibly shifts across
-    // the detail fade. terrainProfileFlags bit 4 (TERRAIN DEBUG "DETAIL DUAL-FREQ", off by default)
-    // suppresses it so detail and VT share one mapping at every distance.
+    // The bake uses vtDualFreqEnabled. The profile flag only skips the detail sampling cost.
     bool atDetail = ((antiTilingMode == 3) || (antiTilingMode == 4)) &&
                     ((terrainProfileFlags & 16u) == 0u);
     // Centered world XZ: shared by detail dual-freq, macro tint and decals. Smaller
@@ -735,37 +737,18 @@ float4 main(PixelInput input) : SV_TARGET
             float2 matDy = ddy(matUV);
             const float2 matUVBase = matUV;   // pre-POM — the triplanar side planes key off this
 
-            // Anti-tiling C: detail dual-frequency blend. Sample each material a 2nd time at
-            // a different (non-integer-ratio) scale and lerp by a low-freq mask, so the obvious
-            // base repeat is dissolved up close. Computed once; only the dominant material's
-            // color sample is doubled (guarded by atDetail), so cost stays bounded.
-            // Ratio + mask come from terrainFBM.hlsli, SHARED with the VT bake
-            // (terrainVirtualTextureUpdateCS): the far field now dissolves the repeat with the very
-            // same field, so nothing shifts scale or pattern across the detail→VT crossfade.
-            const float kDetailFreq2 = kTerrainDualFreqRatio;
-            float2 matUV2 = matUV * kDetailFreq2;
-            float2 matDx2 = matDx * kDetailFreq2;
-            float2 matDy2 = matDy * kDetailFreq2;
-
-            // Dual-frequency (anti-tiling C) doubles the colour tap of EVERY blended material and
-            // adds a 3-octave FBM mask. Its whole point is dissolving the repeat you can see up
-            // close; out at the fade edge the base repeat is already sub-pixel, so it buys nothing
-            // there while still costing full price. Restrict it to the near half of the band.
-            // CHEAP DETAIL (CB vtDetailCheap) — keep the texel density, drop everything that
-            // multiplies the sample count for it (see the CB comment for the arithmetic).
+            // Cheap detail leaves normals and the full PBR response to the VT.
             const bool cheapDetail = (vtDetailCheap != 0);
             // Weight cutoff for a material to be sampled at all. 2% in full mode; 8% in cheap mode
             // cuts a typical pixel from ~5 contributors to ~2. Both are auto-renormalized by
             // accum_color below, so raising it shifts weight to the survivors rather than biasing.
             const float wCut = cheapDetail ? 0.08f : 0.02f;
 
-            const bool atDetailNear = atDetail && (detailFade > 0.5f) && !cheapDetail;
-            half detailMixT = 0.5h;
+            // Fade the extra samples when detail has little weight, as the baked VT takes over.
+            half detailMixT = 0.0h;
             [branch]
-            if (atDetailNear)
-            {
-                detailMixT = (half)TerrainDualFreqMix(worldXZc); // ~33 m blend mask, [0.25,0.75]
-            }
+            if (atDetail && !cheapDetail && detailFade > 0.2f)
+                detailMixT = (half)(TerrainDualFreqMix(worldXZc) * smoothstep(0.2f, 0.5f, detailFade));
 
             // Triplanar exists to stop texels smearing on steep slopes — visible up close, not at
             // the far edge of the detail band where the surface is a few pixels tall. Collapse to
@@ -872,9 +855,8 @@ float4 main(PixelInput input) : SV_TARGET
                         float3 Vts = float3(dot(Vw, T), dot(Vw, B), dot(Vw, N));
                         float  pScale = terrainParallaxScale * detailFade; // fade with detail
                         float2 pOff = TerrainPOM(pdisp, matUV, matDx, matDy,
-                                                 Vts, pScale, terrainParallaxLayers);
+                                                 Vts, pScale, terrainParallaxLayers, detailMixT);
                         matUV  += pOff;
-                        matUV2  = matUV * kDetailFreq2; // keep dual-freq sample aligned
                     }
                 }
             }
@@ -911,12 +893,6 @@ float4 main(PixelInput input) : SV_TARGET
             tp.uvZ = tpWZ;   tp.dxZ = tpWZdx;  tp.dyZ = tpWZdy;
             tp.blend = tpBlend;
 
-            // Second frequency (anti-tiling C) — same triplanar basis scaled by kDetailFreq2.
-            DetailTriProj tp2 = tp;
-            tp2.uvY = matUV2; tp2.dxY = matDx2;           tp2.dyY = matDy2;
-            tp2.uvX = tpWX * kDetailFreq2; tp2.dxX = tpWXdx * kDetailFreq2; tp2.dyX = tpWXdy * kDetailFreq2;
-            tp2.uvZ = tpWZ * kDetailFreq2; tp2.dxZ = tpWZdx * kDetailFreq2; tp2.dyZ = tpWZdy * kDetailFreq2;
-
             half3 detail_color  = 0;
             // MUST start at 0 (a weight accumulator, like detail_color), NOT 0.5. It is summed
             // as detail_normal += w*n then divided by accum_normal below. Seeding it with the
@@ -931,9 +907,8 @@ float4 main(PixelInput input) : SV_TARGET
 
             // 4 biomes × 8 surface slots = 32 combos, matching VT CS layout exactly.
             // sj IS the direct material buffer index: lookup = biome*8 + sj
-            // Weight cutoff `wCut` (0.02 full / 0.08 cheap): each surviving combo costs up to 9
-            // SampleGrad (3 triplanar axes × color, ×2 for dual-freq, + 3 for normal) plus a
-            // load_material — 1 in cheap mode. detail_color/detail_normal are normalized by
+            // Weight cutoff `wCut` (0.02 full / 0.08 cheap) bounds the number of triplanar samples.
+            // detail_color/detail_normal are normalized by
             // accum_color/accum_normal below, so dropping a weak contributor is auto-renormalized
             // — it is a cost cut, not a bias.
             // Ground zones — the SAME evaluation as the VT bake (world XZ = terrainWorldMin + uv*size
@@ -967,13 +942,8 @@ float4 main(PixelInput input) : SV_TARGET
                     {
                         Texture2D colTex = bindless_textures[
                             descriptor_index(mat.textures[BASECOLORMAP].texture_descriptor)];
-                        half3 c = DetailTriColor(colTex, tp);
-                        [branch]
-                        if (atDetailNear)
-                        {
-                            half3 c2 = DetailTriColor(colTex, tp2);
-                            c = lerp(c, c2, detailMixT);
-                        }
+                        half3 c = DetailTriSample(colTex, tp, detailMixT).rgb;
+                        c = (half3)TerrainGrassAlbedo(c, mat);
                         c *= (half3)GZ_AlbedoTint(bi, sj, gzB);
                         detail_color = mad(w, c, detail_color);
                         accum_color += w;
@@ -987,7 +957,7 @@ float4 main(PixelInput input) : SV_TARGET
                     {
                         Texture2D nrmTex = bindless_textures[
                             descriptor_index(mat.textures[NORMALMAP].texture_descriptor)];
-                        half2 n = DetailTriNormal(nrmTex, tp);
+                        half2 n = DetailTriSample(nrmTex, tp, detailMixT).rg;
                         detail_normal = mad(w, n, detail_normal);
                         accum_normal += w;
                     }
@@ -1018,16 +988,7 @@ float4 main(PixelInput input) : SV_TARGET
                 {
                     Texture2D colTex = bindless_textures[
                         descriptor_index(mat.textures[BASECOLORMAP].texture_descriptor)];
-                    half3 c = DetailTriColor(colTex, ztp);
-                    [branch]
-                    if (atDetailNear)
-                    {
-                        DetailTriProj ztp2 = ztp;
-                        ztp2.uvY *= kDetailFreq2; ztp2.dxY *= kDetailFreq2; ztp2.dyY *= kDetailFreq2;
-                        ztp2.uvX *= kDetailFreq2; ztp2.dxX *= kDetailFreq2; ztp2.dyX *= kDetailFreq2;
-                        ztp2.uvZ *= kDetailFreq2; ztp2.dxZ *= kDetailFreq2; ztp2.dyZ *= kDetailFreq2;
-                        c = lerp(c, DetailTriColor(colTex, ztp2), detailMixT);
-                    }
+                    half3 c = DetailTriSample(colTex, ztp, detailMixT).rgb;
                     detail_color = mad(w, c, detail_color);
                     accum_color += w;
                 }
@@ -1037,7 +998,7 @@ float4 main(PixelInput input) : SV_TARGET
                 {
                     Texture2D nrmTex = bindless_textures[
                         descriptor_index(mat.textures[NORMALMAP].texture_descriptor)];
-                    half2 n = DetailTriNormal(nrmTex, ztp);
+                    half2 n = DetailTriSample(nrmTex, ztp, detailMixT).rg;
                     detail_normal = mad(w, n, detail_normal);
                     accum_normal += w;
                 }
@@ -1061,13 +1022,7 @@ float4 main(PixelInput input) : SV_TARGET
                 {
                     Texture2D colTex = bindless_textures[
                         descriptor_index(mat.textures[BASECOLORMAP].texture_descriptor)];
-                    half3 c = DetailTriColor(colTex, tp);
-                    [branch]
-                    if (atDetailNear)
-                    {
-                        half3 c2 = DetailTriColor(colTex, tp2);
-                        c = lerp(c, c2, detailMixT);
-                    }
+                    half3 c = DetailTriSample(colTex, tp, detailMixT).rgb;
                     detail_color = mad(w, c, detail_color);
                     accum_color += w;
                 }
@@ -1077,7 +1032,7 @@ float4 main(PixelInput input) : SV_TARGET
                 {
                     Texture2D nrmTex = bindless_textures[
                         descriptor_index(mat.textures[NORMALMAP].texture_descriptor)];
-                    half2 n = DetailTriNormal(nrmTex, tp);
+                    half2 n = DetailTriSample(nrmTex, tp, detailMixT).rg;
                     detail_normal = mad(w, n, detail_normal);
                     accum_normal += w;
                 }
@@ -1369,22 +1324,13 @@ float4 main(PixelInput input) : SV_TARGET
                 const float2 decalUV = worldXZc  * invTile;
                 const float2 decalDx = worldUVdx * invTile;
                 const float2 decalDy = worldUVdy * invTile;
+                const half decalMix = vtDualFreqEnabled != 0 ? (half)TerrainDualFreqMix(worldXZc) : 0.0h;
 
                 [branch]
                 if (layer.albedoDesc >= 0)
                 {
                     Texture2D decalTex = bindless_textures[descriptor_index(layer.albedoDesc)];
-                    half3 decalColor = (half3)decalTex.SampleGrad(sampler_linear_wrap, decalUV, decalDx, decalDy).rgb;
-                    // Anti-tiling C, same contract as the ground materials (terrainFBM.hlsli) and
-                    // keyed on the same flag as the VT bake, so near and far use one pattern.
-                    [branch]
-                    if (vtDualFreqEnabled != 0)
-                    {
-                        const float  r  = kTerrainDualFreqRatio;
-                        const half3  c2 = (half3)decalTex.SampleGrad(sampler_linear_wrap, decalUV * r,
-                                                                     decalDx * r, decalDy * r).rgb;
-                        decalColor = lerp(decalColor, c2, (half)TerrainDualFreqMix(worldXZc));
-                    }
+                    half3 decalColor = TerrainSampleDualFreqGrad(decalTex, decalUV, decalDx, decalDy, decalMix).rgb;
                     // Anti-tiling A: the decal replaces the albedo, so it carries the macro tint itself.
                     decalColor *= macroTintAT;
                     albedo.rgb = lerp(albedo.rgb, decalColor, hmask);
@@ -1393,7 +1339,7 @@ float4 main(PixelInput input) : SV_TARGET
                 if (layer.normalDesc >= 0)
                 {
                     Texture2D decalNrm = bindless_textures[descriptor_index(layer.normalDesc)];
-                    half2 decalN = (half2)decalNrm.SampleGrad(sampler_linear_wrap, decalUV, decalDx, decalDy).rg;
+                    half2 decalN = TerrainSampleDualFreqGrad(decalNrm, decalUV, decalDx, decalDy, decalMix).rg;
                     normalSample.rg = lerp(normalSample.rg, decalN,
                                            hmask * (half)max(layer.normalStrength, 0.0f));
                 }
@@ -1478,6 +1424,8 @@ float4 main(PixelInput input) : SV_TARGET
                 Texture2D oreTex = bindless_textures[descriptor_index(oreLayer.albedoDesc)];
                 half3 oreColor = (half3)oreTex.SampleLevel(sampler_linear_wrap, oreUV, oreMip).rgb;
                 albedo.rgb = lerp(albedo.rgb, oreColor, (half)oreBlend);
+                if (!overlaysBaked)
+                    surfaceSamp.b *= (half)(1.0f - oreBlend);
             }
 
             [branch]
@@ -1690,7 +1638,7 @@ float4 main(PixelInput input) : SV_TARGET
 
         if (terrainDiagMode == 6)
         {
-            float metal = float(surfaceSamp.b); // B=metalness in VT bake layout
+            const float metal = 0; // CDLOD is dielectric. VT surface B stores grass coverage.
             return float4(metal, metal, metal, 1.0); // WHITE=metallic, BLACK=dielectric
         }
 
@@ -1756,13 +1704,17 @@ float4 main(PixelInput input) : SV_TARGET
     surf.V          = normalize(camera.position - input.worldPos);
     surf.albedo     = albedo.rgb;
     surf.f0         = (half3)0.04f; // terrain is non-metallic
-    surf.roughness  = surfaceSamp.g;  // VT bake: R=AO, G=roughness, B=metalness
+    surf.roughness  = surfaceSamp.g;  // VT bake: R=AO, G=roughness, B=grass coverage
     // Material AO (centimetre scale) x macro sky occlusion (hundreds of metres), at a REDUCED
     // weight: surface.occlusion also attenuates half of the direct diffuse in ApplyLighting, so
     // pushing the full sky term through here would darken sunlit valley floors. The full-strength
     // path is the sky-ambient multiply further down.
     surf.occlusion  = surfaceSamp.r * (half)lerp(1.0f, skyOcc, saturate(terrainSkyOccDirect));
     surf.facenormal = (half3)normalize(input.normal); // geometric normal before normal map
+    const half grassCoverage = saturate(surfaceSamp.b / kTerrainGrassCoverageScale) * (half)(1.0f - wetness);
+    const half grassWrap = 0.23h * grassCoverage;
+    surf.sss = half4(grassWrap.xxx, grassCoverage);
+    surf.sss_inv = rcp(1.0h + half4(grassWrap.xxx, 0.0h));
     surf.pixel      = uint2(input.pos.xy);
     surf.screenUV   = input.pos.xy * camera.internal_resolution_rcp; // required for SSAO/SSR/SSGI
 
@@ -2020,7 +1972,7 @@ float4 main(PixelInput input) : SV_TARGET
     // case. AO/SSAO is still applied to this floor in ApplyLighting, so the AO slider works again.
     // NOT under Probe GI (RSIV v2): it traces the terrain itself, its darkening between buildings
     // is the real occlusion this floor would erase (and outside its window it returns skyAmbient).
-    if (!rsiv_enabled())
+    if (!UsesExclusiveGI())
         lighting.indirect.diffuse = max(lighting.indirect.diffuse, skyAmbient);
 
     // =========================================================================
@@ -2038,7 +1990,7 @@ float4 main(PixelInput input) : SV_TARGET
     // =========================================================================
     // Off under Probe GI: the lift is a stand-in for exactly the bounce light the probes now carry.
     [branch]
-    if (terrainCastShadowLift > 0.001f && !rsiv_enabled())
+    if (terrainCastShadowLift > 0.001f && !UsesExclusiveGI())
     {
         half NdotL = (half)saturate(dot(surf.N, (float3)GetSunDirection()));
         [branch]
@@ -2096,7 +2048,7 @@ float4 main(PixelInput input) : SV_TARGET
     // Water layer: fake reflection + Fresnel gloss on top of lit surface.
     // Gated by wetSpec (not wetness) so a submerged seabed contributes no sky/sun
     // reflection — that mirror is the ocean surface above, not the wet ground below.
-    if (wetSpec > 0.001f)
+    if (wetSpec > 0.001f && !UsesExclusiveGI())
     {
         float3 waterN = normalize(lerp(worldN, input.normal, wetness * 0.6f));
         float3 waterR = reflect(-surf.V, waterN);

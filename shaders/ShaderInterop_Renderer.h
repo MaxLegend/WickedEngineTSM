@@ -210,6 +210,7 @@ static const uint MATERIAL_USERDATA_FOLIAGE_TRUNK   = 0xF011B4C;
 // so that every two-sided leaf — recoloured or not — keeps its authored outward normal on the BACK face
 // (objectHF: the engine would negate it there, which makes the far side of a crown dark).
 static const uint MATERIAL_USERDATA_FOLIAGE_PLAIN   = 0xF011C20;
+static const uint MATERIAL_USERDATA_TERRAIN_GRASS   = 0x6A55C0;
 
 enum SHADERMATERIAL_OPTIONS
 {
@@ -1424,6 +1425,7 @@ enum FRAME_OPTIONS
 	OPTION_BIT_REALISTIC_SKY_RECEIVE_SHADOW = 1 << 18,
 	OPTION_BIT_VOLUMETRICCLOUDS_RECEIVE_SHADOW = 1 << 19,
 	OPTION_BIT_CAPSULE_SHADOW_ENABLED = 1 << 20,
+	OPTION_BIT_GI_EXCLUSIVE = 1 << 21,
 };
 
 // ---------- Common Constant buffers: -----------------
@@ -2029,6 +2031,7 @@ struct alignas(16) TerrainVirtualTexturePush
 	int blendmap_texture;
 	uint blendmap_layers;
 	int output_texture;
+	uint store_grass_coverage; // CDLOD surface atlas B is grass coverage; engine terrain keeps metalness.
 };
 struct VirtualTextureResidencyUpdateCB
 {

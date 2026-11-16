@@ -7,8 +7,8 @@
 // where terrain comes from ShaderScene::cdlod_ground and the city height field (building tops,
 // rasterized on the CPU from the real meshes) + albedo map are game textures (see the CB).
 //
-// Per ray:  miss -> sky radiance from the global sky probe (+ an occludable share of the flat
-//           ambient);  hit -> Lambert radiance of the hit surface: albedo/PI * (key light * N.L *
+// Per ray:  miss -> zero incident radiance;
+//           hit -> Lambert radiance of the hit surface: albedo/PI * (key light * N.L *
 //           2.5D shadow march + irradiance of the PREVIOUS volume at the hit = multi-bounce).
 // The group projects its 32 radiance samples onto L1 SH (incident radiance, same layout as v1 —
 // the cosine convolution happens at sample time in rsivHF) and blends them into the history.
@@ -70,21 +70,6 @@ float3 TerrainNormal(float2 xz)
 	const float hx = TerrainY(xz + float2(e, 0)) - TerrainY(xz - float2(e, 0));
 	const float hz = TerrainY(xz + float2(0, e)) - TerrainY(xz - float2(0, e));
 	return normalize(float3(-hx, 2.0 * e, -hz));
-}
-
-// Sky radiance (radiance-equivalent, the same quantity GetAmbient returns) arriving from `dir`.
-float3 SkyRadiance(float3 dir)
-{
-	float3 sky = 0;
-	[branch]
-	if (GetScene().globalprobe >= 0)
-	{
-		TextureCube<half4> cube = bindless_cubemaps_half4[descriptor_index(GetScene().globalprobe)];
-		uint2 dim; uint mips;
-		cube.GetDimensions(0, dim.x, dim.y, mips);
-		sky = cube.SampleLevel(sampler_linear_clamp, dir, max(1u, mips) - 1).rgb;
-	}
-	return (sky + GetAmbientColor() * gi.flat_ambient_in_sky) * gi.sky_scale;
 }
 
 // ── Volume addressing (toroidal) ───────────────────────────────────────────────────────────────
@@ -245,7 +230,7 @@ void main(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 		prevP = p;
 	}
 
-	float3 radiance;
+	float3 radiance = 0;
 	[branch]
 	if (hit)
 	{
@@ -284,16 +269,10 @@ void main(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 		float3 Eind;
 		if (gi.multi_bounce > 0.0 && PreviousIrradiance(H + N * 0.5, N, Eind))
 			E += Eind * gi.multi_bounce;
-		else
-			E += PI * SkyRadiance(N) * 0.5;   // no history: half the sky dome is a fair guess at a hit
 
 		radiance = albedo / PI * E * gi.bounce_scale;
 	}
-	else
-	{
-		radiance = SkyRadiance(dir);
-	}
-	radiance = clamp(radiance, 0.0, 64.0);   // a stray sun-disc texel must not poison the SH
+	radiance = clamp(radiance, 0.0, 64.0);
 
 	// Project onto L1 SH and reduce across the group.
 	const SH::L1_RGB shRay = SH::ProjectOntoL1_RGB((half3)dir, (half3)radiance);

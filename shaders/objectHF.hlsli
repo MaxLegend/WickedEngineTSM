@@ -1051,7 +1051,7 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 	surface.bumpColor.rg *= material.GetNormalMapStrength();
 
 	[branch]
-	if (camera.texture_reflection_index >= 0)
+	if (camera.texture_reflection_index >= 0 && !UsesExclusiveGI())
 	{
 		//REFLECTION
 		float4 reflectionUV = mul(camera.reflection_view_projection, float4(surface.P, 1));

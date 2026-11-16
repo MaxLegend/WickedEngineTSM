@@ -2,7 +2,7 @@
 // Wave appearance inspired by "Seascape" by Alexander Alekseev aka TDM, 2014
 // https://www.shadertoy.com/view/Ms2SD1  (CC BY-NC-SA 3.0)
 
-// PERF: the ocean only uses shadowTerm to modulate the sun glint and a 0.12-weight diffuse term.
+// PERF: the ocean uses one shadow lookup for the sun glint and the light entering the water.
 // Without these two defines shadowHF takes the full soft path — a 16-tap Vogel disk sampled
 // against BOTH the opaque and the transparent shadow atlas, i.e. 32 texture fetches on every
 // water pixel at every distance. oceanSurfacePS.hlsl has always declared them; this shader was
@@ -17,6 +17,7 @@
 #include "waterWavesHF.hlsli"
 #include "waterReflectionHF.hlsli"
 #include "waterNearRefractionHF.hlsli"
+#include "waterVolumeLightingHF.hlsli"
 #include "lightingHF.hlsli"
 #include "oceanCDLOD_Common.hlsli"
 #include "iceSurfaceHF.hlsli"
@@ -180,6 +181,7 @@ float3 seaGetColor(
     float3 moonDir, float3 moonColor,
     float  shadowTerm,
     float3 underwaterColor,
+    float3 volumeColor,
     float2 pixelPos,
     float  dist,
     float3 ambient,     // OceanAmbientFactor(N) * sceneAO, computed by the caller
@@ -205,9 +207,10 @@ float3 seaGetColor(
     // Sun disc OFF (socrep 2026-10-04): the sun is the analytic, anti-aliased specular lobe at the
     // end of this function. The disc is a ~0.5 deg HDR spot and on a wavy normal a pixel either
     // hits it or not — the per-pixel flashes that read as the glint "flickering by itself".
-    float3 reflected = GetDynamicSkyColor(R, false, false, false);
+    const bool environment = !UsesExclusiveGI();
+    float3 reflected = environment ? GetDynamicSkyColor(R, false, false, false) : 0.0;
     [branch]
-    if (GetScene().globalprobe >= 0)
+    if (environment && GetScene().globalprobe >= 0)
     {
         TextureCube<half4> cubemap = bindless_cubemaps_half4[descriptor_index(GetScene().globalprobe)];
         // Blur the probe with distance: a far tile covers many wave periods, so its reflection is
@@ -237,7 +240,7 @@ float3 seaGetColor(
         ? 1.0 - smoothstep(oceanSSRFadeDistance * 0.7, oceanSSRFadeDistance, dist)
         : 1.0;
     [branch]
-    if (oceanSSRSteps > 0 && ssrDistFade > 0.001)
+    if (environment && oceanSSRSteps > 0 && ssrDistFade > 0.001)
     {
         WaterSSRResult ssr = WaterScreenSpaceReflection(
             worldPos, R, pixelPos,
@@ -267,7 +270,7 @@ float3 seaGetColor(
     // the pass ladder holds its coarsest divider past its far distance instead of skipping the
     // pass — see GameState::UpdateWaterPlanarReflectionRequest.
     [branch]
-    if (oceanPlanarStrength > 0.001)
+    if (environment && oceanPlanarStrength > 0.001)
     {
         const float planarLod = (oceanPlanarFadeDistance > 0.0)
             ? oceanPlanarMaxLod * saturate(dist / oceanPlanarFadeDistance)
@@ -282,19 +285,17 @@ float3 seaGetColor(
 
     float3 seaWater  = oceanWaterColor.rgb;
     // `ambient` = OceanAmbientFactor(N) * sceneAO, handed in by main (shared with the foam).
-    float3 refracted = underwaterColor * ambient;
-    refracted += sunDiff  * saturate(sunColor)  * seaWater * 0.12;
-    refracted += moonDiff * saturate(moonColor) * seaWater * 0.06;
-
-    float3 color = lerp(refracted, reflected, saturate(fresnel * oceanReflectionStrength));
-
-    // Crest brightening. Scale cut 0.18 -> 0.05: with the reflection blend now physical, the
-    // water BODY has to stay dark for the reflection to be readable on top of it. At 0.18 this
-    // term alone lifted the open sea by a large fraction of oceanWaterColor and put back the
-    // flat bright-blue slab the darker palette exists to remove.
-    // Fades out by ~500 m so crests keep some life at city-builder camera heights.
-    float atten = max(1.0 - dist * dist * 0.000004, 0.0);
-    color += seaWater * (worldPos.y - oceanLevelY) * 0.05 * atten;
+    float3 color = volumeColor;
+    [branch]
+    if (environment)
+    {
+        float3 refracted = underwaterColor * ambient;
+        refracted += sunDiff  * saturate(sunColor)  * seaWater * 0.12;
+        refracted += moonDiff * saturate(moonColor) * seaWater * 0.06;
+        color = lerp(refracted, reflected, saturate(fresnel * oceanReflectionStrength));
+        float atten = max(1.0 - dist * dist * 0.000004, 0.0);
+        color += seaWater * (worldPos.y - oceanLevelY) * 0.05 * atten;
+    }
 
     // Specular — tight Phong R-lobe, ANTI-ALIASED (socrep 2026-10-04): the exponent is widened by
     // the slope variance the pixel cannot resolve (OceanEffectiveSpecPower), and the normalisation
@@ -439,14 +440,16 @@ float4 main(OceanPixelInput input) : SV_TARGET
             sceneValid    = true;
         }
     }
-    if (sceneValid ? (sceneVertical < 0.001) : (pixelDepth < 0.001))
+    // Use the rendered intersection for both coverage and its screen-space width.
+    const float shoreDepth = sceneValid ? sceneVertical : pixelDepth;
+    const float shoreDepthPerPixel = fwidth(shoreDepth) / max(input.shadingRateScale, 1.0);
+    const float sketchDepthPx = fwidth(pixelDepth);
+    if (shoreDepth < 0.001)
         discard;
 
     // ── PLANNING SKETCH — same contract as waterSurfacePS ─────────────────────
     // Flat display-exact category colour, alpha = a screen-width shore ramp (the filter draws
     // the shoreline where this colour stops). Derivative in uniform flow, before the branch.
-    // Also reused by the far shore softening at the end of main (depth spanned by one pixel).
-    const float sketchDepthPx = fwidth(pixelDepth);
     [branch]
     if (oceanSketchMode != 0)
     {
@@ -458,6 +461,7 @@ float4 main(OceanPixelInput input) : SV_TARGET
 
     float cosViewAngle = max(abs(V.y), 0.15);
     float opticalDepth = pixelDepth / cosViewAngle;
+    const bool environment = !UsesExclusiveGI();
 
     // ── Lighting ──────────────────────────────────────────────────────────────
     float3 sunDir    = (float3)GetSunDirection();
@@ -626,13 +630,13 @@ float4 main(OceanPixelInput input) : SV_TARGET
     // so retuning the extinction colour moves it automatically; ln(255) = 5.545.
     const float refrCutoff = 5.545 / max(min(min(oceanExtinctionColor.r, oceanExtinctionColor.g),
                                              oceanExtinctionColor.b), 0.02);
+    const float2 refrOffset = (N.xz * oceanRefractionStrength * 0.1 + rippleOffset) * saturate(shoreDepth);
     [branch]
-    if (oceanRefractionStrength > 0.001 && opticalDepth < refrCutoff &&
+    if (environment && oceanRefractionStrength > 0.001 && opticalDepth < refrCutoff &&
         GetCamera().texture_refraction_index >= 0)
     {
-        float2 refrUV     = saturate(screenUV + N.xz * oceanRefractionStrength * 0.1 + rippleOffset);
-        float3 refracted  = bindless_textures[descriptor_index(GetCamera().texture_refraction_index)]
-                                .SampleLevel(sampler_linear_clamp, refrUV, 2.0).rgb;
+        float3 refracted = SampleWaterSceneRefraction(GetCamera().texture_refraction_index,
+                                                      screenUV, refrOffset, input.pos.z);
         float3 extinction = calculateExtinction(opticalDepth, oceanExtinctionColor);
         underwaterColor   = refracted * refractTint * extinction + baseWaterColor.rgb * (1.0 - extinction);
     }
@@ -645,39 +649,47 @@ float4 main(OceanPixelInput input) : SV_TARGET
         sceneAO = (float)bindless_textures_half4[descriptor_index(GetCamera().texture_ao_index)]
                     .SampleLevel(sampler_linear_clamp, screenUV, 0).r;
     }
-    const float3 ambient = OceanAmbientFactor(N) * sceneAO;
+    const float reflectionWeight = saturate(fresnelSchlick(saturate(dot(N, V)), 0.02) * oceanReflectionStrength);
+    float3 ambient;
+    WaterColumnLighting waterColumn = (WaterColumnLighting)0;
+    [branch]
+    if (environment)
+        ambient = OceanAmbientFactor(N) * sceneAO;
+    else
+    {
+        ambient = WaterVolumeIndirect(input.worldPos) * lerp(sceneAO, 1.0, saturate(shoreDepth * 0.5));
+        waterColumn = ShadeWaterColumn(min(shoreDepth, oceanMaxVisibleDepth), oceanExtinctionColor,
+                                       baseWaterColor.rgb, V.y, reflectionWeight, shadowTerm, ambient,
+                                       sunDir, sunColor, moonDir, moonColor);
+    }
 
     // ── Seascape shading everywhere ───────────────────────────────────────────
     float  glintLum   = 0.0;
     float3 finalColor = seaGetColor(
         input.worldPos, N, V,
         sunDir, sunColor, moonDir, moonColor,
-        shadowTerm, underwaterColor,
+        shadowTerm, underwaterColor, waterColumn.color,
         input.pos.xy, dist,
         ambient, sceneAO, specSlopeVar, glintLum);
 
     // ── Alpha — Beer-Lambert extinction ───────────────────────────────────────
     // 1 - exp(-k*x): at x=0 → fully transparent; at x=maxDepth → ~0.97 opaque.
     float beerAlpha = 1.0 - exp(-opticalDepth / max(oceanMaxVisibleDepth, 0.001) * OCEAN_EXTINCTION_SCALE);
-    float alpha     = saturate(beerAlpha);
-    alpha  = max(alpha, saturate(pixelDepth / 1.0) * 0.3);
+    float alpha = environment ? max(saturate(beerAlpha), saturate(pixelDepth) * 0.3) : waterColumn.opacity;
     // Reflectance alpha floor. A water surface reflects at its INTERFACE, so the reflected
     // share of the pixel is opaque no matter how little water is underneath. Without this the
     // Beer-Lambert alpha multiplied the grazing-angle mirror band away exactly where it is
     // strongest — over shallow shelves and out toward the horizon, where opticalDepth is small
     // — and the Fresnel fix above would have stayed invisible there.
-    alpha  = max(alpha, saturate(fresnelSchlick(saturate(dot(N, V)), 0.02) * oceanReflectionStrength));
+    if (environment)
+        alpha = max(alpha, reflectionWeight);
     // Same reasoning for the sun glint: it is interface reflection, so it is opaque too.
     alpha  = max(alpha, saturate(glintLum));
 
-    // Every FADE multiplies AFTER the floors above. They used to sit before the
-    // max(pixelDepth*0.3) line, which meant the floor re-opened the very edges those fades
-    // exist to close: the ocean plane ended in a hard rectangle at the map border and did not
-    // dissolve at the far plane. With the Fresnel floor added that leak would have become
-    // obvious (alpha ~1 at grazing angles), so the order is corrected here.
-    alpha *= saturate(1.0 - (dist - GetCamera().z_far * 0.7) / (GetCamera().z_far * 0.3));
-    alpha *= smoothstep(0.0, 0.05, input.uv.x) * smoothstep(1.0, 0.95, input.uv.x)
-           * smoothstep(0.0, 0.05, input.uv.y) * smoothstep(1.0, 0.95, input.uv.y);
+    // Geometric coverage bounds the opacity of the liquid, foam and refracted scene.
+    float coverage = saturate(1.0 - (dist - GetCamera().z_far * 0.7) / (GetCamera().z_far * 0.3));
+    coverage *= smoothstep(0.0, 0.05, input.uv.x) * smoothstep(1.0, 0.95, input.uv.x)
+              * smoothstep(0.0, 0.05, input.uv.y) * smoothstep(1.0, 0.95, input.uv.y);
     // ── TRUE SHORE DEPTH from the scene depth buffer ──────────────────────────────────────────
     // The visible waterline is cut by the DEPTH TEST against the real terrain mesh, so every shore
     // fade below runs on the water column measured against that mesh (sceneVertical, computed at
@@ -687,10 +699,9 @@ float4 main(OceanPixelInput input) : SV_TARGET
     // the point dry (coarse far CDLOD level, mirror resolution) zeroed the alpha of water the camera
     // plainly sees over the seabed — the same gap as the old discard, only transparent instead of
     // cut. The heightmap is the fallback only where there is no scene sample.
-    const float shoreDepth = sceneValid ? sceneVertical : pixelDepth;
 
     // Smooth shore edge: fades alpha from 0 to 1 over SHORE_FADE_WIDTH metres
-    alpha *= smoothstep(0.0, SHORE_FADE_WIDTH, shoreDepth);
+    coverage *= smoothstep(0.0, SHORE_FADE_WIDTH, shoreDepth);
 
     // ── Shore foam — random patches at the ocean-terrain boundary ─────────────
     // PERF: distance-gated (oceanFoamFadeDistance) and the crest pulse reuses waveH0 from
@@ -698,12 +709,12 @@ float4 main(OceanPixelInput input) : SV_TARGET
     // value already computed one screen of code above.
     // SCREEN-WIDTH FLOOR (same reasoning as waterSurfacePS): oceanFoamThreshold is a DEPTH, so
     // the band's width on screen is (threshold / slope) and it goes sub-pixel exactly where the
-    // camera usually is — far away. fwidth(pixelDepth) is the depth one pixel spans, so scaling
+    // camera usually is — far away. shoreDepthPerPixel is the depth one pixel spans, so scaling
     // it by the wanted pixel width keeps the surf line readable at any distance/slope.
     // Clamped for the same reason as the water PS: a silhouette in the quad spikes fwidth and
     // would grow the band into a halo instead of a shoreline.
     const float kFoamMinPixels = 2.5;
-    const float foamThr = clamp(fwidth(pixelDepth) * kFoamMinPixels,
+    const float foamThr = clamp(shoreDepthPerPixel * kFoamMinPixels,
                                 oceanFoamThreshold, oceanFoamThreshold * 6.0);
     // shoreDepth (scene depth buffer), not pixelDepth: the surf hugs the waterline that is
     // actually rendered instead of the coarse depth map's idea of it.
@@ -712,6 +723,8 @@ float4 main(OceanPixelInput input) : SV_TARGET
     const float foamDistFade = (oceanFoamFadeDistance > 0.0)
         ? 1.0 - smoothstep(oceanFoamFadeDistance * 0.75, oceanFoamFadeDistance, dist)
         : 1.0;
+    // The finest foam noise has a period of about 1.1 m. Fade it as it approaches subpixel size.
+    const float foamDetail = min(foamDistFade, 1.0 - smoothstep(0.33, 0.825, pixelWorld));
     [branch]
     if (foamDepthFade > 0.001 && oceanFoamIntensity > 0.001)
     {
@@ -723,7 +736,7 @@ float4 main(OceanPixelInput input) : SV_TARGET
         const float kFoamRimFar = 0.55;
         float foamNoise = kFoamRimFar;
         [branch]
-        if (foamDistFade > 0.001)
+        if (foamDetail > 0.001)
         {
             float2 worldXZ = input.worldPos.xz;
             float  ft      = oceanTime * 0.35;
@@ -731,13 +744,13 @@ float4 main(OceanPixelInput input) : SV_TARGET
             // Two-scale FBM: slow large drift + faster fine texture
             float noiseA = fbm(worldXZ * 0.20 + float2( ft,        ft * 0.55), 3);
             float noiseB = fbm(worldXZ * 0.45 + float2(-ft * 0.70, ft * 0.30), 2);
-            foamNoise = lerp(kFoamRimFar, saturate(noiseA * 0.55 + noiseB * 0.45 + 0.25), foamDistFade);
+            foamNoise = lerp(kFoamRimFar, saturate(noiseA * 0.55 + noiseB * 0.45 + 0.25), foamDetail);
         }
 
         // Sync with wave crests: foam surges when a crest reaches the shore
         // Keyed on the LIVE ripple height: a calm sea's ripples barely pulse the surf, a storm's do.
         const float pulseH = (oceanNormalHeight > 0.0) ? oceanNormalHeight : SEA_HEIGHT;
-        float wavePulse = smoothstep(0.0, pulseH * 0.6, waveH0) * foamDistFade;
+        float wavePulse = smoothstep(0.0, pulseH * 0.6, waveH0) * foamDetail;
 
         // Terrain slope at the waterline. This USED to arrive as an interpolated VS output, which
         // meant three heightmap SampleLevel calls on every vertex of the whole sea to serve a term
@@ -781,23 +794,16 @@ float4 main(OceanPixelInput input) : SV_TARGET
                                         + saturate(moonColor) * foamMoon * 0.15);
         const float3 foamColor = float3(0.94, 0.97, 1.0) * foamLight;
 
-        finalColor = lerp(finalColor, foamColor, foamAmt);
-        alpha      = max(alpha, foamAmt * foamDepthFade);
+        WaterCompositeFoam(finalColor, alpha, foamColor, foamAmt * foamDepthFade);
     }
 
     // ── FINAL shore fade — the soft waterline ────────────────────────────────
-    // The foam floor just above is a MAX that peaks exactly at the waterline (foamDepthFade
-    // → 1 as pixelDepth → 0), so the SHORE_FADE_WIDTH ramp further up was undone right where
-    // it mattered and the sea met the sand as an opaque white line. This multiplies LAST, over
-    // the foam band itself (foamThr carries the screen-width floor, so the fade stays a few
-    // pixels wide on a steep coast or far away): the surf thins to nothing as the water does,
-    // like a road's gravel shoulder dissolving into the ground.
-    //
+    // This ramp uses the width of the foam band so the surf and the water thin together.
     // FAR SHORE SOFTENING (socrep 2026-10-04). The band above is ~2.5 px wide by construction, so a
     // coast seen from afar is a cut line between sand and sea — real shelves fade over a visible
     // stretch of shallow water. Once the wave detail is no longer resolved (from the end of the
     // near wave tier to the flat-mirror footprint) the ramp widens to oceanShoreFarSoftPx SCREEN
-    // pixels: fwidth(pixelDepth) is the depth one pixel spans (VRS-corrected like pixelWorld), so
+    // pixels: shoreDepthPerPixel is VRS-corrected like pixelWorld, so
     // N pixels of it is an N-pixel gradient at any distance and slope. Capped in DEPTH so a cliff
     // stays a cliff, and broken by a ~70 m noise so the softened edge is ragged, not a blur.
     // Pass 2: the ramp runs on shoreDepth (scene depth buffer) — on pixelDepth it never reached 0
@@ -811,26 +817,31 @@ float4 main(OceanPixelInput input) : SV_TARGET
         [branch]
         if (farRamp > 0.001)
         {
-            const float depthPerPx = sketchDepthPx / max(input.shadingRateScale, 1.0);
             const float ragged     = 0.65 + 0.70 * saturate(WaterWaveNoise(input.worldPos.xz * 0.015) * 0.5 + 0.5);
-            const float farBand    = min(depthPerPx * oceanShoreFarSoftPx, kShoreFarMaxBand) * ragged * farRamp;
+            const float farBand    = min(shoreDepthPerPixel * oceanShoreFarSoftPx, kShoreFarMaxBand) * ragged * farRamp;
             shoreBand = max(shoreBand, farBand);
         }
     }
     [branch]
     if (shoreBand > 0.0)
-        alpha *= smoothstep(0.0, max(shoreBand, 0.01), shoreDepth);
+        coverage *= smoothstep(0.0, max(shoreBand, 0.01), shoreDepth);
 
-    float4 result = float4(finalColor, alpha);
+    float4 result = float4(finalColor, alpha * coverage);
+    const float refractionCoverage = (1.0 - alpha) * coverage;
 
     // ── Near-field refraction (waterNearRefractionHF) ─────────────────────────
     // The sea's base normal is flat up, so the whole tilt of N is wave slope. shoreDepth is the
     // RENDERED water column (0 at the visible waterline) → no shift there → seamless shoreline.
-    WaterNearRefraction nearRefr = SampleWaterNearRefraction(
-        oceanNearRefrIndex, input.worldPos, input.pos.z, screenUV,
-        -N.xz / max(N.y, 0.2), shoreDepth, dist,
-        oceanNearRefrDistance, oceanNearRefrStrength,
-        GetTime()); // real time: the wobble must not speed up with the calendar
+    WaterNearRefraction nearRefr = (WaterNearRefraction)0;
+    [branch]
+    if (environment || max3(waterColumn.transmission) > kWaterMinTransmission)
+        nearRefr = SampleWaterNearRefraction(
+            oceanNearRefrIndex, input.worldPos, input.pos.z, screenUV,
+            -N.xz / max(N.y, 0.2), shoreDepth, dist,
+            oceanNearRefrDistance, oceanNearRefrStrength, GetTime());
+    if (!environment)
+        TintWaterVolumeRefraction(nearRefr, waterColumn.transmission, screenUV,
+                                  refrOffset, input.pos.z, oceanRefractionStrength, refractTint);
 
     // ── Sea ice — drifting floes (NOT a solid sheet) ──
     // Freeze locally at oceanFreezePoint, then break the cover into FLOES via a slow large-scale
@@ -871,7 +882,7 @@ float4 main(OceanPixelInput input) : SV_TARGET
     result.rgb    = lerp(result.rgb, fogPart.rgb, fogPart.a);
 
     // Near-field distorted see-through — after fog (the scene copy is already fogged).
-    result = WaterCompositeNearRefraction(result, nearRefr);
+    result = WaterCompositeNearRefraction(result, nearRefr, refractionCoverage);
 
     return saturateMediump(result);
 }

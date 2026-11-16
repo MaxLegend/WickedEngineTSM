@@ -251,18 +251,12 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint groupIn
 #endif // RTAPI
 
 		{
-			float3 envColor;
 			[branch]
-			if (IsStaticSky())
+			if (!UsesExclusiveGI())
 			{
-				// We have envmap information in a texture:
-				envColor = GetStaticSkyColor(ray.Direction);
+				radiance += IsStaticSky() ? GetStaticSkyColor(ray.Direction) :
+					GetDynamicSkyColor(ray.Direction, true, false, true);
 			}
-			else
-			{
-				envColor = GetDynamicSkyColor(ray.Direction, true, false, true);
-			}
-			radiance += envColor;
 
 			DDGIRayData rayData;
 			rayData.direction = ray.Direction;
